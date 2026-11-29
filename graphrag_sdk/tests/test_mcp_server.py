@@ -223,6 +223,13 @@ class TestCallTool:
             ("api_key='abc def", "api_key='***'"),
             # A token alone in a URL's userinfo, with no password.
             ("https://ghp_abcdef123456@github.com/repo", "https://***@github.com/repo"),
+            # Userinfo ends before a query or fragment, so a secret there is
+            # masked as key=value, not cut at its "@".
+            ("https://example.com?password=p@ssword123", "https://example.com?password=***"),
+            ("https://example.com#token=t@k", "https://example.com#token=***"),
+            # A bare key=value value runs past "}"; only a dict value stops there.
+            ("password=prefix}suffix", "password=***"),
+            ("{'password': prefix}", "{'password': ***}"),
         ],
     )
     def test_redact_masks_credentials(self, secret, shown):

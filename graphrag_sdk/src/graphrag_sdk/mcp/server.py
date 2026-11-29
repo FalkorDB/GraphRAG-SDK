@@ -307,10 +307,14 @@ def fit_json(data: dict[str, Any], max_chars: int = MAX_RESULT_CHARS) -> str:
 #: A secret's name: ``api_key``, ``token``, ``password``, also inside an
 #: environment-style name (``OPENAI_API_KEY``, ``AZURE_OPENAI_KEY``).
 _SECRET_NAME = r"[A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|_key)"
-#: A secret's value. Quoted, it runs to its closing quote, past spaces, the
-#: other quote and backslash-escaped quotes; a value cut off before it closes
-#: runs to the end of the line. Bare, it stops at a space or separator.
-_SECRET_VALUE = r"""(?:(?P<q>['"])(?:\\.|(?!(?P=q))[^\\\n])+(?P=q)?|[^\s,;'"}]+)"""
+#: A secret's quoted value: to its closing quote, past spaces, the other quote
+#: and backslash-escaped quotes; a value cut off before it closes runs to the
+#: end of the line.
+_QUOTED_SECRET = r"""(?P<q>['"])(?:\\.|(?!(?P=q))[^\\\n])+(?P=q)?"""
+#: A bare value after ``key=`` stops at a space or separator; one in a dict
+#: also stops at the ``}`` that closes it.
+_SECRET_VALUE = rf"""(?:{_QUOTED_SECRET}|[^\s,;'"]+)"""
+_DICT_SECRET_VALUE = rf"""(?:{_QUOTED_SECRET}|[^\s,;'"}}]+)"""
 
 
 def _mask_value(match: re.Match[str]) -> str:
@@ -329,10 +333,12 @@ _SECRET_PATTERNS = (
     # is not scanned to its end from every letter.
     (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/:@]*:[^\s/@]+@"), r"\1***:***@"),
     # A token alone in a URL's userinfo: https://ghp_xxx@github.com
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/:@]+@"), r"\1***@"),
+    # Userinfo ends at "/", "?" or "#", so an "@" in a query or fragment
+    # (?password=p@ss) is left for the key=value pattern below.
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/?#:@]+@"), r"\1***@"),
     # A quoted key, as in a dict or JSON: {'api_key': 'value'}
     (
-        re.compile(rf"(?i)(?P<head>['\"]{_SECRET_NAME}['\"]\s*:\s*){_SECRET_VALUE}"),
+        re.compile(rf"(?i)(?P<head>['\"]{_SECRET_NAME}['\"]\s*:\s*){_DICT_SECRET_VALUE}"),
         _mask_value,
     ),
     # key=value, with the value bare or quoted (api_key='...' is how Python
