@@ -321,11 +321,12 @@ _SECRET_PATTERNS = (
         re.compile(rf"(?i)(['\"]{_SECRET_NAME}['\"]\s*:\s*)(['\"]?)[^\s,;'\"}}]+"),
         r"\1\2***",
     ),
-    # key=value. The name starts only where a name cannot continue, so a
-    # long run of "_" is scanned once, not once per character.
+    # key=value, with the value bare or quoted (api_key='...' is how Python
+    # prints arguments). The name starts only where a name cannot continue,
+    # so a long run of "_" is scanned once, not once per character.
     (
-        re.compile(rf"(?i)(?<![A-Za-z0-9_])({_SECRET_NAME})(\s*[=:]\s*)[^\s,;'\"]+"),
-        r"\1\2***",
+        re.compile(rf"(?i)(?<![A-Za-z0-9_])({_SECRET_NAME})(\s*[=:]\s*)(['\"]?)[^\s,;'\"]+"),
+        r"\1\2\3***",
     ),
 )
 
@@ -349,7 +350,7 @@ _DATABASE_MODULES = ("redis", "falkordb")
 
 def redact(text: str) -> str:
     """Mask API keys (``sk-…``), bearer tokens, URL credentials and
-    ``key=value`` / ``'key': value`` secrets."""
+    ``key=value`` / ``key='value'`` / ``'key': value`` secrets."""
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text

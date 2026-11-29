@@ -204,6 +204,14 @@ class TestCallTool:
             ("OPENAI_API_KEY=abc123secret", "OPENAI_API_KEY=***"),
             ("AZURE_OPENAI_KEY=abcdef123", "AZURE_OPENAI_KEY=***"),
             ("FALKOR_PASSWORD=hunter2", "FALKOR_PASSWORD=***"),
+            # A quoted value after an unquoted name, the way Python prints
+            # arguments: an Azure key (no sk- prefix) in a provider error.
+            ("password='hunter2xyz'", "password='***'"),
+            ('api_key="abcd1234efgh"', 'api_key="***"'),
+            (
+                "AzureOpenAI(api_key='abcd1234efgh', azure_endpoint='https://x')",
+                "AzureOpenAI(api_key='***', azure_endpoint='https://x')",
+            ),
         ],
     )
     def test_redact_masks_credentials(self, secret, shown):
