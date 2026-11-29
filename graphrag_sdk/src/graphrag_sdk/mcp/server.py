@@ -307,6 +307,18 @@ def fit_json(data: dict[str, Any], max_chars: int = MAX_RESULT_CHARS) -> str:
 #: A secret's name: ``api_key``, ``token``, ``password``, also inside an
 #: environment-style name (``OPENAI_API_KEY``, ``AZURE_OPENAI_KEY``).
 _SECRET_NAME = r"[A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|_key)"
+#: A secret's value. Quoted, it runs to its closing quote, past spaces, the
+#: other quote and backslash-escaped quotes; a value cut off before it closes
+#: runs to the end of the line. Bare, it stops at a space or separator.
+_SECRET_VALUE = r"""(?:(?P<q>['"])(?:\\.|(?!(?P=q))[^\\\n])+(?P=q)?|[^\s,;'"}]+)"""
+
+
+def _mask_value(match: re.Match[str]) -> str:
+    """Keep the name and separator, replace the value, keep its quotes."""
+    quote = match.group("q") or ""
+    return f"{match.group('head')}{quote}***{quote}"
+
+
 _SECRET_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
     # Hugging Face access token
@@ -316,17 +328,19 @@ _SECRET_PATTERNS = (
     # The scheme is at most 32 characters, so a long run like "a-a-a-..."
     # is not scanned to its end from every letter.
     (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/:@]*:[^\s/@]+@"), r"\1***:***@"),
+    # A token alone in a URL's userinfo: https://ghp_xxx@github.com
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/:@]+@"), r"\1***@"),
     # A quoted key, as in a dict or JSON: {'api_key': 'value'}
     (
-        re.compile(rf"(?i)(['\"]{_SECRET_NAME}['\"]\s*:\s*)(['\"]?)[^\s,;'\"}}]+"),
-        r"\1\2***",
+        re.compile(rf"(?i)(?P<head>['\"]{_SECRET_NAME}['\"]\s*:\s*){_SECRET_VALUE}"),
+        _mask_value,
     ),
     # key=value, with the value bare or quoted (api_key='...' is how Python
     # prints arguments). The name starts only where a name cannot continue,
     # so a long run of "_" is scanned once, not once per character.
     (
-        re.compile(rf"(?i)(?<![A-Za-z0-9_])({_SECRET_NAME})(\s*[=:]\s*)(['\"]?)[^\s,;'\"]+"),
-        r"\1\2\3***",
+        re.compile(rf"(?i)(?<![A-Za-z0-9_])(?P<head>{_SECRET_NAME}\s*[=:]\s*){_SECRET_VALUE}"),
+        _mask_value,
     ),
 )
 
