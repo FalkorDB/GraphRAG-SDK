@@ -53,6 +53,7 @@ Semantics to be aware of (documented on ``GraphRAG.update()``):
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -125,6 +126,20 @@ class CachedChunkExtraction(ExtractionStrategy):
         # Filled during extract() so the caller can report cache stats.
         self.cached_chunk_count = 0
         self.extracted_chunk_count = 0
+
+    async def prepare(self) -> None:
+        """Prepare the inner strategy, as the pipeline would without the cache.
+
+        The pipeline calls this before it writes the document's chunks, so a
+        model the inner strategy cannot load fails the update before anything
+        is written, and a strategy that sets itself up here is set up before
+        ``extract()``. It runs whether or not any chunk turns out to need
+        extraction, as it does without the cache. An inner strategy that does
+        not subclass ``ExtractionStrategy`` may lack the hook.
+        """
+        ready = getattr(self._inner, "prepare", lambda: None)()
+        if inspect.isawaitable(ready):
+            await ready
 
     async def _old_chunks_by_hash(self, exclude: set[str]) -> tuple[dict[str, str], set[str]]:
         """Return (sha256(chunk text) -> old chunk id, all old chunk ids).

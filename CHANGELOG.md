@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`update(cache_unchanged_chunks=True)` prepares the extractor before
+  writing.** The chunk cache wraps the extractor in `CachedChunkExtraction`,
+  which inherited the no-op `prepare()` and never called the wrapped
+  strategy's. A GLiNER or spaCy model that could not load failed only inside
+  extraction, after the update's chunks were written, and a custom strategy
+  that sets itself up in `prepare()` reached `extract()` without that setup.
+  The wrapper now passes `prepare()` on, as the pipeline does without the cache.
+- **MCP error text masks a quoted secret after a bare name.** `redact()` left
+  `api_key='...'` and `password="..."` as they were: the `key=value` pattern
+  stopped at a quote. That is how a provider error prints keyword arguments, so
+  a key with no `sk-` prefix (an Azure key, say) reached the server log and the
+  client. Quoted values are now masked up to the closing quote, spaces
+  included, after a bare name and after a quoted one (`{"password": "a b"}`
+  used to keep everything after the first space).
+
 ## [1.7.1] - 2026-11-24
 
 ### Fixed

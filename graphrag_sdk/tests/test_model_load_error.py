@@ -13,6 +13,9 @@ from graphrag_sdk.core.models import ExtractedEntity, Ontology, TextChunk, TextC
 from graphrag_sdk.discovery.pipeline import _extract_mentions_from_chunk
 from graphrag_sdk.ingestion.chunking_strategies.base import ChunkingStrategy
 from graphrag_sdk.ingestion.extraction_strategies import entity_extractors as ee
+from graphrag_sdk.ingestion.extraction_strategies.cached_chunk_extraction import (
+    CachedChunkExtraction,
+)
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import EntityExtractor
 from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
 from graphrag_sdk.ingestion.pipeline import IngestionPipeline
@@ -362,6 +365,32 @@ async def test_a_model_that_cannot_load_fails_before_the_document_is_written(
         loader=None,
         chunker=_OneChunk(),
         extractor=GraphExtraction(llm=MockLLMWithGraphExtraction()),
+        resolver=None,
+        graph_store=mock_graph_store,
+        vector_store=mock_vector_store,
+        ontology=Ontology(),
+    )
+    with pytest.raises((ModelLoadError, IngestionError)) as info:
+        await pipeline.run("doc", ctx, text="Alice works at Acme.")
+    assert "could not" in str(info.value), repr(info.value)
+    assert not mock_graph_store.upsert_nodes.called
+
+
+async def test_a_model_that_cannot_load_fails_before_writing_with_the_chunk_cache(
+    monkeypatch, ctx, mock_graph_store, mock_vector_store
+):
+    """``update(cache_unchanged_chunks=True)`` wraps the extractor in
+    ``CachedChunkExtraction``; the wrapper must pass ``prepare()`` on, or the
+    model loads only inside ``extract()``, after step 3 wrote the chunks."""
+    _broken_gliner(monkeypatch, OSError("offline"))
+    pipeline = IngestionPipeline(
+        loader=None,
+        chunker=_OneChunk(),
+        extractor=CachedChunkExtraction(
+            inner=GraphExtraction(llm=MockLLMWithGraphExtraction()),
+            graph_store=mock_graph_store,
+            document_id="doc",
+        ),
         resolver=None,
         graph_store=mock_graph_store,
         vector_store=mock_vector_store,

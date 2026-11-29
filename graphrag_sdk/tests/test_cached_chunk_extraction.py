@@ -114,6 +114,47 @@ class TestConstructor:
             CachedChunkExtraction(RecordingExtractor(), FakeGraphStore(), "   ")
 
 
+class TestPrepare:
+    """The pipeline prepares the cache wrapper, not the strategy it wraps."""
+
+    async def test_prepares_the_inner_strategy(self):
+        class Preparing(RecordingExtractor):
+            prepared = 0
+
+            async def prepare(self) -> None:
+                self.prepared += 1
+
+        inner = Preparing()
+        await CachedChunkExtraction(inner, FakeGraphStore(), "doc").prepare()
+        assert inner.prepared == 1
+
+    async def test_an_inner_prepare_error_propagates(self):
+        class Broken(RecordingExtractor):
+            async def prepare(self) -> None:
+                raise RuntimeError("client not configured")
+
+        with pytest.raises(RuntimeError, match="client not configured"):
+            await CachedChunkExtraction(Broken(), FakeGraphStore(), "doc").prepare()
+
+    async def test_an_inner_strategy_without_prepare_is_ready(self):
+        class Duck:
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData()
+
+        await CachedChunkExtraction(Duck(), FakeGraphStore(), "doc").prepare()  # type: ignore[arg-type]
+
+    async def test_a_synchronous_inner_prepare_is_called(self):
+        class SyncDuck:
+            prepared = False
+
+            def prepare(self) -> None:
+                self.prepared = True
+
+        inner = SyncDuck()
+        await CachedChunkExtraction(inner, FakeGraphStore(), "doc").prepare()  # type: ignore[arg-type]
+        assert inner.prepared
+
+
 class TestSplit:
     async def test_all_chunks_cached_inner_never_called(self, ontology, ctx):
         store = FakeGraphStore(

@@ -210,7 +210,39 @@ class TestCallTool:
         assert redact(secret) == shown
 
     @pytest.mark.parametrize(
-        "text", ["max_tokens=10", "hotkey=x", "see http://example.com:8080/a@b", "cost: 40"]
+        "secret, shown",
+        [
+            # A repr of keyword arguments, as a provider error prints them: an
+            # Azure key has no prefix the other patterns would catch.
+            ("api_key='0123456789abcdef0123'", "api_key='***'"),
+            ('password="hunter2xyz"', 'password="***"'),
+            (
+                "AzureOpenAI(api_key='abc123', api_version='2024')",
+                "AzureOpenAI(api_key='***', api_version='2024')",
+            ),
+            ("token: 'abc123'", "token: '***'"),
+            # Spaces inside the quotes are part of the value.
+            ("password='correct horse battery'", "password='***'"),
+            ('{"password": "correct horse battery"}', '{"password": "***"}'),
+            # The other quote kind inside a value does not end it.
+            ('password="it\'s here"', 'password="***"'),
+            # No closing quote: the rest of the line is masked, not the next one.
+            ("password='abc123 and more\nnext line", "password='***\nnext line"),
+        ],
+    )
+    def test_redact_masks_quoted_values_after_a_bare_name(self, secret, shown):
+        assert redact(secret) == shown
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "max_tokens=10",
+            "hotkey=x",
+            "see http://example.com:8080/a@b",
+            "cost: 40",
+            "max_tokens='10'",
+            "password=''",
+        ],
     )
     def test_redact_leaves_ordinary_text(self, text):
         assert redact(text) == text
@@ -220,6 +252,19 @@ class TestCallTool:
         start = time.perf_counter()
         assert redact(text) == text
         assert time.perf_counter() - start < 0.5  # was 2 to 20 s
+
+    @pytest.mark.parametrize(
+        "text, shown",
+        [
+            ("password='" + "a" * 40_000, "password='***"),
+            ('password="' + "a'" * 20_000, 'password="***'),
+            ("token='a' " * 10_000, "token='***' " * 10_000),
+        ],
+    )
+    def test_redact_is_fast_on_long_quoted_values(self, text, shown):
+        start = time.perf_counter()
+        assert redact(text) == shown
+        assert time.perf_counter() - start < 0.5
 
     def test_redact_still_masks_after_a_long_run(self):
         text = "_" * 5000 + " OPENAI_API_KEY=abc123 " + "a-" * 2000 + "redis://u:hunter2@db"
