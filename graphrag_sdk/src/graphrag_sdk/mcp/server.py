@@ -308,10 +308,12 @@ def fit_json(data: dict[str, Any], max_chars: int = MAX_RESULT_CHARS) -> str:
 #: environment-style name (``OPENAI_API_KEY``, ``AZURE_OPENAI_KEY``).
 _SECRET_NAME = r"[A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|_key)"
 #: A quoted secret value, masked up to its closing quote, spaces included, so
-#: ``password='my pass'`` hides all of it. With no closing quote it runs to the
-#: end of the line. The loop stops at the quote or a line break and nothing
-#: after it can fail, so it never backtracks.
-_QUOTED_VALUE = r"(?P<q>['\"])(?:(?!(?P=q)).)+(?P<qe>(?P=q)?)"
+#: ``password='my pass'`` hides all of it. A backslash escape is part of the
+#: value, so a repr's ``'it\'s'`` is not cut at the escaped quote. With no
+#: closing quote it runs to the end of the line (``\r`` or ``\n``). The two
+#: branches of the loop start with different characters (a backslash or not)
+#: and nothing after the loop can fail, so it never backtracks.
+_QUOTED_VALUE = r"(?P<q>['\"])(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+(?P<qe>(?P=q)?)"
 _SECRET_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
     # Hugging Face access token

@@ -22,7 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a key with no `sk-` prefix (an Azure key, say) reached the server log and the
   client. Quoted values are now masked up to the closing quote, spaces
   included, after a bare name and after a quoted one (`{"password": "a b"}`
-  used to keep everything after the first space).
+  used to keep everything after the first space). An escaped quote, as a repr
+  writes one (`'it\'s'`), does not end the value; with no closing quote, the
+  mask stops at the end of the line.
 
 ## [1.7.1] - 2026-11-24
 

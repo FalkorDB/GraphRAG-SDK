@@ -226,12 +226,26 @@ class TestCallTool:
             ('{"password": "correct horse battery"}', '{"password": "***"}'),
             # The other quote kind inside a value does not end it.
             ('password="it\'s here"', 'password="***"'),
+            # An escaped quote, as a repr writes one, does not end it either.
+            (r"password='it\'s still secret' rest", r"password='***' rest"),
+            (r'password="say \"hi\" now" rest', r'password="***" rest'),
+            (r'{"password": "a\"b c"}', r'{"password": "***"}'),
+            # An escaped backslash before the closing quote: the quote closes.
+            (r"password='ab\\' rest", r"password='***' rest"),
             # No closing quote: the rest of the line is masked, not the next one.
             ("password='abc123 and more\nnext line", "password='***\nnext line"),
+            ("password='abc123\rconnection refused", "password='***\rconnection refused"),
+            ("password='abc123\r\nnext line", "password='***\r\nnext line"),
         ],
     )
     def test_redact_masks_quoted_values_after_a_bare_name(self, secret, shown):
         assert redact(secret) == shown
+
+    def test_redact_masks_a_repr_of_a_secret_with_both_quotes(self):
+        secret = 'it\'s "x" 123'
+        shown = redact(f"Client(api_key={secret!r}, timeout=30)")
+        assert "123" not in shown and "x" not in shown
+        assert shown == "Client(api_key='***', timeout=30)"
 
     @pytest.mark.parametrize(
         "text",
@@ -259,6 +273,8 @@ class TestCallTool:
             ("password='" + "a" * 40_000, "password='***"),
             ('password="' + "a'" * 20_000, 'password="***'),
             ("token='a' " * 10_000, "token='***' " * 10_000),
+            ("password='" + "\\a" * 20_000, "password='***"),
+            ("password='" + "\\" * 40_001, "password='***\\"),
         ],
     )
     def test_redact_is_fast_on_long_quoted_values(self, text, shown):
