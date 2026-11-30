@@ -173,7 +173,13 @@ def render_ontology_block(ontology: Ontology | None) -> str:
     for name, (typ, desc) in union_rel_props.items():
         d = f" — {desc}" if desc else ""
         lines.append(f"      - {name} ({typ}){d}  # declared on RELATES via rel_type filters")
-    patterned = [r for r in ontology.relations if r.patterns] if ontology is not None else []
+    # A pattern with a blank endpoint names no label (``Relation`` accepts
+    # one), so it is left out: quoting it would raise and fail the prompt.
+    shown = [
+        (r, [(s, t) for s, t in r.patterns if s.strip() and t.strip()])
+        for r in (ontology.relations if ontology is not None else [])
+    ]
+    patterned = [(r, pairs) for r, pairs in shown if pairs]
     if patterned:
         # Every edge is RELATES, so only the declared patterns say which
         # labels a relation joins, and in which direction: ingestion keeps
@@ -184,19 +190,19 @@ def render_ontology_block(ontology: Ontology | None) -> str:
             "    Allowed `rel_type` values, with the entity labels each one connects "
             "(edges point from the first label to the second):"
         )
-        for r in ontology.relations:
-            pairs = ", ".join(
-                f"(:{_pattern_label(src)})->(:{_pattern_label(tgt)})" for src, tgt in r.patterns
+        for r, pairs in shown:
+            text = ", ".join(
+                f"(:{_pattern_label(src)})->(:{_pattern_label(tgt)})" for src, tgt in pairs
             )
-            lines.append(f"      - {r.label}: {pairs}" if pairs else f"      - {r.label}")
+            lines.append(f"      - {r.label}: {text}" if text else f"      - {r.label}")
         # The example sits in backticks with the relation as a string
         # literal, so it uses the first pattern whose names need no quoting
         # or escaping; with none, the list above stands alone.
         example = next(
             (
                 (r.label, src, tgt)
-                for r in patterned
-                for src, tgt in r.patterns
+                for r, pairs in patterned
+                for src, tgt in pairs
                 if all(_PLAIN_IDENTIFIER.fullmatch(x) for x in (r.label, src, tgt))
             ),
             None,
