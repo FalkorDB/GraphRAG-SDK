@@ -146,7 +146,7 @@ async def test_later_rounds_exclude_edges_already_returned():
     await expand_relationships(store, [("a", {"name": "A"})], 20, query_vector=[0.1])
     calls = store.query_raw.call_args_list
     assert all("NOT ID(r) IN $seen_edges" in c[0][0] for c in calls)
-    ranked = [c for c in calls if "AND r.embedding IS NULL" not in c[0][0]]
+    ranked = [c for c in calls if "AND typeOf(r.embedding) <> 'Vectorf32'" not in c[0][0]]
     assert [c[0][1]["seen_edges"] for c in ranked] == [[], [7], [7, 8]]
 
 

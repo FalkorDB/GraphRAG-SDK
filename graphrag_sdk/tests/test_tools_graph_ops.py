@@ -6,6 +6,7 @@ from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from falkordb import Edge, Node, Path
 
 from graphrag_sdk.core.exceptions import GraphRAGError
@@ -375,9 +376,37 @@ async def test_expand_triples_ranks_by_the_question_when_given_its_vector():
     store = FakeGraphStore([("r.src_name", lambda c, p: result([]))])
     await ops.expand_triples(store, ["e1"], hops=1, query_vector=[0.1, 0.2])
     call = store.calls[0]
-    assert "vec.cosineDistance(r.embedding, vecf32($qv))" in call["cypher"]
-    assert "CASE WHEN r.embedding IS NULL THEN 3.0" in call["cypher"]
+    # Only a vector reaches cosineDistance; anything else ranks last (3.0).
+    assert (
+        "coalesce(vec.cosineDistance(CASE WHEN typeOf(r.embedding) = 'Vectorf32' "
+        "THEN r.embedding END, vecf32($qv)), 3.0)"
+    ) in call["cypher"]
     assert call["params"]["qv"] == [0.1, 0.2]
+
+
+async def test_expand_triples_walks_unranked_when_ranking_is_rejected(caplog):
+    from graphrag_sdk.core.exceptions import DatabaseError
+
+    row = ["A", "KNOWS", "B", "", "b", 1, []]
+    store = FakeGraphStore(
+        [
+            ("cosineDistance", lambda c, p: DatabaseError("Vector dimension mismatch")),
+            ("RELATES", lambda c, p: result([row])),
+        ]
+    )
+    with caplog.at_level("WARNING"):
+        triples = await ops.expand_triples(store, ["a"], hops=1, query_vector=[0.1, 0.2])
+    assert [(t["source"], t["target"]) for t in triples] == [("A", "B")]
+    assert "walks them unranked" in caplog.text
+
+
+async def test_expand_triples_raises_when_the_database_is_unreachable():
+    from graphrag_sdk.core.exceptions import DatabaseUnavailableError
+
+    store = FakeGraphStore([("RELATES", lambda c, p: DatabaseUnavailableError("down"))])
+    with pytest.raises(DatabaseUnavailableError):
+        await ops.expand_triples(store, ["a"], hops=1, query_vector=[0.1, 0.2])
+    assert len(store.calls) == 1
 
 
 async def test_expand_triples_shows_a_relationship_tables_values():

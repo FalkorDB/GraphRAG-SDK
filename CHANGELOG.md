@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **One edge whose embedding is not a vector no longer empties the relation
+  walk** ([#413](https://github.com/FalkorDB/GraphRAG-SDK/issues/413),
+  regression in 1.7.0). Since 1.7.0 the walk ranks edges by their embedding's
+  cosine distance to the question, in one query for all the top entities. An
+  embedding stored as a list (a client that reads `properties(r)` gets the
+  vector back as a list and writes the list back) or a string failed that
+  query, so retrieval returned no relationships at all, and the agent's
+  `retrieve` tool failed. Such an edge now ranks with the edges that have no
+  embedding. A vector of another dimension (another embedding model) cannot
+  be checked inside a query; when FalkorDB rejects the ranking, the walk runs
+  again unranked and logs a warning. The relationship vector search's scan,
+  used when the RELATES vector index is missing, skips non-vector embeddings
+  too.
+- **Text-to-Cypher no longer steers rows to the entity description**
+  ([#414](https://github.com/FalkorDB/GraphRAG-SDK/issues/414), regression in
+  1.7.0). A rule added in 1.7.0 named `e.description` as the property to
+  return, so lookups came back with each entity's description, a summary of
+  every passage that mentions it, which could bury the answer. The prompt now
+  asks for `name` and the schema's properties that answer the question, and
+  for the description only when the question asks what the entity is; its
+  examples no longer return it.
+- **Text-to-Cypher knows which labels a relation connects**
+  ([#412](https://github.com/FalkorDB/GraphRAG-SDK/issues/412)). Every edge is
+  `RELATES`, and the prompt listed only the relation types, so the model
+  guessed the far label; a wrong guess ran, returned no rows, and the question
+  was answered from unrelated passages. The prompt now shows each relation's
+  declared patterns, source first (`HAS_ROLE: (:Person)->(:Department)`), with
+  one example query. Relations without patterns are listed as before.
+
+## [1.7.1] - 2026-11-24
+
+### Fixed
+
+- **The SDK imports on Python 3.10 under macOS 27.** scipy 1.15 is the last
+  series for Python 3.10, and its macOS wheels include gfortran-built modules
+  (PROPACK, three ODE solvers and COBYLA) that the macOS 27 loader refuses: "section
+  '__DATA/__thread_bss' has a zero-fill section type, but offset field is not
+  zero". `import graphrag_sdk` reaches one of them through
+  `scipy.cluster.hierarchy`, and so does the default GLiNER model's load, so
+  both failed. On Python 3.10 under macOS, scipy is now held below 1.15
+  (1.14.1 loads). Other platforms and Python 3.11+ keep `scipy>=1.11,<2`.
+  Earlier SDK versions were affected too; on one of them, installing
+  `scipy<1.15` fixes it.
+
 ## [1.7.0] - 2026-11-23
 
 Retrieval context reads the same in every strategy, one edge per relation
