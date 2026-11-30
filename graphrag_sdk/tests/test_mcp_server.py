@@ -131,7 +131,10 @@ class TestCallTool:
         rag = FakeRAG()
 
         async def fail(**kwargs: Any) -> Any:
-            raise RuntimeError("upstream said api_key=supersecret sk-abcdef1234567890")
+            raise RuntimeError(
+                "upstream said api_key=supersecret sk-abcdef1234567890 "
+                "password='quoted secret here'"
+            )
 
         rag.ingest = fail  # type: ignore[method-assign]
         with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
@@ -139,6 +142,7 @@ class TestCallTool:
         record = caplog.records[-1]
         assert record.exc_info is None and "RuntimeError" in record.getMessage()
         assert "supersecret" not in caplog.text and "abcdef1234567890" not in caplog.text
+        assert "quoted secret here" not in caplog.text and "password='***'" in caplog.text
 
     @pytest.mark.parametrize(
         "exc, expected",
@@ -186,7 +190,7 @@ class TestCallTool:
         async def fail(**kwargs: Any) -> Any:
             raise ToolError(
                 "Call failed: Authorization: Bearer abc.def-123 key sk-proj-ABCDEF123456",
-                hint="api_key=supersecret",
+                hint="api_key=supersecret password='quoted secret here'",
             )
 
         rag.ingest = fail  # type: ignore[method-assign]
@@ -194,6 +198,7 @@ class TestCallTool:
         assert "abc.def-123" not in text and "ABCDEF123456" not in text
         assert "supersecret" not in text
         assert "Bearer ***" in text and "sk-***" in text and "api_key=***" in text
+        assert "quoted secret here" not in text and "password='***'" in text
 
     @pytest.mark.parametrize(
         "secret, shown",
@@ -210,7 +215,46 @@ class TestCallTool:
         assert redact(secret) == shown
 
     @pytest.mark.parametrize(
-        "text", ["max_tokens=10", "hotkey=x", "see http://example.com:8080/a@b", "cost: 40"]
+        "secret, shown",
+        [
+            ("api_key='0123456789abcdef0123'", "api_key='***'"),
+            ('password="hunter2xyz"', 'password="***"'),
+            (
+                "AzureOpenAI(api_key='abc123', api_version='2024')",
+                "AzureOpenAI(api_key='***', api_version='2024')",
+            ),
+            ("token: 'abc123'", "token: '***'"),
+            ("password='correct horse battery'", "password='***'"),
+            ('{"password": "correct horse battery"}', '{"password": "***"}'),
+            ('password="it\'s here"', 'password="***"'),
+            (r"password='it\'s still secret' rest", r"password='***' rest"),
+            (r'password="say \"hi\" now" rest', r'password="***" rest'),
+            (r'{"password": "a\"b c"}', r'{"password": "***"}'),
+            (r"password='ab\\' rest", r"password='***' rest"),
+            ("password='abc123 and more\nnext line", "password='***\nnext line"),
+            ("password='abc123\rconnection refused", "password='***\rconnection refused"),
+            ("password='abc123\r\nnext line", "password='***\r\nnext line"),
+        ],
+    )
+    def test_redact_masks_quoted_values_after_a_bare_name(self, secret, shown):
+        assert redact(secret) == shown
+
+    def test_redact_masks_a_repr_of_a_secret_with_both_quotes(self):
+        secret = 'it\'s "x" 123'
+        shown = redact(f"Client(api_key={secret!r}, timeout=30)")
+        assert "123" not in shown and "x" not in shown
+        assert shown == "Client(api_key='***', timeout=30)"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "max_tokens=10",
+            "hotkey=x",
+            "see http://example.com:8080/a@b",
+            "cost: 40",
+            "max_tokens='10'",
+            "password=''",
+        ],
     )
     def test_redact_leaves_ordinary_text(self, text):
         assert redact(text) == text
@@ -220,6 +264,21 @@ class TestCallTool:
         start = time.perf_counter()
         assert redact(text) == text
         assert time.perf_counter() - start < 0.5  # was 2 to 20 s
+
+    @pytest.mark.parametrize(
+        "text, shown",
+        [
+            ("password='" + "a" * 40_000, "password='***"),
+            ('password="' + "a'" * 20_000, 'password="***'),
+            ("token='a' " * 10_000, "token='***' " * 10_000),
+            ("password='" + "\\a" * 20_000, "password='***"),
+            ("password='" + "\\" * 40_001, "password='***\\"),
+        ],
+    )
+    def test_redact_is_fast_on_long_quoted_values(self, text, shown):
+        start = time.perf_counter()
+        assert redact(text) == shown
+        assert time.perf_counter() - start < 0.5
 
     def test_redact_still_masks_after_a_long_run(self):
         text = "_" * 5000 + " OPENAI_API_KEY=abc123 " + "a-" * 2000 + "redis://u:hunter2@db"

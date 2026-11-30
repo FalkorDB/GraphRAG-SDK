@@ -307,6 +307,13 @@ def fit_json(data: dict[str, Any], max_chars: int = MAX_RESULT_CHARS) -> str:
 #: A secret's name: ``api_key``, ``token``, ``password``, also inside an
 #: environment-style name (``OPENAI_API_KEY``, ``AZURE_OPENAI_KEY``).
 _SECRET_NAME = r"[A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|_key)"
+#: A quoted secret value, masked up to its closing quote, spaces included, so
+#: ``password='my pass'`` hides all of it. A backslash escape is part of the
+#: value, so a repr's ``'it\'s'`` is not cut at the escaped quote. With no
+#: closing quote it runs to the end of the line (``\r`` or ``\n``). The two
+#: branches of the loop start with different characters (a backslash or not)
+#: and nothing after the loop can fail, so it never backtracks.
+_QUOTED_VALUE = r"(?P<q>['\"])(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+(?P<qe>(?P=q)?)"
 _SECRET_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
     # Hugging Face access token
@@ -318,14 +325,18 @@ _SECRET_PATTERNS = (
     (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/:@]*:[^\s/@]+@"), r"\1***:***@"),
     # A quoted key, as in a dict or JSON: {'api_key': 'value'}
     (
-        re.compile(rf"(?i)(['\"]{_SECRET_NAME}['\"]\s*:\s*)(['\"]?)[^\s,;'\"}}]+"),
-        r"\1\2***",
+        re.compile(rf"(?i)(['\"]{_SECRET_NAME}['\"]\s*:\s*)(?:{_QUOTED_VALUE}|[^\s,;'\"}}]+)"),
+        r"\1\g<q>***\g<qe>",
     ),
-    # key=value. The name starts only where a name cannot continue, so a
-    # long run of "_" is scanned once, not once per character.
+    # key=value or key: value, the value bare or quoted, as in a repr of
+    # keyword arguments: api_key='value'. The name starts only where a name
+    # cannot continue, so a long run of "_" is scanned once, not once per
+    # character.
     (
-        re.compile(rf"(?i)(?<![A-Za-z0-9_])({_SECRET_NAME})(\s*[=:]\s*)[^\s,;'\"]+"),
-        r"\1\2***",
+        re.compile(
+            rf"(?i)(?<![A-Za-z0-9_])({_SECRET_NAME})(\s*[=:]\s*)(?:{_QUOTED_VALUE}|[^\s,;'\"]+)"
+        ),
+        r"\1\2\g<q>***\g<qe>",
     ),
 )
 
@@ -349,7 +360,7 @@ _DATABASE_MODULES = ("redis", "falkordb")
 
 def redact(text: str) -> str:
     """Mask API keys (``sk-…``), bearer tokens, URL credentials and
-    ``key=value`` / ``'key': value`` secrets."""
+    ``key=value`` / ``key='value'`` / ``'key': 'value'`` secrets."""
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text

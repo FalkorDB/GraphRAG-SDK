@@ -50,6 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extracted, since `prepare()` runs before the cache is checked: such an
   update fails with `ModelLoadError` where the model cannot load (offline,
   not downloaded), and the first one in a process pays for the load.
+- **MCP error text masks a quoted secret after a bare name.** `redact()` left
+  `api_key='...'` and `password="..."` as they were: the `key=value` pattern
+  stopped at a quote. That is how a provider error prints keyword arguments, so
+  a key with no `sk-` prefix (an Azure key, say) reached the server log and the
+  client. Quoted values are now masked up to the closing quote, spaces
+  included, after a bare name and after a quoted one (`{"password": "a b"}`
+  used to keep everything after the first space). An escaped quote, as a repr
+  writes one (`'it\'s'`), does not end the value; with no closing quote, the
+  mask stops at the end of the line.
 
 ## [1.7.1] - 2026-11-24
 
