@@ -87,6 +87,15 @@ def _pattern_label(label: str) -> str:
     return f"`{sanitize_cypher_label(label)}`"
 
 
+def _names_a_label(label: str) -> bool:
+    """Whether ``label`` is left with a name once quoted (not blank, not only backticks)."""
+    try:
+        sanitize_cypher_label(label)
+    except ValueError:
+        return False
+    return True
+
+
 _NON_ENTITY_COLUMNS = re.compile(
     r"(^|_)(rel|rels|relation|relationship|type|types|label|labels)(_|$|\d)"
 )
@@ -173,10 +182,11 @@ def render_ontology_block(ontology: Ontology | None) -> str:
     for name, (typ, desc) in union_rel_props.items():
         d = f" — {desc}" if desc else ""
         lines.append(f"      - {name} ({typ}){d}  # declared on RELATES via rel_type filters")
-    # A pattern with a blank endpoint names no label (``Relation`` accepts
-    # one), so it is left out: quoting it would raise and fail the prompt.
+    # A pattern with an endpoint that names no label (blank, or only
+    # backticks; ``Relation`` accepts either) is left out: quoting it would
+    # raise and fail the prompt.
     shown = [
-        (r, [(s, t) for s, t in r.patterns if s.strip() and t.strip()])
+        (r, [(s, t) for s, t in r.patterns if _names_a_label(s) and _names_a_label(t)])
         for r in (ontology.relations if ontology is not None else [])
     ]
     patterned = [(r, pairs) for r, pairs in shown if pairs]

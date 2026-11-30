@@ -358,9 +358,10 @@ class TestRenderSchemaBlock:
         assert "(:Person)->(:`Sales Team`)" in block
         assert "For example" not in block
 
-    def test_a_pattern_with_a_blank_endpoint_is_left_out(self):
-        # Relation accepts a blank endpoint; quoting one would raise and fail
-        # the whole prompt, so only the valid patterns are shown.
+    def test_a_pattern_with_an_endpoint_that_names_no_label_is_left_out(self):
+        # Relation accepts a blank endpoint or one of only backticks; quoting
+        # either would raise and fail the whole prompt, so only the valid
+        # patterns are shown.
         from graphrag_sdk.core.models import Entity, Ontology, Relation
         from graphrag_sdk.retrieval.strategies.cypher_generation import build_ontology_prompt
 
@@ -369,7 +370,7 @@ class TestRenderSchemaBlock:
                 entities=[Entity(label="Person"), Entity(label="Sales Team")],
                 relations=[
                     Relation(label="MEMBER_OF", patterns=[(" ", "Person"), ("Person", "Sales Team")]),
-                    Relation(label="KNOWS", patterns=[("", "Person")]),
+                    Relation(label="KNOWS", patterns=[("", "Person"), ("Person", "``")]),
                 ],
             ),
             "List every person.",
