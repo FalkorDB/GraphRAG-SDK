@@ -899,7 +899,7 @@ class TestExpandRelationships:
         )
 
         async def query_raw(cypher, params=None):
-            if "AND r.embedding IS NULL" in cypher:
+            if "AND typeOf(r.embedding) <> 'Vectorf32'" in cypher:
                 return MagicMock(result_set=[])
             return MagicMock(result_set=next(rounds))
 
@@ -1418,7 +1418,7 @@ class TestRelationshipExpansion:
         async def query_raw(cypher, params=None):
             result = MagicMock()
             result.result_set = []
-            if "AND r.embedding IS NULL" in cypher:
+            if "AND typeOf(r.embedding) <> 'Vectorf32'" in cypher:
                 return result  # the unembedded-edge query: none here
             seen.append((cypher, params or {}))
             if len(seen) == 1:
@@ -1438,7 +1438,10 @@ class TestRelationshipExpansion:
 
         first = seen[0][0]
         assert "-[r:RELATES]-(b:__Entity__)" in first  # undirected: incoming edges count
-        assert "vec.cosineDistance(r.embedding, vecf32($qv))" in first
+        assert (
+            "vec.cosineDistance(CASE WHEN typeOf(r.embedding) = 'Vectorf32' "
+            "THEN r.embedding END, vecf32($qv))"
+        ) in first
         assert seen[0][1]["qv"] == [0.1, 0.2]
         # Round 2 expands the far ends, closest edge first.
         assert seen[1][1]["eids"] == ["paris__loc", "bob__person", "eve__person"]
@@ -1454,7 +1457,7 @@ class TestRelationshipExpansion:
         calls: list[list[str]] = []
 
         async def query_raw(cypher, params=None):
-            if "AND r.embedding IS NULL" not in cypher:
+            if "AND typeOf(r.embedding) <> 'Vectorf32'" not in cypher:
                 calls.append(params["eids"])
             result = MagicMock()
             # Every entity points back at "a": nothing new to expand after round 1.
@@ -1476,6 +1479,35 @@ class TestRelationshipExpansion:
         lines = await expand_relationships(store, [("x", {"name": "X"})], max_relationships=1)
         assert lines == ["X —[R]→ Y"]
         assert "cosineDistance" not in store.query_raw.call_args_list[0][0][0]
+
+    async def test_a_rejected_ranking_walks_again_unranked(self, caplog):
+        # An edge embedded with another model fails cosineDistance on its
+        # dimension, which Cypher cannot check first. The entities keep
+        # their relationships, unranked, and the log says why.
+        from graphrag_sdk.core.exceptions import DatabaseError
+
+        async def query_raw(cypher, params=None):
+            if "cosineDistance" in cypher:
+                raise DatabaseError("Vector dimension mismatch, expected 2 but got 3")
+            result = MagicMock()
+            result.result_set = [["X", "R", "Y", "", "", 0.0, "y"]]
+            return result
+
+        store = MagicMock()
+        store.query_raw = AsyncMock(side_effect=query_raw)
+        with caplog.at_level("WARNING"):
+            lines = await expand_relationships(store, [("x", {"name": "X"})], query_vector=[0.1])
+        assert lines == ["X —[R]→ Y"]
+        assert "walks them unranked" in caplog.text and "dimension mismatch" in caplog.text
+
+    async def test_an_unreachable_database_is_not_asked_again_unranked(self):
+        from graphrag_sdk.core.exceptions import DatabaseUnavailableError
+
+        store = MagicMock()
+        store.query_raw = AsyncMock(side_effect=DatabaseUnavailableError("down"))
+        lines = await expand_relationships(store, [("x", {"name": "X"})], query_vector=[0.1])
+        assert lines == []
+        assert store.query_raw.await_count == 1
 
     async def test_relationship_lines_already_in_facts_are_not_repeated(
         self, mp_graph_store, mp_vector_store, mp_embedder, mp_llm

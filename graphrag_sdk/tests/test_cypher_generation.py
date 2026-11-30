@@ -305,6 +305,41 @@ class TestRenderSchemaBlock:
         assert "since (DATE)" in block
         assert "WORKS_AT" in block
 
+    def test_a_relation_shows_the_labels_it_connects(self):
+        # Every edge is RELATES, so without its declared patterns the model
+        # guesses the far label, and a valid query returns no rows (#412).
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block
+
+        s = Ontology(
+            entities=[Entity(label="Person"), Entity(label="Department"), Entity(label="Team")],
+            relations=[
+                Relation(
+                    label="HAS_ROLE", patterns=[("Person", "Department"), ("Person", "Team")]
+                ),
+                Relation(label="KNOWS"),
+            ],
+        )
+        block = render_ontology_block(s)
+        assert "      - HAS_ROLE: (:Person)->(:Department), (:Person)->(:Team)\n" in block
+        assert "      - KNOWS\n" in block  # no patterns: any labels
+        assert (
+            "For example: `MATCH (a:Person)-[r:RELATES]->(b:Department) "
+            "WHERE r.rel_type = 'HAS_ROLE'`"
+        ) in block
+
+    def test_relations_without_patterns_keep_the_one_line_list(self):
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block
+
+        s = Ontology(
+            entities=[Entity(label="Person")],
+            relations=[Relation(label="KNOWS"), Relation(label="LIKES")],
+        )
+        block = render_ontology_block(s)
+        assert "Allowed `rel_type` values: KNOWS, LIKES" in block
+        assert "For example" not in block
+
 
 class TestBuildSchemaPrompt:
     def test_includes_question_and_schema(self):
@@ -329,6 +364,19 @@ class TestBuildSchemaPrompt:
         assert "Who is older than 30?" in prompt
         assert "age (INTEGER)" in prompt
         assert ".age" in prompt  # synthesized numeric-filter example
+
+    def test_rows_are_not_steered_to_the_entity_description(self):
+        # An entity's description sums up every passage that mentions it, so
+        # a lookup row carrying it reads as off-topic evidence (issue #414).
+        # The prompt asks for it only when the question asks what the entity
+        # is, and no example returns it.
+        import re
+
+        from graphrag_sdk.retrieval.strategies.cypher_generation import build_ontology_prompt
+
+        prompt = build_ontology_prompt(None, "List every person in the finance team.")
+        assert "`description` only when the question asks what the entity is" in prompt
+        assert not re.findall(r"RETURN[^\n`]*\b\w+\.description\b", prompt)
 
 
 class TestValidateCypherWithSchema:

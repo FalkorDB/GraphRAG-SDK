@@ -635,10 +635,11 @@ class VectorStore:
                 "missing, ensure_indices() creates it."
             )
 
-        # Fallback: Cypher-based cosine distance scan
+        # Fallback: Cypher-based cosine distance scan. Only vectors: an
+        # embedding a client wrote back as a list would fail the whole scan.
         fallback_query = (
             "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
-            "WHERE r.embedding IS NOT NULL "
+            "WHERE typeOf(r.embedding) = 'Vectorf32' "
             "WITH a, r, b, vec.cosineDistance(r.embedding, vecf32($vector)) AS dist "
             f"RETURN {_RELATES_HIT_COLUMNS}, (1-dist) AS score, {_RELATES_HIT_VALUES} "
             "ORDER BY dist ASC, src_id, tgt_id, type, description, fact LIMIT $top_k"

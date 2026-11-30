@@ -100,7 +100,8 @@ def render_ontology_block(ontology: Ontology | None) -> str:
     ``Neo4jPropertyGraphStore.get_schema_str()``. Always emits the reserved
     SDK keys (``name``, ``description`` on entities; ``rel_type``, ``fact``,
     ``src_name``, ``tgt_name`` on RELATES) so the LLM still knows about them
-    even when the ontology declares no custom properties.
+    even when the ontology declares no custom properties. A relation with
+    declared ``patterns`` is shown with the labels it connects, source first.
     """
     labels: list[str]
     rel_labels: list[str]
@@ -156,7 +157,25 @@ def render_ontology_block(ontology: Ontology | None) -> str:
     for name, (typ, desc) in union_rel_props.items():
         d = f" — {desc}" if desc else ""
         lines.append(f"      - {name} ({typ}){d}  # declared on RELATES via rel_type filters")
-    if rel_labels:
+    patterned = [r for r in ontology.relations if r.patterns] if ontology is not None else []
+    if patterned:
+        # Every edge is RELATES, so only the declared patterns say which
+        # labels a relation joins, and in which direction: ingestion keeps
+        # only the edges that match one, pointing from source to target.
+        # Without them the model guesses the far label and a valid query
+        # returns no rows (issue #412).
+        lines.append(
+            "    Allowed `rel_type` values, with the entity labels each one connects "
+            "(edges point from the first label to the second):"
+        )
+        for r in ontology.relations:
+            pairs = ", ".join(f"(:{src})->(:{tgt})" for src, tgt in r.patterns)
+            lines.append(f"      - {r.label}: {pairs}" if pairs else f"      - {r.label}")
+        rel, (src, tgt) = patterned[0].label, patterned[0].patterns[0]
+        lines.append(
+            f"    For example: `MATCH (a:{src})-[r:RELATES]->(b:{tgt}) WHERE r.rel_type = '{rel}'`"
+        )
+    elif rel_labels:
         lines.append("    Allowed `rel_type` values: " + ", ".join(rel_labels))
     else:
         from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
@@ -235,8 +254,11 @@ You are a Cypher query generator for a FalkorDB graph database.
 6. Generate READ-ONLY queries only — no CREATE, DELETE, SET, MERGE, REMOVE.
 7. Always include a RETURN clause.
 8. Give the first node pattern a label (`__Entity__`, an entity type, `Chunk`
-   or `Document`), and RETURN properties (`e.name`, `e.description`), never
-   whole nodes or edges.
+   or `Document`), and RETURN properties, never whole nodes or edges: `name`
+   and the schema's properties that answer the question. Return an entity's
+   `description` only when the question asks what the entity is: it sums up
+   every passage that mentions the entity, so for any other question it is
+   off topic and can hide the answer.
 
 ## Strategy: use entity TYPE LABELS for routing, not rel_type
 Instead of guessing the exact rel_type string, leverage the typed entity labels:
@@ -244,7 +266,7 @@ Instead of guessing the exact rel_type string, leverage the typed entity labels:
 - To find locations: `MATCH (l:Location)-[:RELATES]-(e)`
 - To find connections: `MATCH (a)-[:RELATES]-(b)` with entity name filters
 - To count: `RETURN count(DISTINCT e)` or `RETURN count(r)`
-- To list all of a type: `MATCH (e:Technology) RETURN e.name, e.description LIMIT 25`
+- To list all of a type: `MATCH (e:Technology) RETURN e.name LIMIT 25`
 
 ## Examples
 
@@ -262,7 +284,7 @@ LIMIT 25
 Question: "What locations are mentioned in the story?"
 ```cypher
 MATCH (l:Location)
-RETURN l.name AS location, l.description AS description
+RETURN l.name AS location
 LIMIT 25
 ```
 

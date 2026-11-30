@@ -196,6 +196,21 @@ class TestRelationshipSearch:
         assert results[0]["score"] == pytest.approx(1.0, abs=1e-6)
         assert [(r["src_id"], r["tgt_id"]) for r in results] == [("a", "b"), ("c", "a")]
 
+    async def test_a_list_embedding_does_not_hide_edges_from_the_scan(self, conn):
+        # A client that writes back what ``properties(r)`` returned stores
+        # the vector as a list, which cosineDistance rejects.
+        await self._graph_with_embedded_edges(conn)
+        await conn.query(
+            "MATCH (b:__Entity__ {id: 'b'}), (c:__Entity__ {id: 'c'}) "
+            "CREATE (b)-[:RELATES {rel_type: 'EMPLOYS', fact: 'Acme employs Bob', "
+            "embedding: [1.0, 0.0, 0.0]}]->(c)"
+        )
+        store = VectorStore(conn, embedding_dimension=3)  # no index: the scan
+
+        results = await store.search_relationships([1.0, 0.0, 0.0], top_k=3)
+
+        assert [r["fact"] for r in results] == ["Alice works at Acme", "Bob knows Alice"]
+
     async def test_edges_are_found_through_the_index(self, conn, monkeypatch):
         # Index first, then data: an index built over existing nodes fills in
         # the background, and a search right away can see only part of it.
