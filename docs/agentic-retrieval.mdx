@@ -148,7 +148,7 @@ Claude Code / Cursor config:
 }
 ```
 
-The server must embed questions the way the graph was built. This config serves the [Getting Started](/getting-started) graph, which uses `text-embedding-3-large` at 256 dimensions. With the embedder defaults (`text-embedding-3-small`, 1536 dimensions), `retrieve` fails with a `ConfigError`: `graph was built with dimension 256 but current config is 1536`.
+The server must embed questions the way the graph was built. This config serves the [Getting Started](/getting-started) graph, which uses `text-embedding-3-large` at 256 dimensions. With the embedder defaults (`text-embedding-3-small`, 1536 dimensions), `retrieve` fails with a `ConfigError` (`Embedding model mismatch`). With the right model but no `GRAPHRAG_EMBED_DIM`, the server uses the model's native 3072 dimensions, and `retrieve` fails with `Embedding dimension mismatch: graph was built with dimension 256 but current config is 3072`.
 
 Configuration comes from `FALKOR_HOST`, `FALKOR_PORT`, `FALKOR_USERNAME`, `FALKOR_PASSWORD`, `GRAPHRAG_GRAPH`, `GRAPHRAG_MODEL`, `GRAPHRAG_EMBED_MODEL`, `GRAPHRAG_EMBED_DIM`, `GRAPHRAG_EMBED_SEND_DIMENSIONS`, `GRAPHRAG_MCP_READ_ONLY` and `GRAPHRAG_MCP_FILES_ROOT`. `GRAPHRAG_EMBED_DIM` defaults to the model's native size (3072 for `text-embedding-3-large`, otherwise 1536); when it is set, it is sent to `text-embedding-3` models as `dimensions`. Set `GRAPHRAG_EMBED_SEND_DIMENSIONS=true` to send it to a model whose name does not say `text-embedding-3`, such as an Azure deployment. A server reads files only when given `--files-root` (or `GRAPHRAG_MCP_FILES_ROOT`); without it, `ingest` takes text only. The LLM and embedder serve `retrieve` and `ingest`; the other read tools need neither.
 
