@@ -141,3 +141,66 @@ async def test_inactive_chunk_ids_finds_pending_and_deleted_documents(seeded):
 
     ids = ["c_live", "c_row", "c_pend", "c_gone", "c2_live", "c2_pend"]
     assert set(await inactive_chunk_ids(seeded, ids)) == {"c_pend", "c_gone", "c2_pend"}
+
+
+# Edge embeddings no SDK write makes: a list (a client that reads
+# ``properties(r)`` gets the vector back as a list, and writing that back
+# stores a list) and a string. Neither may cost Alice her other edges.
+FOREIGN_EMBEDDINGS = f"""
+CREATE (a:__Entity__:Person {{id: 'a', name: 'Alice'}}),
+       (b:__Entity__:Person {{id: 'b', name: 'Bob'}}),
+       (c:__Entity__:Person {{id: 'c', name: 'Carol'}}),
+       (d:__Entity__:Person {{id: 'd', name: 'Dan'}}),
+       (a)-[:RELATES {{rel_type: 'KNOWS', description: 'Alice knows Bob.',
+                       embedding: {NEAR}}}]->(b),
+       (a)-[:RELATES {{rel_type: 'KNOWS', description: 'Alice knows Carol.',
+                       embedding: [1.0, 0.0, 0.0, 0.0]}}]->(c),
+       (a)-[:RELATES {{rel_type: 'KNOWS', description: 'Alice knows Dan.',
+                       embedding: 'not a vector'}}]->(d)
+"""
+
+# An edge embedded by another model: a vector of another dimension.
+OTHER_DIMENSION = """
+MATCH (a:__Entity__ {id: 'a'})
+CREATE (a)-[:RELATES {rel_type: 'KNOWS', description: 'Alice knows Eve.',
+                      embedding: vecf32([1.0, 0.0])}]->(:__Entity__:Person {id: 'e', name: 'Eve'})
+"""
+
+
+async def test_the_walk_ranks_a_non_vector_embedding_last_instead_of_failing(graph):
+    from graphrag_sdk.retrieval.strategies.relationship_expansion import expand_relationships
+
+    await rows(graph, FOREIGN_EMBEDDINGS)
+    lines = await expand_relationships(graph, [("a", {"name": "Alice"})], query_vector=QV)
+    assert lines[0] == "Alice —[KNOWS]→ Bob: Alice knows Bob."
+    assert sorted(lines[1:]) == [
+        "Alice —[KNOWS]→ Carol: Alice knows Carol.",
+        "Alice —[KNOWS]→ Dan: Alice knows Dan.",
+    ]
+
+
+async def test_the_walk_goes_unranked_on_an_embedding_of_another_dimension(graph):
+    from graphrag_sdk.retrieval.strategies.relationship_expansion import expand_relationships
+
+    await rows(graph, FOREIGN_EMBEDDINGS)
+    await rows(graph, OTHER_DIMENSION)
+    lines = await expand_relationships(graph, [("a", {"name": "Alice"})], query_vector=QV)
+    assert {line.split("→ ")[1].split(":")[0] for line in lines} == {"Bob", "Carol", "Dan", "Eve"}
+
+
+async def test_the_agent_walk_ranks_a_non_vector_embedding_last_instead_of_failing(graph):
+    from graphrag_sdk.tools.graph_ops import expand_triples
+
+    await rows(graph, FOREIGN_EMBEDDINGS)
+    triples = await expand_triples(graph, ["a"], hops=1, cap=10, query_vector=QV)
+    assert triples[0]["target"] == "Bob"
+    assert sorted(t["target"] for t in triples[1:]) == ["Carol", "Dan"]
+
+
+async def test_the_agent_walk_goes_unranked_on_an_embedding_of_another_dimension(graph):
+    from graphrag_sdk.tools.graph_ops import expand_triples
+
+    await rows(graph, FOREIGN_EMBEDDINGS)
+    await rows(graph, OTHER_DIMENSION)
+    triples = await expand_triples(graph, ["a"], hops=1, cap=10, query_vector=QV)
+    assert sorted(t["target"] for t in triples) == ["Bob", "Carol", "Dan", "Eve"]
