@@ -204,18 +204,61 @@ class TestCallTool:
             ("OPENAI_API_KEY=abc123secret", "OPENAI_API_KEY=***"),
             ("AZURE_OPENAI_KEY=abcdef123", "AZURE_OPENAI_KEY=***"),
             ("FALKOR_PASSWORD=hunter2", "FALKOR_PASSWORD=***"),
+            # A quoted value after an unquoted name, the way Python prints
+            # arguments: an Azure key (no sk- prefix) in a provider error.
+            ("password='hunter2xyz'", "password='***'"),
+            ('api_key="abcd1234efgh"', 'api_key="***"'),
+            (
+                "AzureOpenAI(api_key='abcd1234efgh', azure_endpoint='https://x')",
+                "AzureOpenAI(api_key='***', azure_endpoint='https://x')",
+            ),
+            # A quoted value is masked to its closing quote: past spaces, the
+            # other quote and an escaped quote.
+            ('{"password": "a b c"}', '{"password": "***"}'),
+            ('{"password":"a b c"}', '{"password":"***"}'),
+            ('password="ab\'cd"', 'password="***"'),
+            ('password="ab\\"cd"', 'password="***"'),
+            ("token='x y', model='m'", "token='***', model='m'"),
+            # A value cut off before its closing quote is masked to the line end.
+            ("api_key='abc def", "api_key='***'"),
+            # A token alone in a URL's userinfo, with no password.
+            ("https://ghp_abcdef123456@github.com/repo", "https://***@github.com/repo"),
+            # Userinfo ends before a query or fragment, so a secret there is
+            # masked as key=value, not cut at its "@".
+            ("https://example.com?password=p@ssword123", "https://example.com?password=***"),
+            ("https://example.com#token=t@k", "https://example.com#token=***"),
+            # A bare key=value value runs past "}"; only a dict value stops there.
+            ("password=prefix}suffix", "password=***"),
+            ("{'password': prefix}", "{'password': ***}"),
         ],
     )
     def test_redact_masks_credentials(self, secret, shown):
         assert redact(secret) == shown
 
     @pytest.mark.parametrize(
-        "text", ["max_tokens=10", "hotkey=x", "see http://example.com:8080/a@b", "cost: 40"]
+        "text",
+        [
+            "max_tokens=10",
+            "hotkey=x",
+            "see http://example.com:8080/a@b",
+            "cost: 40",
+            "max_tokens='10'",
+            'password = ""',
+        ],
     )
     def test_redact_leaves_ordinary_text(self, text):
         assert redact(text) == text
 
-    @pytest.mark.parametrize("text", ["_" * 40_000, "a-" * 20_000, "'" + "_" * 40_000])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "_" * 40_000,
+            "a-" * 20_000,
+            "'" + "_" * 40_000,
+            "https://" + "a" * 40_000,
+            "x=" + '"' * 40_000,
+        ],
+    )
     def test_redact_is_fast_on_long_runs(self, text):
         start = time.perf_counter()
         assert redact(text) == text

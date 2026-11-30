@@ -305,6 +305,91 @@ class TestRenderSchemaBlock:
         assert "since (DATE)" in block
         assert "WORKS_AT" in block
 
+    def test_a_relation_shows_the_labels_it_connects(self):
+        # Every edge is RELATES, so without its declared patterns the model
+        # guesses the far label, and a valid query returns no rows (#412).
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block
+
+        s = Ontology(
+            entities=[Entity(label="Person"), Entity(label="Department"), Entity(label="Team")],
+            relations=[
+                Relation(
+                    label="HAS_ROLE", patterns=[("Person", "Department"), ("Person", "Team")]
+                ),
+                Relation(label="KNOWS"),
+            ],
+        )
+        block = render_ontology_block(s)
+        assert "      - HAS_ROLE: (:Person)->(:Department), (:Person)->(:Team)\n" in block
+        assert "      - KNOWS\n" in block  # no patterns: any labels
+        assert (
+            "For example: `MATCH (a:Person)-[r:RELATES]->(b:Department) "
+            "WHERE r.rel_type = 'HAS_ROLE'`"
+        ) in block
+
+    def test_a_label_that_is_no_plain_identifier_is_quoted(self):
+        # Labels are not restricted, and the SDK writes them backtick-quoted:
+        # `(:Sales Team)` would teach invalid syntax. The example, itself in
+        # backticks with the relation as a string literal, takes a pattern
+        # that needs no quoting, and is left out when there is none.
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block
+
+        people = [Entity(label="Person"), Entity(label="Sales Team")]
+        block = render_ontology_block(
+            Ontology(
+                entities=people,
+                relations=[
+                    Relation(label="MEMBER_OF", patterns=[("Person", "Sales Team")]),
+                    Relation(label="KNOWS", patterns=[("Person", "Person")]),
+                ],
+            )
+        )
+        assert "      - MEMBER_OF: (:Person)->(:`Sales Team`)\n" in block
+        assert "For example: `MATCH (a:Person)-[r:RELATES]->(b:Person) " in block
+
+        block = render_ontology_block(
+            Ontology(
+                entities=people,
+                relations=[Relation(label="MEMBER_OF", patterns=[("Person", "Sales Team")])],
+            )
+        )
+        assert "(:Person)->(:`Sales Team`)" in block
+        assert "For example" not in block
+
+    def test_a_pattern_with_an_endpoint_that_names_no_label_is_left_out(self):
+        # Relation accepts a blank endpoint or one of only backticks; quoting
+        # either would raise and fail the whole prompt, so only the valid
+        # patterns are shown.
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import build_ontology_prompt
+
+        prompt = build_ontology_prompt(
+            Ontology(
+                entities=[Entity(label="Person"), Entity(label="Sales Team")],
+                relations=[
+                    Relation(label="MEMBER_OF", patterns=[(" ", "Person"), ("Person", "Sales Team")]),
+                    Relation(label="KNOWS", patterns=[("", "Person"), ("Person", "``")]),
+                ],
+            ),
+            "List every person.",
+        )
+        assert "      - MEMBER_OF: (:Person)->(:`Sales Team`)\n" in prompt
+        assert "      - KNOWS\n" in prompt
+
+    def test_relations_without_patterns_keep_the_one_line_list(self):
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block
+
+        s = Ontology(
+            entities=[Entity(label="Person")],
+            relations=[Relation(label="KNOWS"), Relation(label="LIKES")],
+        )
+        block = render_ontology_block(s)
+        assert "Allowed `rel_type` values: KNOWS, LIKES" in block
+        assert "For example" not in block
+
 
 class TestBuildSchemaPrompt:
     def test_includes_question_and_schema(self):
@@ -329,6 +414,19 @@ class TestBuildSchemaPrompt:
         assert "Who is older than 30?" in prompt
         assert "age (INTEGER)" in prompt
         assert ".age" in prompt  # synthesized numeric-filter example
+
+    def test_rows_are_not_steered_to_the_entity_description(self):
+        # An entity's description sums up every passage that mentions it, so
+        # a lookup row carrying it reads as off-topic evidence (issue #414).
+        # The prompt asks for it only when the question asks what the entity
+        # is, and no example returns it.
+        import re
+
+        from graphrag_sdk.retrieval.strategies.cypher_generation import build_ontology_prompt
+
+        prompt = build_ontology_prompt(None, "List every person in the finance team.")
+        assert "`description` only when the question asks what the entity is" in prompt
+        assert not re.findall(r"RETURN[^\n`]*\b\w+\.description\b", prompt)
 
 
 class TestValidateCypherWithSchema:

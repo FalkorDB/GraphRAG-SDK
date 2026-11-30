@@ -6,12 +6,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from graphrag_sdk.core.connection import is_database_fault
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.exceptions import LatencyBudgetExceededError
+from graphrag_sdk.core.exceptions import DatabaseError, LatencyBudgetExceededError
 from graphrag_sdk.retrieval.strategies.result_assembly import (
     format_relation_line,
     shown_attributes,
 )
+from graphrag_sdk.utils.cypher import cosine_distance, not_a_vector
 
 logger = logging.getLogger(__name__)
 
@@ -23,9 +25,10 @@ logger = logging.getLogger(__name__)
 # can return; the walk issues one query per round.
 _ROUNDS: tuple[tuple[int, int], ...] = ((15, 10), (8, 5), (5, 5))
 
-# Distance given to an edge with no embedding (written by finalize()), so it
-# ranks after every embedded edge instead of being dropped. Above 2.0, the
-# largest cosine distance, so it never ties an embedded edge.
+# Distance given to an edge with no embedding (written by finalize()), or one
+# whose embedding is not a vector (a list a client wrote back), so it ranks
+# after every embedded edge instead of being dropped. Above 2.0, the largest
+# cosine distance, so it never ties an embedded edge.
 _UNEMBEDDED_DISTANCE = 3.0
 
 # finalize() never embeds an edge only a relationship table owns, so with a
@@ -54,10 +57,7 @@ _EDGE_VALUES = "[k IN keys(r) WHERE k CONTAINS '__' AND NOT k ENDS WITH '__dropp
 def _distance_expr(edge: str, has_vector: bool) -> str:
     if not has_vector:
         return "0.0"
-    return (
-        f"CASE WHEN {edge}.embedding IS NULL THEN {_UNEMBEDDED_DISTANCE} "
-        f"ELSE vec.cosineDistance({edge}.embedding, vecf32($qv)) END"
-    )
+    return cosine_distance(f"{edge}.embedding", "qv", _UNEMBEDDED_DISTANCE)
 
 
 def _split_by_link(lines: list[tuple[float, int, str, int]], room: int) -> list:
@@ -116,7 +116,11 @@ async def expand_relationships(
     first-link lines. With ``query_vector``, edges without an embedding (a
     relationship table's own edges) are also fetched apart, a few per
     entity, and keep up to a fifth of the room, so a busy entity's document
-    edges cannot hide its table values.
+    edges cannot hide its table values. An edge whose embedding is not a
+    vector (a list a client wrote back) counts as one without an embedding.
+    If FalkorDB still rejects the ranked query (an edge embedding of another
+    dimension than the question's), the walk starts again unranked, so the
+    entities keep their relationships.
 
     ``exclude`` holds lines already shown elsewhere (the facts section); they
     are left out before the cap is split between links. An edge returned by
@@ -126,6 +130,23 @@ async def expand_relationships(
     Returns:
         List of formatted relationship strings, closest first.
     """
+    if query_vector is not None:
+        lines = await _walk(graph_store, entity_list, max_relationships, ctx, query_vector, exclude)
+        if lines is not None:
+            return lines
+    return await _walk(graph_store, entity_list, max_relationships, ctx, None, exclude) or []
+
+
+async def _walk(
+    graph_store: Any,
+    entity_list: list[tuple[str, dict]],
+    max_relationships: int,
+    ctx: Context | None,
+    query_vector: list[float] | None,
+    exclude: frozenset[str] | set[str],
+) -> list[str] | None:
+    """The walk :func:`expand_relationships` describes; ``None`` when
+    FalkorDB rejected ranking by ``query_vector``."""
     has_vector = query_vector is not None
     params_base: dict[str, Any] = {"qv": query_vector} if has_vector else {}
     scored: list[tuple[float, int, str, int]] = []  # (distance, order reached, line, round)
@@ -154,6 +175,18 @@ async def expand_relationships(
         except LatencyBudgetExceededError:
             raise
         except Exception as exc:
+            # Only FalkorDB rejecting the query (GraphStore raises it as
+            # DatabaseError) is the vector's fault; any other failure ends
+            # the walk as before rather than pass for a ranking problem.
+            if has_vector and isinstance(exc, DatabaseError) and not is_database_fault(exc):
+                logger.warning(
+                    "Relationship expansion could not rank edges by the question, so it "
+                    "walks them unranked: %s. An edge embedding of another dimension than "
+                    "the question's (another embedding model) does this; embed the "
+                    "graph's edges again with the current model.",
+                    exc,
+                )
+                return None
             logger.debug("Relationship expansion round %d failed: %s", round_no, exc)
             break
         rows = list(result.result_set)
@@ -167,7 +200,7 @@ async def expand_relationships(
                     _round_query(
                         str(_UNEMBEDDED_DISTANCE),
                         _UNEMBEDDED_PER_ENTITY,
-                        where="r.embedding IS NULL",
+                        where=not_a_vector("r.embedding"),
                     ),
                     params,
                 )
