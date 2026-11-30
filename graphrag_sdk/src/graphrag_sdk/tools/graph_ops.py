@@ -7,9 +7,11 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from graphrag_sdk.core.connection import is_missing_graph_error
+from graphrag_sdk.core.connection import is_database_fault, is_missing_graph_error
+from graphrag_sdk.core.exceptions import DatabaseError
 from graphrag_sdk.storage import system_store
 from graphrag_sdk.storage.graph_store import GraphStore
+from graphrag_sdk.utils.cypher import cosine_distance, not_a_vector
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +286,8 @@ def fact_body(fact: str, rel_type: str) -> str:
     return fact
 
 
-#: Distance of an edge without an embedding: after every cosine distance (at most 2.0).
+#: Distance of an edge without an embedding, or with one that is not a vector:
+#: after every cosine distance (at most 2.0).
 _UNEMBEDDED_DISTANCE = 3.0
 
 
@@ -343,7 +346,36 @@ async def expand_triples(
     embedding, so a hop of 5 rows or more keeps up to a fifth of its rows
     for those edges. A relationship table's own values (its signed
     columns) are shown in ``fact``; its stored fact is only a template.
+    An edge whose embedding is not a vector (a list a client wrote back)
+    counts as one without an embedding. If FalkorDB still rejects the
+    ranked query (an edge embedding of another dimension than the
+    question's), the walk starts again unranked instead of failing.
     """
+    if query_vector is not None:
+        try:
+            return await _walk_triples(store, seed_ids, hops, cap, per_hop_limit, query_vector)
+        except DatabaseError as exc:
+            if is_database_fault(exc):
+                raise
+            logger.warning(
+                "The relation walk could not rank edges by the question, so it walks "
+                "them unranked: %s. An edge embedding of another dimension than the "
+                "question's (another embedding model) does this; embed the graph's "
+                "edges again with the current model.",
+                exc,
+            )
+    return await _walk_triples(store, seed_ids, hops, cap, per_hop_limit, None)
+
+
+async def _walk_triples(
+    store: Any,
+    seed_ids: list[str],
+    hops: int,
+    cap: int,
+    per_hop_limit: int | None,
+    query_vector: list[float] | None,
+) -> list[dict[str, str]]:
+    """The walk :func:`expand_triples` describes."""
     triples: list[dict[str, str]] = []
     seen: set[tuple[str, str, str, str]] = set()
     seen_edges: list[int] = []
@@ -359,10 +391,7 @@ async def expand_triples(
             limit = min(limit, per_hop_limit)
         params: dict[str, Any] = {"ids": frontier, "seen_edges": list(seen_edges)}
         if query_vector is not None:
-            distance = (
-                f"CASE WHEN r.embedding IS NULL THEN {_UNEMBEDDED_DISTANCE} "
-                "ELSE vec.cosineDistance(r.embedding, vecf32($qv)) END"
-            )
+            distance = cosine_distance("r.embedding", "qv", _UNEMBEDDED_DISTANCE)
             params["qv"] = query_vector
         else:
             distance = "0.0"
@@ -377,7 +406,7 @@ async def expand_triples(
                 for row in _rows(
                     await _read(
                         store,
-                        _triples_query(str(_UNEMBEDDED_DISTANCE), "r.embedding IS NULL"),
+                        _triples_query(str(_UNEMBEDDED_DISTANCE), not_a_vector("r.embedding")),
                         {**params, "limit": limit // 5},
                     )
                 )
