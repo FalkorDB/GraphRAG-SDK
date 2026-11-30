@@ -1500,6 +1500,19 @@ class TestRelationshipExpansion:
         assert lines == ["X —[R]→ Y"]
         assert "walks them unranked" in caplog.text and "dimension mismatch" in caplog.text
 
+    async def test_a_failure_that_is_not_the_database_is_not_taken_for_a_ranking_problem(
+        self, caplog
+    ):
+        # Only FalkorDB rejecting the ranked query is the vector's fault;
+        # anything else ends the walk as before, with no unranked rerun.
+        store = MagicMock()
+        store.query_raw = AsyncMock(side_effect=RuntimeError("store bug"))
+        with caplog.at_level("WARNING"):
+            lines = await expand_relationships(store, [("x", {"name": "X"})], query_vector=[0.1])
+        assert lines == []
+        assert store.query_raw.await_count == 1
+        assert "unranked" not in caplog.text
+
     async def test_an_unreachable_database_is_not_asked_again_unranked(self):
         from graphrag_sdk.core.exceptions import DatabaseUnavailableError
 

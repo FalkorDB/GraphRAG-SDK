@@ -8,7 +8,7 @@ from typing import Any
 
 from graphrag_sdk.core.connection import is_database_fault
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.exceptions import LatencyBudgetExceededError
+from graphrag_sdk.core.exceptions import DatabaseError, LatencyBudgetExceededError
 from graphrag_sdk.retrieval.strategies.result_assembly import (
     format_relation_line,
     shown_attributes,
@@ -175,7 +175,10 @@ async def _walk(
         except LatencyBudgetExceededError:
             raise
         except Exception as exc:
-            if has_vector and not is_database_fault(exc):
+            # Only FalkorDB rejecting the query (GraphStore raises it as
+            # DatabaseError) is the vector's fault; any other failure ends
+            # the walk as before rather than pass for a ranking problem.
+            if has_vector and isinstance(exc, DatabaseError) and not is_database_fault(exc):
                 logger.warning(
                     "Relationship expansion could not rank edges by the question, so it "
                     "walks them unranked: %s. An edge embedding of another dimension than "

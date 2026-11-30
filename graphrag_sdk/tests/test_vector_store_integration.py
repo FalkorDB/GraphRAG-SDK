@@ -211,6 +211,28 @@ class TestRelationshipSearch:
 
         assert [r["fact"] for r in results] == ["Alice works at Acme", "Bob knows Alice"]
 
+    async def test_an_edge_embedded_by_another_model_is_left_out_by_the_index(
+        self, conn, caplog
+    ):
+        # Cypher cannot read a vector's dimension, so the scan fails on one
+        # edge of another dimension and says to create the index; the index
+        # leaves that edge out and finds the rest.
+        store = VectorStore(conn, embedding_dimension=3)
+        await self._graph_with_embedded_edges(conn)
+        await conn.query(
+            "MATCH (b:__Entity__ {id: 'b'}), (c:__Entity__ {id: 'c'}) "
+            "CREATE (b)-[:RELATES {rel_type: 'EMPLOYS', fact: 'Acme employs Bob', "
+            "embedding: vecf32([1.0, 0.0])}]->(c)"
+        )
+        with caplog.at_level("WARNING"):
+            assert await store.search_relationships([1.0, 0.0, 0.0], top_k=3) == []
+        assert "ensure_indices()" in caplog.text
+
+        assert await store.create_relates_vector_index()
+        await _wait_until_operational(conn, "RELATES")
+        results = await store.search_relationships([1.0, 0.0, 0.0], top_k=3)
+        assert [r["fact"] for r in results] == ["Alice works at Acme", "Bob knows Alice"]
+
     async def test_edges_are_found_through_the_index(self, conn, monkeypatch):
         # Index first, then data: an index built over existing nodes fills in
         # the background, and a search right away can see only part of it.

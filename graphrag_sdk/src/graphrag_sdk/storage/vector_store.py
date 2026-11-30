@@ -8,7 +8,7 @@ import asyncio
 import logging
 from typing import Any
 
-from graphrag_sdk.core.connection import FalkorDBConnection
+from graphrag_sdk.core.connection import FalkorDBConnection, is_database_fault
 from graphrag_sdk.core.exceptions import DatabaseUnavailableError
 from graphrag_sdk.core.models import TextChunks
 
@@ -654,7 +654,19 @@ class VectorStore:
             )
             return [_relates_hit(row) for row in result.result_set]
         except Exception as exc:
-            logger.warning(f"Relationship vector search failed: {exc}")
+            if is_database_fault(exc):
+                logger.warning(f"Relationship vector search failed: {exc}")
+            else:
+                # Cypher cannot read a vector's dimension, so one edge
+                # embedded by another model fails the whole scan. The index
+                # leaves such an edge out, so creating it is the fix.
+                logger.warning(
+                    "Relationship vector search failed: %s. An edge embedding of another "
+                    "dimension than the question's (another embedding model) does this; "
+                    "ensure_indices() creates the RELATES vector index, which leaves such "
+                    "edges out.",
+                    exc,
+                )
             return []
 
     async def _relates_vector_index_exists(self) -> bool:
