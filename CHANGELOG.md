@@ -20,7 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   embedding. A vector of another dimension (another embedding model) cannot
   be checked inside a query; when FalkorDB rejects the ranking, the walk runs
   again unranked and logs a warning. The relationship vector search's scan,
-  used when the RELATES vector index is missing, skips such edges too.
+  used when the RELATES vector index is missing, skips non-vector embeddings
+  too.
 - **Text-to-Cypher no longer steers rows to the entity description**
   ([#414](https://github.com/FalkorDB/GraphRAG-SDK/issues/414), regression in
   1.7.0). A rule added in 1.7.0 named `e.description` as the property to

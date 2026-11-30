@@ -328,6 +328,36 @@ class TestRenderSchemaBlock:
             "WHERE r.rel_type = 'HAS_ROLE'`"
         ) in block
 
+    def test_a_label_that_is_no_plain_identifier_is_quoted(self):
+        # Labels are not restricted, and the SDK writes them backtick-quoted:
+        # `(:Sales Team)` would teach invalid syntax. The example, itself in
+        # backticks with the relation as a string literal, takes a pattern
+        # that needs no quoting, and is left out when there is none.
+        from graphrag_sdk.core.models import Entity, Ontology, Relation
+        from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block
+
+        people = [Entity(label="Person"), Entity(label="Sales Team")]
+        block = render_ontology_block(
+            Ontology(
+                entities=people,
+                relations=[
+                    Relation(label="MEMBER_OF", patterns=[("Person", "Sales Team")]),
+                    Relation(label="KNOWS", patterns=[("Person", "Person")]),
+                ],
+            )
+        )
+        assert "      - MEMBER_OF: (:Person)->(:`Sales Team`)\n" in block
+        assert "For example: `MATCH (a:Person)-[r:RELATES]->(b:Person) " in block
+
+        block = render_ontology_block(
+            Ontology(
+                entities=people,
+                relations=[Relation(label="MEMBER_OF", patterns=[("Person", "Sales Team")])],
+            )
+        )
+        assert "(:Person)->(:`Sales Team`)" in block
+        assert "For example" not in block
+
     def test_relations_without_patterns_keep_the_one_line_list(self):
         from graphrag_sdk.core.models import Entity, Ontology, Relation
         from graphrag_sdk.retrieval.strategies.cypher_generation import render_ontology_block

@@ -16,6 +16,7 @@ from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.exceptions import LatencyBudgetExceededError
 from graphrag_sdk.core.models import RESERVED_NODE_LABELS, Ontology
 from graphrag_sdk.retrieval.strategies.result_assembly import alias_list
+from graphrag_sdk.utils.cypher import sanitize_cypher_label
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,21 @@ _RESERVED_REL_PROPS = (
 _COMMON_REL_TYPES_SHOWN = 31
 
 # Columns that hold relation labels or types rather than entity names.
+# A label Cypher can name without backticks.
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _pattern_label(label: str) -> str:
+    """``label`` as a query writes it: backtick-quoted unless a plain identifier.
+
+    Ontology labels are not restricted (``Sales Team``), and the SDK writes
+    them backtick-quoted, so ``(:Sales Team)`` would teach invalid syntax.
+    """
+    if _PLAIN_IDENTIFIER.fullmatch(label):
+        return label
+    return f"`{sanitize_cypher_label(label)}`"
+
+
 _NON_ENTITY_COLUMNS = re.compile(
     r"(^|_)(rel|rels|relation|relationship|type|types|label|labels)(_|$|\d)"
 )
@@ -169,12 +185,28 @@ def render_ontology_block(ontology: Ontology | None) -> str:
             "(edges point from the first label to the second):"
         )
         for r in ontology.relations:
-            pairs = ", ".join(f"(:{src})->(:{tgt})" for src, tgt in r.patterns)
+            pairs = ", ".join(
+                f"(:{_pattern_label(src)})->(:{_pattern_label(tgt)})" for src, tgt in r.patterns
+            )
             lines.append(f"      - {r.label}: {pairs}" if pairs else f"      - {r.label}")
-        rel, (src, tgt) = patterned[0].label, patterned[0].patterns[0]
-        lines.append(
-            f"    For example: `MATCH (a:{src})-[r:RELATES]->(b:{tgt}) WHERE r.rel_type = '{rel}'`"
+        # The example sits in backticks with the relation as a string
+        # literal, so it uses the first pattern whose names need no quoting
+        # or escaping; with none, the list above stands alone.
+        example = next(
+            (
+                (r.label, src, tgt)
+                for r in patterned
+                for src, tgt in r.patterns
+                if all(_PLAIN_IDENTIFIER.fullmatch(x) for x in (r.label, src, tgt))
+            ),
+            None,
         )
+        if example is not None:
+            rel, src, tgt = example
+            lines.append(
+                f"    For example: `MATCH (a:{src})-[r:RELATES]->(b:{tgt}) "
+                f"WHERE r.rel_type = '{rel}'`"
+            )
     elif rel_labels:
         lines.append("    Allowed `rel_type` values: " + ", ".join(rel_labels))
     else:
