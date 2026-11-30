@@ -35,6 +35,17 @@ def is_missing_graph_error(exc: BaseException) -> bool:
     return "empty key" in str(exc).lower()
 
 
+def is_database_fault(exc: BaseException) -> bool:
+    """Whether ``exc`` says the database could not run a query at all.
+
+    Unreachable, retries spent, or out of time. Any other failure is about
+    the query (a value of the wrong type, a vector of another dimension), so
+    a different query can still work: a walk that cannot rank edges by the
+    question walks them unranked.
+    """
+    return isinstance(exc, DatabaseUnavailableError) or "timed out" in str(exc).lower()
+
+
 #: The oldest FalkorDB server the SDK works with. Before 4.20 a write to a node
 #: holding a vector dropped vector-index entries (fixed by FalkorDB PR #2197):
 #: measured on 4.18, ``queryNodes`` returned 2-3 of 6 neighbours after one such

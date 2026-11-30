@@ -16,6 +16,7 @@ from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.exceptions import LatencyBudgetExceededError
 from graphrag_sdk.core.models import RESERVED_NODE_LABELS, Ontology
 from graphrag_sdk.retrieval.strategies.result_assembly import alias_list
+from graphrag_sdk.utils.cypher import sanitize_cypher_label
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,30 @@ _RESERVED_REL_PROPS = (
 _COMMON_REL_TYPES_SHOWN = 31
 
 # Columns that hold relation labels or types rather than entity names.
+# A label Cypher can name without backticks.
+_PLAIN_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _pattern_label(label: str) -> str:
+    """``label`` as a query writes it: backtick-quoted unless a plain identifier.
+
+    Ontology labels are not restricted (``Sales Team``), and the SDK writes
+    them backtick-quoted, so ``(:Sales Team)`` would teach invalid syntax.
+    """
+    if _PLAIN_IDENTIFIER.fullmatch(label):
+        return label
+    return f"`{sanitize_cypher_label(label)}`"
+
+
+def _names_a_label(label: str) -> bool:
+    """Whether ``label`` is left with a name once quoted (not blank, not only backticks)."""
+    try:
+        sanitize_cypher_label(label)
+    except ValueError:
+        return False
+    return True
+
+
 _NON_ENTITY_COLUMNS = re.compile(
     r"(^|_)(rel|rels|relation|relationship|type|types|label|labels)(_|$|\d)"
 )
@@ -100,7 +125,8 @@ def render_ontology_block(ontology: Ontology | None) -> str:
     ``Neo4jPropertyGraphStore.get_schema_str()``. Always emits the reserved
     SDK keys (``name``, ``description`` on entities; ``rel_type``, ``fact``,
     ``src_name``, ``tgt_name`` on RELATES) so the LLM still knows about them
-    even when the ontology declares no custom properties.
+    even when the ontology declares no custom properties. A relation with
+    declared ``patterns`` is shown with the labels it connects, source first.
     """
     labels: list[str]
     rel_labels: list[str]
@@ -156,7 +182,48 @@ def render_ontology_block(ontology: Ontology | None) -> str:
     for name, (typ, desc) in union_rel_props.items():
         d = f" — {desc}" if desc else ""
         lines.append(f"      - {name} ({typ}){d}  # declared on RELATES via rel_type filters")
-    if rel_labels:
+    # A pattern with an endpoint that names no label (blank, or only
+    # backticks; ``Relation`` accepts either) is left out: quoting it would
+    # raise and fail the prompt.
+    shown = [
+        (r, [(s, t) for s, t in r.patterns if _names_a_label(s) and _names_a_label(t)])
+        for r in (ontology.relations if ontology is not None else [])
+    ]
+    patterned = [(r, pairs) for r, pairs in shown if pairs]
+    if patterned:
+        # Every edge is RELATES, so only the declared patterns say which
+        # labels a relation joins, and in which direction: ingestion keeps
+        # only the edges that match one, pointing from source to target.
+        # Without them the model guesses the far label and a valid query
+        # returns no rows (issue #412).
+        lines.append(
+            "    Allowed `rel_type` values, with the entity labels each one connects "
+            "(edges point from the first label to the second):"
+        )
+        for r, pairs in shown:
+            text = ", ".join(
+                f"(:{_pattern_label(src)})->(:{_pattern_label(tgt)})" for src, tgt in pairs
+            )
+            lines.append(f"      - {r.label}: {text}" if text else f"      - {r.label}")
+        # The example sits in backticks with the relation as a string
+        # literal, so it uses the first pattern whose names need no quoting
+        # or escaping; with none, the list above stands alone.
+        example = next(
+            (
+                (r.label, src, tgt)
+                for r, pairs in patterned
+                for src, tgt in pairs
+                if all(_PLAIN_IDENTIFIER.fullmatch(x) for x in (r.label, src, tgt))
+            ),
+            None,
+        )
+        if example is not None:
+            rel, src, tgt = example
+            lines.append(
+                f"    For example: `MATCH (a:{src})-[r:RELATES]->(b:{tgt}) "
+                f"WHERE r.rel_type = '{rel}'`"
+            )
+    elif rel_labels:
         lines.append("    Allowed `rel_type` values: " + ", ".join(rel_labels))
     else:
         from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
@@ -235,8 +302,11 @@ You are a Cypher query generator for a FalkorDB graph database.
 6. Generate READ-ONLY queries only — no CREATE, DELETE, SET, MERGE, REMOVE.
 7. Always include a RETURN clause.
 8. Give the first node pattern a label (`__Entity__`, an entity type, `Chunk`
-   or `Document`), and RETURN properties (`e.name`, `e.description`), never
-   whole nodes or edges.
+   or `Document`), and RETURN properties, never whole nodes or edges: `name`
+   and the schema's properties that answer the question. Return an entity's
+   `description` only when the question asks what the entity is: it sums up
+   every passage that mentions the entity, so for any other question it is
+   off topic and can hide the answer.
 
 ## Strategy: use entity TYPE LABELS for routing, not rel_type
 Instead of guessing the exact rel_type string, leverage the typed entity labels:
@@ -244,7 +314,7 @@ Instead of guessing the exact rel_type string, leverage the typed entity labels:
 - To find locations: `MATCH (l:Location)-[:RELATES]-(e)`
 - To find connections: `MATCH (a)-[:RELATES]-(b)` with entity name filters
 - To count: `RETURN count(DISTINCT e)` or `RETURN count(r)`
-- To list all of a type: `MATCH (e:Technology) RETURN e.name, e.description LIMIT 25`
+- To list all of a type: `MATCH (e:Technology) RETURN e.name LIMIT 25`
 
 ## Examples
 
@@ -262,7 +332,7 @@ LIMIT 25
 Question: "What locations are mentioned in the story?"
 ```cypher
 MATCH (l:Location)
-RETURN l.name AS location, l.description AS description
+RETURN l.name AS location
 LIMIT 25
 ```
 
