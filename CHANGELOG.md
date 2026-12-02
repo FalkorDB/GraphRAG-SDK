@@ -37,6 +37,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was answered from unrelated passages. The prompt now shows each relation's
   declared patterns, source first (`HAS_ROLE: (:Person)->(:Department)`), with
   one example query. Relations without patterns are listed as before.
+- **`update(cache_unchanged_chunks=True)` loads the model before writing,
+  too.** 1.7.0 loads a GLiNER or spaCy model before a document's chunks are
+  written. On this path the extractor is wrapped in `CachedChunkExtraction`,
+  which did not pass `prepare()` on, so the model first loaded during
+  extraction, after the pending chunks were written; `update()` then removed
+  them, and the live document was not touched. The wrapper now prepares the
+  strategy it wraps, so a model that cannot load fails before any write, and
+  no chunks are left behind if that cleanup fails or when
+  `CachedChunkExtraction` is used with `IngestionPipeline` directly. An
+  update that gets past the content-hash check (the document changed, or
+  `force=True`) now loads the model even when every chunk is unchanged and
+  nothing is extracted, since `prepare()` runs before the chunk cache is
+  checked: such an update fails with `ModelLoadError` where the model cannot
+  load (offline, not downloaded), and the first one in a process pays for
+  the load. An unchanged document with `force=False` still returns
+  `no_op=True` without touching the model.
+- **MCP redaction stops an unterminated quoted secret at a carriage return.**
+  Quoted secrets are masked in error text, but an unterminated value could
+  consume text after a `\r`. The mask now stops at either `\r` or `\n`,
+  including when a backslash precedes the line break. A quoted value that
+  closes is still masked whole, across a `\r` inside it.
 
 ## [1.7.1] - 2026-11-24
 
