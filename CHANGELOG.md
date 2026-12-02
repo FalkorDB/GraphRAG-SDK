@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-02
+
+Fixes two retrieval regressions from 1.7.0, keeps both edges' text when a
+dedup merge collapses them, masks more secret shapes in MCP error text, and
+makes the SDK import on Python 3.10 under macOS 27.
+
 ### Fixed
 
 - **One edge whose embedding is not a vector no longer empties the relation
@@ -37,11 +43,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was answered from unrelated passages. The prompt now shows each relation's
   declared patterns, source first (`HAS_ROLE: (:Person)->(:Department)`), with
   one example query. Relations without patterns are listed as before.
-
-## [1.7.1] - 2026-11-24
-
-### Fixed
-
+- **A dedup merge keeps both edges' text when it collapses two `RELATES`
+  edges** ([#371](https://github.com/FalkorDB/GraphRAG-SDK/issues/371)). When
+  two merged entities each had an edge of the same relation type to the same
+  entity, the edges collapsed into one and the duplicate's `description` and
+  `fact` overwrote the survivor's, so one side's evidence was lost while both
+  chunks still vouched for the edge. The collapsed edge now keeps both
+  descriptions, once each, and its `fact` and embedding are rebuilt to match.
+- **MCP error text masks more secrets.** Quoted values (`api_key='...'`, as
+  Python prints arguments), values with spaces or escaped quotes, and a token
+  alone in a URL's userinfo (`https://ghp_xxx@github.com`) are now masked.
 - **The SDK imports on Python 3.10 under macOS 27.** scipy 1.15 is the last
   series for Python 3.10, and its macOS wheels include gfortran-built modules
   (PROPACK, three ODE solvers and COBYLA) that the macOS 27 loader refuses: "section
