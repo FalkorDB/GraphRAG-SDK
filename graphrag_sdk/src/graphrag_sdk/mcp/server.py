@@ -307,10 +307,16 @@ def fit_json(data: dict[str, Any], max_chars: int = MAX_RESULT_CHARS) -> str:
 #: A secret's name: ``api_key``, ``token``, ``password``, also inside an
 #: environment-style name (``OPENAI_API_KEY``, ``AZURE_OPENAI_KEY``).
 _SECRET_NAME = r"[A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|_key)"
-#: A secret's quoted value: to its closing quote, past spaces, the other quote
-#: and backslash-escaped quotes; a value cut off before it closes runs to the
-#: end of the line (``\r`` or ``\n``).
-_QUOTED_SECRET = r"""(?P<q>['"])(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+(?P=q)?"""
+#: A secret's quoted value: to its closing quote, past spaces, the other quote,
+#: backslash-escaped quotes and a carriage return. A value cut off before it
+#: closes runs to the end of the line (``\r`` or ``\n``). The two alternatives
+#: never overlap (one starts with a backslash, the other excludes it), so a
+#: value that does not close is scanned in linear time.
+_QUOTED_SECRET = (
+    r"""(?P<q>['"])(?:"""
+    r"""(?:\\[^\n]|(?!(?P=q))[^\\\n])+(?P=q)"""
+    r"""|(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+)"""
+)
 #: A bare value after ``key=`` stops at a space or separator; one in a dict
 #: also stops at the ``}`` that closes it.
 _SECRET_VALUE = rf"""(?:{_QUOTED_SECRET}|[^\s,;'"]+)"""

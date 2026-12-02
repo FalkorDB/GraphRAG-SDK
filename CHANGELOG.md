@@ -45,15 +45,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them, and the live document was not touched. The wrapper now prepares the
   strategy it wraps, so a model that cannot load fails before any write, and
   no chunks are left behind if that cleanup fails or when
-  `CachedChunkExtraction` is used with `IngestionPipeline` directly. The
-  model now loads even when every chunk is unchanged and nothing is
-  extracted, since `prepare()` runs before the cache is checked: such an
-  update fails with `ModelLoadError` where the model cannot load (offline,
-  not downloaded), and the first one in a process pays for the load.
+  `CachedChunkExtraction` is used with `IngestionPipeline` directly. An
+  update that gets past the content-hash check (the document changed, or
+  `force=True`) now loads the model even when every chunk is unchanged and
+  nothing is extracted, since `prepare()` runs before the chunk cache is
+  checked: such an update fails with `ModelLoadError` where the model cannot
+  load (offline, not downloaded), and the first one in a process pays for
+  the load. An unchanged document with `force=False` still returns
+  `no_op=True` without touching the model.
 - **MCP redaction stops an unterminated quoted secret at a carriage return.**
   Quoted secrets are masked in error text, but an unterminated value could
   consume text after a `\r`. The mask now stops at either `\r` or `\n`,
-  including when a backslash precedes the line break.
+  including when a backslash precedes the line break. A quoted value that
+  closes is still masked whole, across a `\r` inside it.
 
 ## [1.7.1] - 2026-11-24
 

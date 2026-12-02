@@ -4409,11 +4409,15 @@ class GraphRAG:
                 if the ontology, prompts, or model changed since ingest,
                 unchanged chunks keep their previously extracted data.
                 Leave ``False`` (the default) to force full re-extraction
-                in those situations. The extractor's local NER model
-                (GLiNER, spaCy) is loaded before the cache is checked, so
-                it loads even when every chunk is unchanged, and such an
+                in those situations. When the update gets past the
+                content-hash check (the document changed, or
+                ``force=True``), the extractor's local NER model (GLiNER,
+                spaCy) is loaded before the chunk cache is checked, so it
+                loads even when every chunk is unchanged, and such an
                 update fails with ``ModelLoadError`` where the model cannot
-                load (offline, not downloaded). No effect on the
+                load (offline, not downloaded). An unchanged document with
+                ``force=False`` returns ``no_op=True`` without loading it.
+                No effect on the
                 ``if_missing="ingest"`` fresh-ingest fallthrough (a new
                 document has no chunks to reuse).
             if_missing: ``"error"`` (default) raises ``DocumentNotFoundError``

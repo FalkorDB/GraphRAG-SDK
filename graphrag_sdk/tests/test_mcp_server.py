@@ -261,6 +261,11 @@ class TestCallTool:
             ("password='abc123\rconnection refused", "password='***'\rconnection refused"),
             ("password='abc123\r\nnext line", "password='***'\r\nnext line"),
             ("password='abc\\\rnext line", "password='***'\\\rnext line"),
+            # A value that closes is masked across a carriage return; only one
+            # cut off before its closing quote stops at the line break.
+            ("password='\rabc'", "password='***'"),
+            ("password='abc\rdef'", "password='***'"),
+            ('{"password": "a\rb"}', '{"password": "***"}'),
         ],
     )
     def test_redact_masks_quoted_values_after_a_bare_name(self, secret, shown):
