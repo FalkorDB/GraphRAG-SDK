@@ -46,15 +46,18 @@ SAMPLE_TEXT = (
 class _ContextualMockLLM(LLMInterface):
     """Minimal LLM that satisfies ContextualChunking's abatch_invoke requirement."""
 
-    def __init__(self) -> None:
+    def __init__(self, content: str = "[context summary]") -> None:
         super().__init__(model_name="mock-contextual")
+        self.prompts: list[str] = []
+        self.content = content
 
     def invoke(self, prompt: str, **kwargs) -> LLMResponse:
-        return LLMResponse(content="[context summary]")
+        return LLMResponse(content=self.content)
 
     async def abatch_invoke(self, prompts: list[str], **kwargs) -> list[LLMBatchItem]:
+        self.prompts = list(prompts)
         return [
-            LLMBatchItem(index=i, response=LLMResponse(content="[context summary]"))
+            LLMBatchItem(index=i, response=LLMResponse(content=self.content))
             for i in range(len(prompts))
         ]
 
@@ -240,8 +243,8 @@ class TestContextualChunking:
     def test_raises_on_conflicting_kwargs(self):
         """Passing shorthand kwargs alongside base_chunker must raise TypeError.
 
-        The parameters max_tokens, overlap_sentences, and encoding_name are
-        only meaningful when ContextualChunking builds the default base chunker.
+        The parameters max_tokens and overlap_sentences are only meaningful
+        when ContextualChunking builds the default base chunker.
         Accepting them silently when base_chunker is supplied would mislead
         callers into believing those values take effect.
         """
@@ -251,6 +254,110 @@ class TestContextualChunking:
                 base_chunker=StructuralChunking(max_tokens=256),
                 max_tokens=512,  # dead — should blow up
             )
+
+
+    async def test_document_limit_inherits_base_chunker_encoding(self, ctx):
+        """max_document_tokens must be counted with the base chunker's encoding.
+
+        Regression (#445): with a custom base chunker the document limit was
+        always counted with cl100k_base. "cly" is one cl100k_base token but
+        two r50k_base tokens ("c" + "ly"), so an r50k_base sentence chunker
+        with max_document_tokens=1 must truncate the document in the prompt
+        to "c" instead of sending it whole. r50k_base exists across the
+        whole supported tiktoken range (>=0.5,<1.0), unlike o200k_base.
+        """
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm,
+            base_chunker=SentenceTokenCapChunking(encoding_name="r50k_base"),
+            max_document_tokens=1,
+        )
+        assert chunker.encoding_name == "r50k_base"
+        result = await chunker.chunk("cly", ctx)
+        assert len(result.chunks) == 1
+        document_section = llm.prompts[0].split("<document>\n")[1].split("\n</document>")[0]
+        assert document_section == "c"
+
+    async def test_document_limit_explicit_encoding_overrides_base(self, ctx):
+        """encoding_name may accompany a custom base chunker as an override.
+
+        Base chunkers without a tokenizer (here FixedSizeChunking) otherwise
+        have no way to select the encoding used for the document limit.
+        """
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm,
+            base_chunker=FixedSizeChunking(chunk_size=100, chunk_overlap=0),
+            encoding_name="r50k_base",
+            max_document_tokens=1,
+        )
+        assert chunker.encoding_name == "r50k_base"
+        await chunker.chunk("cly", ctx)
+        document_section = llm.prompts[0].split("<document>\n")[1].split("\n</document>")[0]
+        assert document_section == "c"
+
+    async def test_unsupported_inherited_encoding_falls_back(self, ctx):
+        """A non-tiktoken base encoding_name must not break chunking.
+
+        A custom base chunker may carry an ``encoding_name`` that means
+        something else to it (e.g. "utf-8" for byte counting). Inheriting
+        that value verbatim would make tiktoken raise ValueError, although
+        the same setup worked before encoding inheritance existed. The
+        document limit must fall back to cl100k_base instead.
+        """
+        base_chunker = FixedSizeChunking(chunk_size=100, chunk_overlap=0)
+        base_chunker.encoding_name = "utf-8"
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm, base_chunker=base_chunker, max_document_tokens=1
+        )
+        assert chunker.encoding_name == "cl100k_base"
+        result = await chunker.chunk("hello world", ctx)
+        assert len(result.chunks) == 1
+        # The 1-token limit must actually truncate via the fallback
+        # encoding: "hello" is the first cl100k_base token.
+        document_section = llm.prompts[0].split("<document>\n")[1].split("\n</document>")[0]
+        assert document_section == "hello"
+
+    def test_inherited_encoding_validated_without_loading_tokenizer(self, monkeypatch):
+        """Construction must not load the inherited tokenizer.
+
+        With an empty tiktoken cache and no network, loading the BPE data
+        during __init__ raises before chunking starts. The inherited name
+        must be validated without calling get_encoding().
+        """
+        def _no_load(name):
+            raise AssertionError(f"tokenizer loaded during construction: {name}")
+
+        monkeypatch.setattr(
+            "graphrag_sdk.ingestion.chunking_strategies"
+            ".contextual_chunking.tiktoken.get_encoding",
+            _no_load,
+        )
+        base_chunker = FixedSizeChunking(chunk_size=100, chunk_overlap=0)
+        base_chunker.encoding_name = "r50k_base"
+        chunker = ContextualChunking(llm=_ContextualMockLLM(), base_chunker=base_chunker)
+        assert chunker.encoding_name == "r50k_base"
+
+        base_chunker.encoding_name = "utf-8"
+        chunker = ContextualChunking(llm=_ContextualMockLLM(), base_chunker=base_chunker)
+        assert chunker.encoding_name == "cl100k_base"
+
+    async def test_special_token_in_llm_context_counted_as_ordinary_text(self, ctx):
+        """A literal special-token string in LLM output must not raise.
+
+        Counting enriched text with the default encode() raises ValueError
+        when the context contains e.g. "<|endoftext|>" (cl100k_base) or
+        "<|start|>" (o200k_harmony); it is ordinary input for counting.
+        """
+        chunker = ContextualChunking(
+            llm=_ContextualMockLLM(content="<|endoftext|> context"),
+            max_tokens=512,
+        )
+        result = await chunker.chunk("hello world", ctx)
+        assert len(result.chunks) == 1
+        assert "<|endoftext|>" in result.chunks[0].text
+        assert result.chunks[0].metadata["token_count"] > 0
 
 
 # ---------------------------------------------------------------------------

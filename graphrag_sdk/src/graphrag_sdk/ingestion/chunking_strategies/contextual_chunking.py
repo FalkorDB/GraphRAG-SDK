@@ -50,16 +50,21 @@ class ContextualChunking(ChunkingStrategy):
     Args:
         llm: LLM provider used to generate context summaries.
         base_chunker: The underlying chunking strategy to use. When supplied,
-            ``max_tokens``, ``overlap_sentences``, and ``encoding_name`` must
-            **not** be passed — configure those directly on the base chunker.
-            If omitted, defaults to
+            ``max_tokens`` and ``overlap_sentences`` must **not** be passed —
+            configure those directly on the base chunker. If omitted, defaults to
             ``SentenceTokenCapChunking(max_tokens, overlap_sentences, encoding_name)``.
         max_tokens: Token cap per chunk for the default base chunker. Default 384.
             Ignored (and forbidden) when *base_chunker* is provided.
         overlap_sentences: Sentence overlap for the default base chunker. Default 2.
             Ignored (and forbidden) when *base_chunker* is provided.
-        encoding_name: tiktoken encoding for token counting. Default ``cl100k_base``.
-            Ignored (and forbidden) when *base_chunker* is provided.
+        encoding_name: tiktoken encoding for token counting (document
+            truncation and chunk ``token_count`` metadata). With a custom
+            *base_chunker*, an explicit value overrides the encoding inherited
+            from the base chunker's ``encoding_name`` attribute (falling back
+            to ``cl100k_base`` when the base chunker has none, or when its
+            value is not a tiktoken encoding). Without a
+            *base_chunker*, it also configures the default base chunker.
+            Default ``cl100k_base``.
         max_document_tokens: Maximum tokens of the source document included in each
             context prompt. Documents exceeding this are truncated before being sent
             to the LLM, preventing context-window overflows on large inputs. Default 16 000.
@@ -69,7 +74,7 @@ class ContextualChunking(ChunkingStrategy):
         # No base chunker — shorthand kwargs configure the default one
         chunker = ContextualChunking(llm=my_llm, max_tokens=256, overlap_sentences=1)
 
-        # Custom base chunker — configure it directly, pass no shorthand kwargs
+        # Custom base chunker — configure it directly; its encoding is inherited
         chunker = ContextualChunking(llm=my_llm, base_chunker=StructuralChunking(max_tokens=384))
         result = await chunker.chunk_document(doc, ctx)
     """
@@ -88,14 +93,19 @@ class ContextualChunking(ChunkingStrategy):
         super().__init__()
         self.llm = llm
 
+        if encoding_name is not ContextualChunking._UNSET and not isinstance(encoding_name, str):
+            raise TypeError("ContextualChunking: encoding_name must be a string.")
+
         if base_chunker is not None:
-            # Check that none of the shorthand kwargs were explicitly supplied
+            # max_tokens/overlap_sentences only configure the default base
+            # chunker. encoding_name stays allowed: it selects the encoding
+            # for document-truncation token counting, overriding the one
+            # inherited from the base chunker below.
             _conflicts = [
                 name
                 for name, val in (
                     ("max_tokens", max_tokens),
                     ("overlap_sentences", overlap_sentences),
-                    ("encoding_name", encoding_name),
                 )
                 if val is not ContextualChunking._UNSET
             ]
@@ -106,16 +116,33 @@ class ContextualChunking(ChunkingStrategy):
                     "Configure those parameters on the base_chunker directly."
                 )
             self.base_chunker = base_chunker
-            # Use encoding_name solely for document-truncation token counting
-            _encoding_name = "cl100k_base"
+            if isinstance(encoding_name, str):
+                _encoding_name = encoding_name
+            else:
+                # Inherit the base chunker's tokenizer (e.g. a sentence
+                # chunker configured with o200k_base) so max_document_tokens
+                # is counted the way the caller configured chunking, instead
+                # of silently assuming cl100k_base. Base chunkers without an
+                # encoding_name (fixed-size, callable, ...) keep the default.
+                _base_encoding = getattr(base_chunker, "encoding_name", None)
+                _encoding_name = "cl100k_base"
+                if isinstance(_base_encoding, str) and _base_encoding:
+                    # A custom base chunker may carry an encoding_name that
+                    # is not a tiktoken encoding at all (e.g. "utf-8" for
+                    # its own byte counting). That worked before inheritance
+                    # existed, so only inherit values tiktoken supports and
+                    # keep the cl100k_base fallback otherwise. Validate by
+                    # name only: get_encoding() would load the tokenizer
+                    # (downloading its BPE data on a cold cache), so merely
+                    # constructing this chunker must not require network.
+                    if _base_encoding in tiktoken.list_encoding_names():
+                        _encoding_name = _base_encoding
         else:
             _max_tokens = max_tokens if max_tokens is not ContextualChunking._UNSET else 384
             _overlap = (
                 overlap_sentences if overlap_sentences is not ContextualChunking._UNSET else 2
             )
-            _encoding_name = (
-                encoding_name if encoding_name is not ContextualChunking._UNSET else "cl100k_base"
-            )
+            _encoding_name = encoding_name if isinstance(encoding_name, str) else "cl100k_base"
 
             from graphrag_sdk.ingestion.chunking_strategies.sentence_token_cap import (
                 SentenceTokenCapChunking,
@@ -149,7 +176,10 @@ class ContextualChunking(ChunkingStrategy):
         enc = tiktoken.get_encoding(self.encoding_name)
 
         # Truncate the document reference to avoid exceeding the LLM context window.
-        doc_tokens = enc.encode(document_text)
+        # disallowed_special=(): document / LLM text containing a literal
+        # special-token string (e.g. "<|start|>") is ordinary input to
+        # count, not a control token; the default would raise ValueError.
+        doc_tokens = enc.encode(document_text, disallowed_special=())
         if len(doc_tokens) > self.max_document_tokens:
             ctx.log(
                 f"Document ({len(doc_tokens)} tokens) exceeds max_document_tokens "
@@ -193,7 +223,7 @@ class ContextualChunking(ChunkingStrategy):
                     "contextual_enriched": bool(context),
                     "context_prefix": context,
                     "original_chunk": chunk.text,
-                    "token_count": len(enc.encode(enriched_text)),
+                    "token_count": len(enc.encode(enriched_text, disallowed_special=())),
                     "char_count": len(enriched_text),
                     "strategy": "contextual_chunking",
                     "base_strategy": chunk.metadata.get("strategy"),

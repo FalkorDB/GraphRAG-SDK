@@ -194,11 +194,12 @@ chunker = ContextualChunking(
     base_chunker=None,           # chunker to enrich (default: SentenceTokenCapChunking)
     max_tokens=384,              # token cap per chunk (default: 384)
     overlap_sentences=2,         # sentence overlap (default: 2)
+    encoding_name="cl100k_base",  # token-counting encoding; overrides the base chunker's when both are given
     max_document_tokens=16_000,  # truncation limit for the doc reference in prompts (default: 16000)
 )
 ```
 
-With a `base_chunker`, `max_tokens`, `overlap_sentences` and `encoding_name` raise `TypeError`: configure them on the base chunker.
+With a `base_chunker`, `max_tokens` and `overlap_sentences` raise `TypeError`: configure them on the base chunker. `encoding_name` may still be passed alongside a `base_chunker` as an override for the encoding used to count document-limit tokens; without it, the base chunker's `encoding_name` is inherited when it names a tiktoken encoding, falling back to `cl100k_base` otherwise.
 
 > **Cost note:** generates one LLM call per chunk at ingestion time.
 
