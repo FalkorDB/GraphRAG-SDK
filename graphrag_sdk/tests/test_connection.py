@@ -99,6 +99,79 @@ class TestConnectionConfigFromURL:
         with pytest.raises(ValueError, match="Unsupported URL scheme"):
             ConnectionConfig.from_url("https://host")
 
+    def test_percent_encoded_credentials_are_decoded(self):
+        # The URL from issue #468: "@" and ":" cannot appear raw in user-info,
+        # so they arrive as %40 and %3A and must be decoded before they are used.
+        cfg = ConnectionConfig.from_url("redis://user%40example.com:p%3Ass@db.example:6380")
+        assert cfg.username == "user@example.com"
+        assert cfg.password == "p:ss"
+        assert cfg.host == "db.example"
+        assert cfg.port == 6380
+
+    def test_percent_encoded_password_without_username(self):
+        cfg = ConnectionConfig.from_url("redis://:p%40ss%2Fw%23x%3Fy@host")
+        assert cfg.username is None
+        assert cfg.password == "p@ss/w#x?y"
+        assert cfg.host == "host"
+
+    @pytest.mark.parametrize(
+        "url",
+        ["redis://user%40example.com@host", "redis://user%40example.com:@host"],
+        ids=["no-password", "empty-password"],
+    )
+    def test_percent_encoded_username_without_password(self, url):
+        cfg = ConnectionConfig.from_url(url)
+        assert cfg.username == "user@example.com"
+        assert cfg.password is None
+
+    def test_plus_and_stray_percent_in_password_are_kept(self):
+        # User-info is not form data: "+" is a plus, not a space. A "%" that
+        # does not start an escape ("%zz", a trailing "%") is left as written.
+        cfg = ConnectionConfig.from_url("redis://user:a+b%2Bc%25d%zz%@host")
+        assert cfg.password == "a+b+c%d%zz%"
+
+    def test_percent_encoded_credentials_are_decoded_once(self):
+        # "%2540" is an encoded "%40": the password is the text "%40", not "@".
+        cfg = ConnectionConfig.from_url("redis://us%2540er:p%2540ss@host")
+        assert cfg.username == "us%40er"
+        assert cfg.password == "p%40ss"
+
+    def test_percent_encoded_utf8_and_space_in_credentials(self):
+        cfg = ConnectionConfig.from_url("redis://jos%C3%A9:caf%C3%A9%20au%20lait@host")
+        assert cfg.username == "jos\u00e9"
+        assert cfg.password == "caf\u00e9 au lait"
+
+    def test_percent_encoded_credentials_with_tls_and_ipv6_host(self):
+        cfg = ConnectionConfig.from_url("rediss://us%40er:p%3Ass@[::1]:6380/0")
+        assert cfg.username == "us@er"
+        assert cfg.password == "p:ss"
+        assert cfg.host == "::1"
+        assert cfg.port == 6380
+        assert cfg.ssl is True
+
+    def test_keyword_credentials_are_not_decoded(self):
+        # Only the URL is percent-encoded. A keyword argument is the value itself.
+        cfg = ConnectionConfig.from_url(
+            "redis://user%40example.com:p%3Ass@host", password="raw%3Avalue"
+        )
+        assert cfg.username == "user@example.com"
+        assert cfg.password == "raw%3Avalue"
+
+    def test_pool_gets_the_decoded_url_credentials(self):
+        # What the server is asked to authenticate is the decoded value.
+        conn = FalkorDBConnection(
+            ConnectionConfig.from_url("redis://user%40example.com:p%3Ass@db.example:6380")
+        )
+        with (
+            patch("redis.asyncio.BlockingConnectionPool") as mock_pool,
+            patch("falkordb.asyncio.FalkorDB") as mock_falkor,
+        ):
+            mock_falkor.return_value.select_graph = MagicMock()
+            conn._ensure_client()
+            kwargs = mock_pool.call_args.kwargs
+        assert kwargs["username"] == "user@example.com"
+        assert kwargs["password"] == "p:ss"
+
 
 class TestFalkorDBConnection:
     def test_default_config(self):

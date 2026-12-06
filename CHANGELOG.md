@@ -58,6 +58,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consume text after a `\r`. The mask now stops at either `\r` or `\n`,
   including when a backslash precedes the line break. A quoted value that
   closes is still masked whole, across a `\r` inside it.
+- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
+  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
+  password with a reserved character has to be percent-encoded in a URL, and
+  it was passed on still encoded:
+  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
+  user `user%40example.com` and the password `p%3Ass`, not the credentials
+  the URL stands for. Both are now decoded once, as redis-py's own
+  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
+  A `+` stays a `+`, and a `%` that does not start an escape is kept. A
+  password that holds a literal `%` followed by two hex digits must now be
+  written with `%25` in the URL, or passed as the `password` keyword
+  argument, which is never decoded.
 
 ## [1.7.1] - 2026-11-24
 
