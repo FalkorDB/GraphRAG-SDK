@@ -98,7 +98,10 @@ class ConnectionConfig:
 
         Percent-encoded characters in the URL's user and password are decoded
         (``%40`` is ``@``, ``%3A`` is ``:``), so credentials holding reserved
-        characters can be written in a URL. A ``+`` stays a ``+``.
+        characters can be written in a URL. A ``+`` stays a ``+``. A literal
+        ``%`` followed by two hex digits must be written as ``%25``, or the
+        value passed as the ``username`` or ``password`` keyword, which is
+        never decoded.
 
         Extra keyword arguments override parsed values.
         """

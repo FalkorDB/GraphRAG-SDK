@@ -66,10 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   user `user%40example.com` and the password `p%3Ass`, not the credentials
   the URL stands for. Both are now decoded once, as redis-py's own
   `from_url()` does: the user is `user@example.com` and the password `p:ss`.
-  A `+` stays a `+`, and a `%` that does not start an escape is kept. A
-  password that holds a literal `%` followed by two hex digits must now be
-  written with `%25` in the URL, or passed as the `password` keyword
-  argument, which is never decoded.
+  A `+` stays a `+`, and a `%` that does not start an escape is kept.
+  **Breaking:** a user or password that holds a literal `%` followed by two
+  hex digits must now be written with `%25` in the URL, or passed as the
+  `username` or `password` keyword argument, which is never decoded.
 
 ## [1.7.1] - 2026-11-24
 
