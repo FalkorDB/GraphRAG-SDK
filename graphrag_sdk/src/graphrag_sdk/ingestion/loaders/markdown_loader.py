@@ -36,7 +36,7 @@ class MarkdownLoader(LoaderStrategy):
 
         try:
             text = path.read_text(encoding=self.encoding)
-        except (OSError, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeError) as exc:
             raise LoaderError(f"Failed to read {source}: {exc}") from exc
 
         elements = self._parse_markdown(text)

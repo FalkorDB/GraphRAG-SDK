@@ -250,6 +250,16 @@ class TestMarkdownLoader:
         with pytest.raises(LoaderError, match="Failed to read"):
             await loader.load(str(f), ctx)
 
+    async def test_utf16_without_bom_raises_loader_error(self, ctx, tmp_path):
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        f = tmp_path / "bad.md"
+        f.write_bytes(b"A\x00B\x00")
+
+        with pytest.raises(LoaderError, match="Failed to read") as exc:
+            await MarkdownLoader(encoding="utf-16").load(str(f), ctx)
+        assert isinstance(exc.value.__cause__, UnicodeError)
+
     async def test_raises_when_markdown_it_missing(self, ctx, tmp_path, monkeypatch):
         """When markdown-it-py is not installed, a clear install message is raised and not hidden by LoaderError."""
         from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
