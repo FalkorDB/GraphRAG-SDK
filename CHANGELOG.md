@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
+  configured encoding** instead of a bare `UnicodeDecodeError`, matching
+  `TextLoader`.
 - **One edge whose embedding is not a vector no longer empties the relation
   walk** ([#413](https://github.com/FalkorDB/GraphRAG-SDK/issues/413),
   regression in 1.7.0). Since 1.7.0 the walk ranks edges by their embedding's

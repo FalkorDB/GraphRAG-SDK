@@ -240,6 +240,16 @@ class TestMarkdownLoader:
         with pytest.raises(LoaderError, match="File not found"):
             await loader.load("/nonexistent.md", ctx)
 
+    async def test_undecodable_file_raises_loader_error(self, ctx, tmp_path):
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        f = tmp_path / "bad.md"
+        f.write_bytes(b"# Title\n\xff\xfe not utf-8\n")
+
+        loader = MarkdownLoader()
+        with pytest.raises(LoaderError, match="Failed to read"):
+            await loader.load(str(f), ctx)
+
     async def test_raises_when_markdown_it_missing(self, ctx, tmp_path, monkeypatch):
         """When markdown-it-py is not installed, a clear install message is raised and not hidden by LoaderError."""
         from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
