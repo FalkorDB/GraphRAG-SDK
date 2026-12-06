@@ -72,6 +72,8 @@ class SentenceTokenCapChunking(ChunkingStrategy):
         max_overlap_fraction: float | None = None,
     ) -> None:
         super().__init__()
+        if overlap_sentences < 0:
+            raise ValueError("overlap_sentences must be non-negative")
         self.max_tokens = max_tokens
         self.overlap_sentences = overlap_sentences
         self.encoding_name = encoding_name
