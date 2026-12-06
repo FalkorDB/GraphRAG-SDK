@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
+  overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
+  of accepting it and silently dropping text between chunks.
 - **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
   configured encoding** instead of a bare `UnicodeDecodeError`, matching
   `TextLoader`.
