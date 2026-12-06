@@ -308,8 +308,8 @@ class Column:
                 raise ValueError(f"not a boolean: {raw!r}")
             if self.type == "DATE":
                 if isinstance(raw, datetime):
-                    # A DATE is a day, as it is for text below: keep the
-                    # time of day and the same day stores two ways.
+                    # A DATE is a day, as it is for text below: discard
+                    # the time of day so equivalent inputs store the same value.
                     return raw.date().isoformat()
                 if isinstance(raw, date):
                     return raw.isoformat()
