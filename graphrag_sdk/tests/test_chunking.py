@@ -74,6 +74,18 @@ class TestFixedSizeChunking:
         with pytest.raises(ValueError, match="chunk_overlap must be smaller"):
             FixedSizeChunking(chunk_size=10, chunk_overlap=15)
 
+    def test_negative_overlap_rejected(self):
+        with pytest.raises(ValueError, match="chunk_overlap must be non-negative"):
+            FixedSizeChunking(chunk_size=10, chunk_overlap=-5)
+
+    def test_negative_sentence_overlap_rejected(self):
+        from graphrag_sdk.ingestion.chunking_strategies.sentence_token_cap import (
+            SentenceTokenCapChunking,
+        )
+
+        with pytest.raises(ValueError, match="overlap_sentences must be non-negative"):
+            SentenceTokenCapChunking(max_tokens=50, overlap_sentences=-1)
+
     async def test_unique_uids(self, ctx):
         chunker = FixedSizeChunking(chunk_size=10, chunk_overlap=0)
         text = "a" * 50

@@ -71,6 +71,8 @@ config = ConnectionConfig.from_url(
 
 The URL format is `redis://[user:pass@]host[:port]` (plaintext) or `rediss://...` (TLS); a `/db` path is ignored. Always include the scheme: without one, `"host:6380"` raises `ValueError` (the host is read as the scheme) and a bare `"host"` falls back to `localhost:6379`. Any other scheme raises `ValueError`. Every keyword argument (`host`, `port`, `username`, `password`, `ssl`, ...) overrides the value parsed from the URL, and an explicit `None` clears one, such as the URL's credentials.
 
+Percent-encode reserved characters in the URL's user and password (`%40` for `@`, `%3A` for `:`, `%2F` for `/`, `%25` for `%`): `from_url()` decodes them, so `redis://user%40example.com:p%3Ass@host` gives the user `user@example.com` and the password `p:ss`. A `+` is kept as a `+`. The `username` and `password` keyword arguments are used as given, with no decoding.
+
 ### Passing to GraphRAG
 
 You can pass either a `ConnectionConfig` or a pre-built `FalkorDBConnection`:
