@@ -10,7 +10,7 @@ import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from graphrag_sdk.core.exceptions import (
     DatabaseError,
@@ -96,6 +96,13 @@ class ConnectionConfig:
         ``rediss://[user:pass@]host[:port][/db]`` for TLS. The scheme drives
         the ``ssl`` field; explicit kwargs always win.
 
+        Percent-encoded characters in the URL's user and password are decoded
+        (``%40`` is ``@``, ``%3A`` is ``:``), so credentials holding reserved
+        characters can be written in a URL. A ``+`` stays a ``+``. A literal
+        ``%`` followed by two hex digits must be written as ``%25``, or the
+        value passed as the ``username`` or ``password`` keyword, which is
+        never decoded.
+
         Extra keyword arguments override parsed values.
         """
         parsed = urlparse(url)
@@ -107,8 +114,10 @@ class ConnectionConfig:
         values: dict[str, Any] = {
             "host": parsed.hostname or "localhost",
             "port": parsed.port or 6379,
-            "username": parsed.username or None,
-            "password": parsed.password or None,
+            # urlparse() returns the user-info still percent-encoded. Decode it
+            # the way redis-py's own from_url() does (unquote, not unquote_plus).
+            "username": unquote(parsed.username) if parsed.username else None,
+            "password": unquote(parsed.password) if parsed.password else None,
         }
         if parsed.scheme == "rediss":
             values["ssl"] = True
