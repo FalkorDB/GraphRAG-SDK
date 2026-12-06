@@ -307,7 +307,11 @@ class Column:
                     return False
                 raise ValueError(f"not a boolean: {raw!r}")
             if self.type == "DATE":
-                if isinstance(raw, (date, datetime)):
+                if isinstance(raw, datetime):
+                    # A DATE is a day, as it is for text below: keep the
+                    # time of day and the same day stores two ways.
+                    return raw.date().isoformat()
+                if isinstance(raw, date):
                     return raw.isoformat()
                 # Stored as an ISO string: FalkorDB has no date type, and an
                 # ISO string sorts and compares correctly. Python 3.10's parser

@@ -13,6 +13,7 @@ write path consumes, and it is where a link's own faults surface.
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
 
@@ -64,6 +65,24 @@ class TestColumn:
         """A blank cell is missing data. Coercing it to 0 invents a fact."""
         assert Column("age", "INTEGER").cast("") is None
         assert Column("age", "INTEGER").cast(None) is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (date(2024, 1, 5), "2024-01-05"),
+            (datetime(2024, 1, 5, 13, 45, 7), "2024-01-05"),
+            (datetime(2024, 1, 5, 13, 45, 7, tzinfo=timezone.utc), "2024-01-05"),
+            ("2024-01-05T13:45:07", "2024-01-05"),
+        ],
+    )
+    def test_date_column_stores_the_day_whatever_carried_it(self, raw, expected):
+        """A DATE is a day: a datetime must not keep its time of day.
+
+        The text branch already drops the time; a typed datetime (a parsed JSON
+        export, a DataFrame cell) has to land on the same string, or the same
+        day compares and sorts differently depending on how the source typed it.
+        """
+        assert Column("c", "DATE").cast(raw) == expected
 
 
 class TestNodeMapping:

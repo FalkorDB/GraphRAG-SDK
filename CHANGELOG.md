@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A `datetime` in a `DATE` column is stored as the day**, not with its time of
+  day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
+  as a date written as text.
 - **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
   configured encoding** instead of a bare `UnicodeDecodeError`, matching
   `TextLoader`.
