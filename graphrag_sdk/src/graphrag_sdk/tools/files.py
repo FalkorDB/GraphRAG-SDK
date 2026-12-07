@@ -83,8 +83,9 @@ def resolve_root_with_id(root: str | os.PathLike[str]) -> tuple[Path, tuple[int,
 
 def _check_relative(entry: str) -> str:
     """``entry`` as a forward-slash relative path or glob, or a ToolError."""
-    text = entry.strip().replace("\\", "/")
-    if not text:
+    # Surrounding spaces are part of a file name: " a.md" and "a.md" differ.
+    text = entry.replace("\\", "/")
+    if not text.strip():
         raise ToolError("An empty path was given.", hint="Pass paths relative to the files root.")
     pure = PurePosixPath(text)
     if pure.is_absolute() or (len(text) > 1 and text[1] == ":") or ".." in pure.parts:
