@@ -129,15 +129,11 @@ class LexicalGraphWriter:
         prev_chunk_id: str | None = None
 
         for chunk in chunks.chunks:
-            chunk_node = GraphNode(
-                id=chunk.uid,
-                label="Chunk",
-                properties={
-                    "text": chunk.text,
-                    "index": chunk.index,
-                    **chunk.metadata,
-                },
-            )
+            # The chunk's own fields win over same-named chunker metadata; an
+            # ``id`` key would re-key the node its edges are matched on.
+            properties = {**chunk.metadata, "text": chunk.text, "index": chunk.index}
+            properties.pop("id", None)
+            chunk_node = GraphNode(id=chunk.uid, label="Chunk", properties=properties)
             chunk_nodes.append(chunk_node)
 
             # Document -[PART_OF]-> Chunk
