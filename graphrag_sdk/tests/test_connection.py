@@ -51,6 +51,15 @@ class TestConnectionConfig:
         assert cfg.username == "admin"
         assert cfg.graph_name == "my_graph"
 
+    def test_positional_constructor_backward_compatibility(self):
+        cfg = ConnectionConfig("db.example.com", 6380, "admin", "secret", "my_graph")
+        assert cfg.host == "db.example.com"
+        assert cfg.port == 6380
+        assert cfg.username == "admin"
+        assert cfg.password == "secret"
+        assert cfg.graph_name == "my_graph"
+        assert cfg.db == 0
+
 
 class TestConnectionConfigFromURL:
     def test_redis_scheme_keeps_ssl_off(self):
@@ -123,6 +132,7 @@ class TestConnectionConfigFromURL:
             "redis://localhost:6379/-1",
             "redis://localhost:6379/0/1",
             "redis://localhost:6379/%C2%B2",
+            "redis:2",
         ],
     )
     def test_invalid_url_database_path_raises(self, bad_url):

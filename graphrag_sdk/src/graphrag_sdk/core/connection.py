@@ -72,7 +72,6 @@ class ConnectionConfig:
 
     host: str = "localhost"
     port: int = 6379
-    db: int = 0
     username: str | None = None
     password: str | None = field(default=None, repr=False)
     graph_name: str = "knowledge_graph"
@@ -88,6 +87,7 @@ class ConnectionConfig:
     ssl_certfile: str | None = None
     ssl_keyfile: str | None = None
     ssl_check_hostname: bool = True
+    db: int = 0
 
     def __post_init__(self) -> None:
         if isinstance(self.db, bool) or not isinstance(self.db, int) or self.db < 0:
@@ -116,7 +116,12 @@ class ConnectionConfig:
             "password": parsed.password or None,
         }
         if parsed.path and parsed.path != "/":
-            raw_db = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+            if not parsed.path.startswith("/"):
+                raise ValueError(
+                    f"Invalid database index in URL path: {parsed.path!r} "
+                    "(expected a leading '/' followed by a non-negative integer, e.g. '/0')"
+                )
+            raw_db = parsed.path[1:]
             if not raw_db.isascii() or not raw_db.isdigit():
                 raise ValueError(
                     f"Invalid database index in URL path: {parsed.path!r} "
