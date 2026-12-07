@@ -108,7 +108,7 @@ def unclaimed_property_name(property_name: str, taken: Container[str]) -> str:
     return f"{property_name}_{ordinal}"
 
 
-_GROUPED = re.compile(r"^-?\d{1,3}(,\d{3})+$")
+_GROUPED = re.compile(r"^[+-]?\d{1,3}(,\d{3})+$")
 
 
 def _normalise_number(raw: str, integral: bool = False) -> str:
@@ -141,7 +141,10 @@ def _normalise_number(raw: str, integral: bool = False) -> str:
     if text.count(",") > 1 and _GROUPED.match(text):
         return text.replace(",", "")
     head, _, tail = text.rpartition(",")
-    if len(tail) == 3 and head.lstrip("-").isdigit():
+    # A sign does not change which reading the comma has: "+1,234" is as
+    # ambiguous as "1,234" (#447).
+    digits = head[1:] if head[:1] in ("+", "-") else head
+    if len(tail) == 3 and digits.isdigit():
         if integral:
             return text.replace(",", "")
         raise ValueError(

@@ -952,6 +952,24 @@ class TestNumbersMeanWhatTheSourceSaid:
         assert "ambiguous" in message
         assert "'1234'" in message and "'1.234'" in message
 
+    @pytest.mark.parametrize("cell", ["+1,234", "-1,234"])
+    async def test_a_sign_does_not_make_an_ambiguous_number_decimal(self, cell):
+        """#447: ``+1,234`` was read as ``1.234`` while ``1,234`` was refused."""
+        with pytest.raises(MappingError, match="ambiguous"):
+            Column("revenue", "FLOAT").cast(cell)
+
+    @pytest.mark.parametrize(
+        ("declared", "cell", "expected"),
+        [
+            ("INTEGER", "+1,000", 1000),
+            ("INTEGER", "+1,234,567", 1234567),
+            ("FLOAT", "+1,234,567", 1234567.0),
+            ("FLOAT", "+880,5", 880.5),
+        ],
+    )
+    async def test_a_leading_plus_reads_like_no_sign(self, declared, cell, expected):
+        assert Column("n", declared).cast(cell) == expected
+
 
 class TestForwardReferencesStillWork:
     async def test_a_link_to_a_table_loaded_later(
