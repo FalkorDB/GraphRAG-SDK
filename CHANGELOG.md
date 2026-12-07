@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject an incomplete embedding
+  batch.** A response missing an index shortened the vector list, so a vector
+  could be stored on a different text. The batch is now split and retried, and a
+  text that still gets no vector is left without one. (#463)
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.

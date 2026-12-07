@@ -998,6 +998,28 @@ class TestLiteLLMEmbedder:
         assert result == batch1_vecs + batch2_vecs
         assert mock_litellm.embedding.call_count == 2
 
+    @pytest.mark.asyncio
+    async def test_partial_batch_is_not_shifted_onto_other_texts(self):
+        """Only index 1 comes back for two texts: it must stay with the second."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_litellm_embedding_response([vectors[t] for t in texts])
+            if len(texts) > 1:
+                reply.data = reply.data[1:]
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+
     def test_embed_documents_empty(self):
         mock_litellm = MagicMock()
         with patch.dict("sys.modules", {"litellm": mock_litellm}):
@@ -1158,6 +1180,28 @@ class TestOpenRouterLLM:
 
 
 class TestOpenRouterEmbedder:
+    @pytest.mark.asyncio
+    async def test_partial_batch_is_not_shifted_onto_other_texts(self):
+        """Only index 1 comes back for two texts: it must stay with the second."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_openai_embedding_response([vectors[t] for t in texts])
+            if len(texts) > 1:
+                reply.data = reply.data[1:]
+            return reply
+
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value.embeddings.create.side_effect = response
+        mock_openai.AsyncOpenAI.return_value.embeddings.create = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-3-small", api_key="k")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+
     def test_embed_query(self):
         vec = [0.1, 0.2, 0.3]
         mock_openai = MagicMock()
