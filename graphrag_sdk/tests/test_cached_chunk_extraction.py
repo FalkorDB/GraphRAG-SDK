@@ -303,6 +303,27 @@ class TestProvenanceRemap:
         node = next(n for n in result.nodes if n.id == "e1")
         assert set(node.properties["source_chunk_ids"]) == {"new-1", "new-2"}
 
+    async def test_duplicate_old_chunk_texts_are_extracted_again(self, ontology, ctx):
+        """Two identical old chunks may hold different extractions, so neither
+        can stand in for the other: a text hit must not drop one of them."""
+        store = FakeGraphStore(
+            chunk_texts=[("old-1", "same text"), ("old-2", "same text")],
+            entity_rows=[
+                ChunkEntityRow(chunk_id="old-1", entity_id="e1", label="Person", name="Alice"),
+                ChunkEntityRow(chunk_id="old-2", entity_id="e2", label="Person", name="Bob"),
+            ],
+        )
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1")
+
+        new_chunks = TextChunks(
+            chunks=[_chunk("same text", 0, "new-1"), _chunk("same text", 1, "new-2")]
+        )
+        await strategy.extract(new_chunks, ontology, ctx)
+
+        assert strategy.cached_chunk_count == 0
+        assert [[c.uid for c in call.chunks] for call in inner.calls] == [["new-1", "new-2"]]
+
 
 class TestRelationshipRebuild:
     async def test_relationships_reemitted_with_remapped_provenance(self, ontology, ctx):
