@@ -367,6 +367,17 @@ def _ontology_has_attributes(ontology: Ontology) -> bool:
     return has_entity_attrs or has_relation_attrs
 
 
+def _json_list(data: dict[str, Any], key: str) -> list[Any]:
+    """``data[key]`` when it is a JSON array, else ``[]``.
+
+    ``data.get(key, [])`` only covers a missing key. A model that answers
+    ``"relationships": null`` made the loop raise ``TypeError`` and abort the
+    ingest (#422), and a string would be walked one character at a time.
+    """
+    value = data.get(key)
+    return value if isinstance(value, list) else []
+
+
 def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
     """Coerce ``value`` to ``prop_type``. Returns ``(ok, coerced)``.
 
@@ -1090,7 +1101,7 @@ class GraphExtraction(ExtractionStrategy):
 
         # Parse entities
         entities: list[ExtractedEntity] = []
-        for item in data.get("entities", []):
+        for item in _json_list(data, "entities"):
             if not isinstance(item, dict):
                 continue
             name = str(item.get("name", "")).strip()
@@ -1121,7 +1132,7 @@ class GraphExtraction(ExtractionStrategy):
 
         # Parse relationships
         relations: list[ExtractedRelation] = []
-        for item in data.get("relationships", []):
+        for item in _json_list(data, "relationships"):
             if not isinstance(item, dict):
                 continue
             source = str(item.get("source", "")).strip()

@@ -982,7 +982,11 @@ class LLMExtractor(EntityExtractor):
             return []
 
         if not isinstance(data, list):
-            data = data.get("entities", []) if isinstance(data, dict) else []
+            data = data.get("entities") if isinstance(data, dict) else None
+            # ``"entities": null`` (or a non-array) is no entities, not a
+            # TypeError further down (#422).
+            if not isinstance(data, list):
+                data = []
 
         entities: list[ExtractedEntity] = []
         for item in data:
