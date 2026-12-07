@@ -424,6 +424,18 @@ class TestRowsSharingAKey:
         assert len(chunks) == 3, "no row may be dropped because another shares its key"
         assert len({c.id for c in chunks}) == 3, "and their ids must differ"
 
+    async def test_a_key_containing_the_separator_keeps_its_own_chunk(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        """#423: the second ``A`` row and an ``A::1`` row got the same chunk id."""
+        path = tmp_path / "sep.csv"
+        path.write_text("k,n,v\nA,First,1\nA,Second,2\nA::1,Third,3\n", encoding="utf-8")
+        pipe, store = pipeline
+        result = await pipe.run(str(path), self.MAPPING, ctx)
+        assert result.records == 3
+        chunks = [n for n in store.nodes if n.label == "Chunk"]
+        assert len({c.id for c in chunks}) == 3
+
     async def test_rows_sharing_a_key_but_not_a_name_are_separate_entities(
         self, pipeline, duplicate_csv, ctx: Context
     ):
@@ -463,6 +475,14 @@ class TestRowsSharingAKey:
 
         assert record_chunk_uid("d", "K1") == record_chunk_uid("d", "K1", 0)
         assert record_chunk_uid("d", "K1", 1) != record_chunk_uid("d", "K1", 0)
+
+    def test_an_occurrence_id_never_equals_another_keys_id(self):
+        """#423: ``A`` seen twice and a key ``A::1`` used to hash the same text."""
+        from graphrag_sdk.ingestion.structured_pipeline import record_chunk_uid
+
+        assert record_chunk_uid("doc", "A", 1) != record_chunk_uid("doc", "A::1", 0)
+        assert record_chunk_uid("doc", "A::1", 1) != record_chunk_uid("doc", "A", 11)
+        assert record_chunk_uid("doc", "A", 1) != record_chunk_uid("doc", "A", 2)
 
 
 class TestOneNodePerKeyWithinABatch:
