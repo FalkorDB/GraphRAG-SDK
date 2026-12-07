@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -314,12 +314,17 @@ def find_near_misses(
     entities: Iterable[dict[str, Any]],
     *,
     limit: int = 50,
+    involving: Collection[str] | None = None,
 ) -> list[NearMiss]:
     """Pairs of same-label entities whose names probably denote one thing.
 
     ``entities`` are dicts with ``id``, ``name``, ``label`` and ``is_stub`` — the
     shape the deduplicator already fetches. Comparison is within a label, because
     across labels the pair is a different problem with its own report.
+
+    When ``involving`` is given, only pairs where at least one side's ``id`` is in
+    ``involving`` are considered, so ``limit`` caps relevant pairs rather than
+    pairs a caller would later discard.
 
     Linear in the number of entities, not quadratic. :func:`why_same` accepts a
     pair on one of three grounds, and each implies something the two names
@@ -335,6 +340,12 @@ def find_near_misses(
     quadratic, and it is skipped with a warning rather than allowed to dominate
     a finalize, so an empty report for it reads as "not checked", not "clean".
     """
+    if limit <= 0:
+        return []
+    required = set(involving) if involving is not None else None
+    if required is not None and not required:
+        return []
+
     by_label: dict[str, list[dict[str, Any]]] = {}
     for entity in entities:
         label = (entity.get("label") or "").strip()
@@ -344,7 +355,11 @@ def find_near_misses(
 
     found: list[NearMiss] = []
     for label, group in sorted(by_label.items()):
+        if required is not None and not any(entity["id"] in required for entity in group):
+            continue
         for left, right in _candidate_pairs(label, group):
+            if required is not None and left["id"] not in required and right["id"] not in required:
+                continue
             reason = why_same(left["name"], right["name"])
             if not reason:
                 continue

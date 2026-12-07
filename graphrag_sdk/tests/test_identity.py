@@ -13,7 +13,7 @@ import logging
 import pytest
 
 from graphrag_sdk import Column, Entity, ExactMatchResolution, Ontology, TableMapping
-from graphrag_sdk.storage.deduplicator import _survivor_rank
+from graphrag_sdk.storage.deduplicator import EntityDeduplicator, _survivor_rank
 from graphrag_sdk.storage.identity import canonical_key, find_near_misses, why_same
 
 from .dedup_sim import AllDifferentJudge
@@ -111,6 +111,84 @@ class TestTheRules:
                 {"id": "b", "name": "Acme Corporation", "label": "Product", "is_stub": None},
             ]
         )
+
+    def test_involving_applies_limit_after_filtering_old_pairs(self):
+        """50 old Organization pairs must not crowd out a new Person near-miss (#460)."""
+        entities: list[dict] = []
+        for i in range(55):
+            entities.append(
+                {
+                    "id": f"org_a_{i}",
+                    "name": f"Northwind {i} Energy",
+                    "label": "Organization",
+                    "is_stub": None,
+                }
+            )
+            entities.append(
+                {
+                    "id": f"org_b_{i}",
+                    "name": f"Northwind {i} Energy Ltd",
+                    "label": "Organization",
+                    "is_stub": None,
+                }
+            )
+        entities.append({"id": "old_m", "name": "M. Ellison", "label": "Person", "is_stub": None})
+        entities.append(
+            {"id": "new_maya", "name": "Maya Ellison", "label": "Person", "is_stub": False}
+        )
+
+        found = find_near_misses(entities, involving={"new_maya"})
+        assert len(found) == 1
+        assert {found[0].id_a, found[0].id_b} == {"old_m", "new_maya"}
+        assert found[0].label == "Person"
+
+        assert find_near_misses(entities, involving=set()) == []
+
+    async def test_incremental_report_near_misses_does_not_drop_new_pair_behind_old_cap(self):
+        """Incremental ``_report_near_misses`` caps relevant pairs, not discarded ones (#460)."""
+        survivors: dict[str, dict] = {}
+        for i in range(55):
+            survivors[f"org_a_{i}"] = {
+                "id": f"org_a_{i}",
+                "name": f"Northwind {i} Energy",
+                "label": "Organization",
+                "is_stub": None,
+            }
+            survivors[f"org_b_{i}"] = {
+                "id": f"org_b_{i}",
+                "name": f"Northwind {i} Energy Ltd",
+                "label": "Organization",
+                "is_stub": None,
+            }
+        survivors["old_m"] = {
+            "id": "old_m",
+            "name": "M. Ellison",
+            "label": "Person",
+            "is_stub": None,
+        }
+        survivors["new_maya"] = {
+            "id": "new_maya",
+            "name": "Maya Ellison",
+            "label": "Person",
+            "is_stub": False,
+        }
+
+        dedup = EntityDeduplicator(graph_store=None, embedder=None)  # type: ignore[arg-type]
+        dedup._dedup_all = False
+        dedup._pending_ids = ["new_maya"]
+        dedup._run_entity_ids = ["new_maya"]
+        dedup._near_ids = list(survivors.keys())
+
+        async def _fake_fetch(_ids, _batch_size):
+            return survivors
+
+        dedup._fetch_entities_by_ids = _fake_fetch  # type: ignore[method-assign]
+
+        await dedup._report_near_misses(batch_size=100)
+
+        assert len(dedup.near_misses) == 1
+        assert {dedup.near_misses[0].id_a, dedup.near_misses[0].id_b} == {"old_m", "new_maya"}
+        assert dedup.near_misses[0].label == "Person"
 
 
 class TestTheScanIsBlockedNotQuadratic:
