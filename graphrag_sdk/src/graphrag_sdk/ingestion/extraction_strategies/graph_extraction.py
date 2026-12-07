@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 from datetime import date, datetime
 from typing import Any
 
@@ -382,11 +383,20 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
         if pt == "INTEGER":
             if isinstance(value, bool):
                 return False, None
-            return True, int(float(value))
+            number = float(value)
+            # int() of inf raises OverflowError, which used to fail the whole
+            # ingest (#421); NaN raises ValueError. Drop both like any bad value.
+            if not math.isfinite(number):
+                return False, None
+            return True, int(number)
         if pt == "FLOAT":
             if isinstance(value, bool):
                 return False, None
-            return True, float(value)
+            number = float(value)
+            # "NaN" and "inf" parse as floats but are not values (#436).
+            if not math.isfinite(number):
+                return False, None
+            return True, number
         if pt == "BOOLEAN":
             if isinstance(value, bool):
                 return True, value
@@ -423,7 +433,7 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
             if isinstance(value, (list, tuple, set)):
                 return True, list(value)
             return True, [value]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, None
     return False, None
 

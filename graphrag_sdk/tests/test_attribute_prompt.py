@@ -181,6 +181,40 @@ class TestCoerceAttributeValue:
         assert _coerce_attribute_value(value, prop_type) == expected
 
 
+class TestNonFiniteNumbersAreDropped:
+    """#421: an INTEGER of "infinity" or "1e999" raised OverflowError and failed
+    the ingest. #436: a FLOAT of "NaN" was stored as NaN."""
+
+    @pytest.mark.parametrize(
+        "value", ["infinity", "-inf", "1e999", float("inf"), "nan", float("nan")]
+    )
+    def test_integer(self, value):
+        assert _coerce_attribute_value(value, "INTEGER") == (False, None)
+
+    @pytest.mark.parametrize(
+        "value", ["NaN", "nan", "inf", "-Infinity", "1e999", float("nan"), float("inf")]
+    )
+    def test_float(self, value):
+        assert _coerce_attribute_value(value, "FLOAT") == (False, None)
+
+    def test_finite_numbers_still_coerce(self):
+        assert _coerce_attribute_value("1.5", "FLOAT") == (True, 1.5)
+        assert _coerce_attribute_value("1e3", "INTEGER") == (True, 1000)
+
+    def test_the_rest_of_the_entity_is_kept(self):
+        declared = {
+            "age": Attribute(name="age", type="INTEGER"),
+            "height": Attribute(name="height", type="FLOAT"),
+            "nickname": Attribute(name="nickname", type="STRING"),
+        }
+        raw = {"age": "infinity", "height": "NaN", "nickname": "Al"}
+        assert _coerce_attributes(raw, declared) == {
+            "age": None,
+            "height": None,
+            "nickname": "Al",
+        }
+
+
 class TestCoerceAttributes:
     def test_every_declared_property_appears_in_result(self):
         """Result shape is uniform: every declared key is present, with the
