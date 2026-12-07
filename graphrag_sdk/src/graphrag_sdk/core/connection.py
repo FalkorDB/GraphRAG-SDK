@@ -72,6 +72,7 @@ class ConnectionConfig:
 
     host: str = "localhost"
     port: int = 6379
+    db: int = 0
     username: str | None = None
     password: str | None = field(default=None, repr=False)
     graph_name: str = "knowledge_graph"
@@ -87,6 +88,10 @@ class ConnectionConfig:
     ssl_certfile: str | None = None
     ssl_keyfile: str | None = None
     ssl_check_hostname: bool = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.db, bool) or not isinstance(self.db, int) or self.db < 0:
+            raise ValueError(f"db must be a non-negative integer, got {self.db!r}")
 
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> ConnectionConfig:
@@ -110,6 +115,14 @@ class ConnectionConfig:
             "username": parsed.username or None,
             "password": parsed.password or None,
         }
+        if parsed.path and parsed.path != "/":
+            raw_db = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+            if not raw_db.isascii() or not raw_db.isdigit():
+                raise ValueError(
+                    f"Invalid database index in URL path: {parsed.path!r} "
+                    "(expected a non-negative integer, e.g. '/0')"
+                )
+            values["db"] = int(raw_db)
         if parsed.scheme == "rediss":
             values["ssl"] = True
         values.update(kwargs)
@@ -184,6 +197,7 @@ class FalkorDBConnection:
         pool_kwargs: dict[str, Any] = {
             "host": self.config.host,
             "port": self.config.port,
+            "db": self.config.db,
             "username": self.config.username,
             "password": self.config.password,
             "max_connections": self.config.max_connections,

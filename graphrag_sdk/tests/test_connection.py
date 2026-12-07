@@ -26,6 +26,7 @@ class TestConnectionConfig:
         cfg = ConnectionConfig()
         assert cfg.host == "localhost"
         assert cfg.port == 6379
+        assert cfg.db == 0
         assert cfg.username is None
         assert cfg.password is None
         assert cfg.graph_name == "knowledge_graph"
@@ -98,6 +99,54 @@ class TestConnectionConfigFromURL:
     def test_unknown_scheme_raises(self):
         with pytest.raises(ValueError, match="Unsupported URL scheme"):
             ConnectionConfig.from_url("https://host")
+
+    def test_url_database_path_parsed_and_applied(self):
+        cfg0 = ConnectionConfig.from_url("redis://localhost:6379/0")
+        cfg2 = ConnectionConfig.from_url("redis://localhost:6379/2")
+        cfg_root = ConnectionConfig.from_url("redis://localhost:6379/")
+        cfg_none = ConnectionConfig.from_url("redis://localhost:6379")
+
+        assert cfg0.db == 0
+        assert cfg2.db == 2
+        assert cfg_root.db == 0
+        assert cfg_none.db == 0
+        assert cfg0 != cfg2
+
+    def test_explicit_db_kwarg_overrides_url_path(self):
+        cfg = ConnectionConfig.from_url("redis://localhost:6379/2", db=5)
+        assert cfg.db == 5
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "redis://localhost:6379/abc",
+            "redis://localhost:6379/-1",
+            "redis://localhost:6379/0/1",
+            "redis://localhost:6379/%C2%B2",
+        ],
+    )
+    def test_invalid_url_database_path_raises(self, bad_url):
+        with pytest.raises(ValueError, match="Invalid database index in URL path"):
+            ConnectionConfig.from_url(bad_url)
+
+    @pytest.mark.parametrize("bad_db", [-1, True, "2"])
+    def test_invalid_db_field_raises(self, bad_db):
+        with pytest.raises(ValueError, match="db must be a non-negative integer"):
+            ConnectionConfig(db=bad_db)  # type: ignore[arg-type]
+
+    def test_ensure_client_passes_db_to_connection_pool(self):
+        cfg = ConnectionConfig.from_url("redis://localhost:6380/3")
+        conn = FalkorDBConnection(cfg)
+        fake_pool = MagicMock()
+        fake_pool.connection_kwargs = {"socket_timeout": 15.0}
+        fake_driver = MagicMock()
+        with (
+            patch("redis.asyncio.BlockingConnectionPool", return_value=fake_pool) as mock_pool_cls,
+            patch("falkordb.asyncio.FalkorDB", return_value=fake_driver),
+        ):
+            conn._ensure_client()
+        mock_pool_cls.assert_called_once()
+        assert mock_pool_cls.call_args.kwargs["db"] == 3
 
 
 class TestFalkorDBConnection:
