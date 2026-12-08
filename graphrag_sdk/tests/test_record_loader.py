@@ -75,6 +75,24 @@ class TestCsvRecordLoader:
         assert batch.columns == ["org_id", "org_name"]
         assert list(batch)[0]["org_name"] == "Acme Corp"
 
+    async def test_tab_delimiter_is_found_when_a_short_row_defeats_the_sniffer(
+        self, tmp_path, ctx: Context
+    ):
+        """csv.Sniffer wants every sampled row to agree, so one short row makes it
+        give up. The header still names every column with the real separator."""
+        path = tmp_path / "short.tsv"
+        path.write_text("id\tname\n1\tAlice\n2\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id", "name"]
+        assert list(batch) == [{"id": "1", "name": "Alice"}, {"id": "2", "name": ""}]
+
+    async def test_a_single_column_source_still_reads_as_one_column(self, tmp_path, ctx: Context):
+        path = tmp_path / "one.csv"
+        path.write_text("name\nAnn\nBob\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["name"]
+        assert list(batch) == [{"name": "Ann"}, {"name": "Bob"}]
+
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
         path.write_text("a;b\n1;2\n", encoding="utf-8")
