@@ -93,6 +93,52 @@ class TestCsvRecordLoader:
         assert batch.columns == ["name"]
         assert list(batch) == [{"name": "Ann"}, {"name": "Bob"}]
 
+    async def test_another_candidate_inside_a_tsv_header_cell_does_not_win(
+        self, tmp_path, ctx: Context
+    ):
+        path = tmp_path / "parts.tsv"
+        path.write_text("title\tpart;part;part\n1\tAlice\n2\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["title", "part;part;part"]
+        assert list(batch)[1] == {"title": "2", "part;part;part": ""}
+
+    @pytest.mark.parametrize(
+        "text,columns,records",
+        [
+            # Candidate characters inside comma-separated header cells, where
+            # a short row defeats the sniffer: the rows only fit comma.
+            (
+                "sku,size (S|M|L)\n1,M\n2\n",
+                ["sku", "size (S|M|L)"],
+                [{"sku": "1", "size (S|M|L)": "M"}, {"sku": "2", "size (S|M|L)": ""}],
+            ),
+            (
+                "name;x;y,age\nAnn,1\nBob\n",
+                ["name;x;y", "age"],
+                [{"name;x;y": "Ann", "age": "1"}, {"name;x;y": "Bob", "age": ""}],
+            ),
+            (
+                '"a|b|c",d\n1,2\n3\n',
+                ["a|b|c", "d"],
+                [{"a|b|c": "1", "d": "2"}, {"a|b|c": "3", "d": ""}],
+            ),
+            # A one-column file whose header holds a candidate delimiter.
+            (
+                "notes;2024\nfirst\nsecond\n",
+                ["notes;2024"],
+                [{"notes;2024": "first"}, {"notes;2024": "second"}],
+            ),
+        ],
+    )
+    async def test_candidate_characters_in_header_cells_keep_comma(
+        self, tmp_path, ctx: Context, text, columns, records
+    ):
+        path = tmp_path / "mixed.csv"
+        path.write_text(text, encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == columns
+        assert list(batch) == records
+
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
         path.write_text("a;b\n1;2\n", encoding="utf-8")

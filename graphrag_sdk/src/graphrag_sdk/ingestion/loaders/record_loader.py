@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import io
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
@@ -63,6 +64,44 @@ def cell_text(record: dict[str, Any], column: str | None) -> str:
         return ""
     value = record.get(column)
     return "" if value is None else str(value).strip()
+
+
+_DELIMITERS = ",;\t|"
+
+
+def _fallback_delimiter(sample: str, *, complete: bool) -> str:
+    """Pick a delimiter when ``csv.Sniffer`` gives up, else comma.
+
+    The sniffer wants every sampled row to agree, so one short row defeats it.
+    Each candidate is scored by parsing the sample with it: the header must
+    split into more than one field, no row may be wider than the header, and
+    the score is the number of rows exactly as wide as it (short rows are
+    allowed, the loader reads them as missing cells). A candidate replaces
+    comma only when it scores higher than comma and every other candidate, so
+    weak or ambiguous evidence keeps comma and a single-column file stays one
+    column. ``complete`` is False when the sample may end mid-row.
+    """
+    if not complete:
+        # The last line may be cut off; a partial row would look short.
+        sample = sample[: sample.rfind("\n") + 1] or sample
+    scores: dict[str, int] = {}
+    for delimiter in _DELIMITERS:
+        try:
+            reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
+            rows = [row for row in reader if row]
+        except csv.Error:
+            continue
+        if not rows or len(rows[0]) < 2:
+            continue
+        width = len(rows[0])
+        if any(len(row) > width for row in rows[1:]):
+            continue
+        scores[delimiter] = sum(len(row) == width for row in rows[1:])
+    best = max(scores.values(), default=0)
+    winners = [delimiter for delimiter, score in scores.items() if score == best]
+    if best == 0 or len(winners) > 1 or winners[0] == ",":
+        return ","
+    return winners[0]
 
 
 class RecordLoaderStrategy(ABC):
@@ -136,13 +175,9 @@ class CsvRecordLoader(RecordLoaderStrategy):
         if not sample:
             return ","
         try:
-            return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+            return csv.Sniffer().sniff(sample, delimiters=_DELIMITERS).delimiter
         except csv.Error:
-            # The sniffer wants every sampled row to agree, so one short row
-            # defeats it. The header names every column, so the separator it
-            # uses most is the file's; with none of them, it is one column.
-            header = sample.splitlines()[0]
-            return max(",;\t|", key=header.count)
+            return _fallback_delimiter(sample, complete=len(sample) < 1024)
 
     async def load_records(self, source: str, ctx: Context) -> RecordBatch:
         path = Path(source)
