@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
   trailing spaces were stripped, so the listed ` report.txt` read its sibling
   `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
