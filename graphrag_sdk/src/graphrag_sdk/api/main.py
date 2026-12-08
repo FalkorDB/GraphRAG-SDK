@@ -4401,7 +4401,8 @@ class GraphRAG:
                 chunks pay for extraction, and so does an unchanged
                 chunk whose mention edges an earlier SDK version wrote:
                 those never recorded what the chunk said, so it is
-                extracted again. Cache effectiveness is
+                extracted again, as is text that more than one stored
+                chunk of this document holds. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
                 (``cached_chunks`` / ``extracted_chunks``). Two semantic
                 caveats: (1) the graph is the cache, so manually deleted

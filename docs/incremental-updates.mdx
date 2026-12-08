@@ -130,13 +130,15 @@ Every `update()` and `delete_document()` against an id first finishes or rolls b
 
 ### Chunk-level extraction cache
 
-`update(..., cache_unchanged_chunks=True)` makes editing one paragraph of a 50-chunk document cost about one LLM extraction instead of fifty. New chunks whose text is byte-identical to an existing chunk of the same document skip extraction: their entities, relationships and mentions are rebuilt from the live graph and remapped onto the new chunk ids. Only new or changed chunks go to the extractor. `UpdateResult.metadata["cache_stats"]` reports `cached_chunks` and `extracted_chunks`.
+`update(..., cache_unchanged_chunks=True)` makes editing one paragraph of a 50-chunk document cost about one LLM extraction instead of fifty. New chunks whose text is byte-identical to an existing chunk of the same document skip extraction: their entities, relationships and mentions are rebuilt from the live graph and remapped onto the new chunk ids. New or changed chunks go to the extractor, and so does text that more than one stored chunk of the document holds, even if unchanged, since their extractions can differ. `UpdateResult.metadata["cache_stats"]` reports `cached_chunks` and `extracted_chunks`.
 
 The cache fails open per chunk: a chunk it cannot rebuild is re-extracted, along with any chunk that depends on it. An unreachable graph (`DatabaseUnavailableError`) and an exhausted latency budget propagate instead, since extraction would bill in full and then fail at the write. A query the server rejects (`DatabaseError`) falls back to extraction.
 
 <Warning>
 The graph is the cache. Entities you deleted by hand are not brought back from unchanged chunks, and a change of ontology, prompt or model does not re-extract unchanged chunks. Leave `cache_unchanged_chunks=False` (the default) to force a full rebuild in those cases.
 </Warning>
+
+A failed extraction does not stop the cutover: the old chunks are still replaced, so facts that only a failed chunk held can be deleted. This applies to any chunk sent to the extractor, including unchanged text repeated within the document. Check `UpdateResult.metadata["extraction"]` for `failed_chunks` and `relation_failed_chunks`.
 
 The underlying decorator, `CachedChunkExtraction(inner, graph_store, document_id)`, is exported for custom pipelines.
 

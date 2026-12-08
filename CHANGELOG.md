@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`update()` no longer drops entities when two chunks of a document have
-  identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
+- **`update()` no longer drops entities or relationships when two chunks of a
+  document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
   extracted was lost. Such chunks are now extracted again.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
