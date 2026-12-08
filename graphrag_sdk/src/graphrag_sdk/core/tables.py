@@ -144,7 +144,7 @@ def _normalise_number(raw: str, integral: bool = False) -> str:
     # A sign does not change which reading the comma has: "+1,234" is as
     # ambiguous as "1,234" (#447).
     digits = head[1:] if head[:1] in ("+", "-") else head
-    if len(tail) == 3 and digits.isdigit():
+    if len(tail) == 3 and tail.isdigit() and digits.isdigit():
         if integral:
             return text.replace(",", "")
         raise ValueError(

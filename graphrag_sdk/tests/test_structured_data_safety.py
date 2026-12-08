@@ -970,6 +970,18 @@ class TestNumbersMeanWhatTheSourceSaid:
     async def test_a_leading_plus_reads_like_no_sign(self, declared, cell, expected):
         assert Column("n", declared).cast(cell) == expected
 
+    @pytest.mark.parametrize("cell", ["+1,2e3", "1,2e3"])
+    async def test_a_comma_before_a_non_digit_tail_is_a_decimal_comma(self, cell):
+        """Three characters after the comma are a thousands group only when all
+        three are digits; ``+1,2e3`` is 1.2e3."""
+        assert Column("n", "FLOAT").cast(cell) == 1200.0
+
+    @pytest.mark.parametrize("cell", ["+1,0_0", "1,0_0"])
+    async def test_a_non_digit_tail_is_not_grouping_in_an_integer(self, cell):
+        """``1,0_0`` is not a thousands group, so INTEGER still refuses it."""
+        with pytest.raises(MappingError):
+            Column("n", "INTEGER").cast(cell)
+
 
 class TestForwardReferencesStillWork:
     async def test_a_link_to_a_table_loaded_later(
