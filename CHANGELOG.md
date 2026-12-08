@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   batch.** A response missing an index shortened the vector list, so a vector
   could be stored on a different text. The batch is now split and retried, and a
   text that still gets no vector is left without one. (#463)
+  **Compatibility:** embedding responses must use 0-based `index` values, as in
+  the OpenAI API. A backend that returns 1-based or null indices now gets empty
+  vectors, and one that returns `0` for every item is retried down to one
+  request per text.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
