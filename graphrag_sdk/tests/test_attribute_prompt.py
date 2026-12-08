@@ -170,6 +170,8 @@ class TestCoerceAttributeValue:
             ("maybe", "BOOLEAN", (False, None)),
             (1, "BOOLEAN", (True, True)),
             (0, "BOOLEAN", (True, False)),
+            (1.0, "BOOLEAN", (True, True)),
+            (0.0, "BOOLEAN", (True, False)),
             (2, "BOOLEAN", (False, None)),
             (-1, "BOOLEAN", (False, None)),
             (0.5, "BOOLEAN", (False, None)),
