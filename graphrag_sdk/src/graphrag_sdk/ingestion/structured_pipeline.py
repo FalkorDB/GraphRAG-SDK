@@ -66,12 +66,15 @@ def record_chunk_uid(document_uid: str, record_key: str, occurrence: int = 0) ->
     A later occurrence hashes the JSON list ``[document_uid, record_key,
     occurrence]`` instead of appending ``::<n>``. A key may itself contain
     ``::``, so the appended form let the second ``A`` row and a row keyed
-    ``A::1`` share one id, and one of the two rows was lost (#423).
+    ``A::1`` share one id, and one of the two rows was lost (#423). Every
+    ``:`` in that JSON is written as its ``\\u003a`` escape, so the text never
+    contains ``::`` and cannot equal the occurrence-0 text of any document and
+    key (a document id such as ``["x`` could otherwise reproduce it).
     """
     if occurrence == 0:
         text = f"{document_uid}::{record_key}"
     else:
-        text = json.dumps([document_uid, record_key, occurrence])
+        text = json.dumps([document_uid, record_key, occurrence]).replace(":", "\\u003a")
     digest = hashlib.sha256(text.encode()).hexdigest()
     return f"rec_{digest[:24]}"
 

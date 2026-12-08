@@ -434,6 +434,7 @@ class TestRowsSharingAKey:
         result = await pipe.run(str(path), self.MAPPING, ctx)
         assert result.records == 3
         chunks = [n for n in store.nodes if n.label == "Chunk"]
+        assert len(chunks) == 3
         assert len({c.id for c in chunks}) == 3
 
     async def test_rows_sharing_a_key_but_not_a_name_are_separate_entities(
@@ -481,8 +482,16 @@ class TestRowsSharingAKey:
         from graphrag_sdk.ingestion.structured_pipeline import record_chunk_uid
 
         assert record_chunk_uid("doc", "A", 1) != record_chunk_uid("doc", "A::1", 0)
-        assert record_chunk_uid("doc", "A::1", 1) != record_chunk_uid("doc", "A", 11)
+        assert record_chunk_uid("doc", "A::11", 0) != record_chunk_uid("doc", "A", 11)
         assert record_chunk_uid("doc", "A", 1) != record_chunk_uid("doc", "A", 2)
+
+    def test_an_occurrence_id_never_equals_another_documents_first_id(self):
+        """A document id that starts with ``["`` could spell out the JSON text
+        of another document's repeated row, so the two chunks shared one id."""
+        from graphrag_sdk.ingestion.structured_pipeline import record_chunk_uid
+
+        assert record_chunk_uid('["x', '", "k", 1]', 0) != record_chunk_uid("x::", "k", 1)
+        assert record_chunk_uid('["x"', ' "k", 1]', 0) != record_chunk_uid("x", "k", 1)
 
 
 class TestOneNodePerKeyWithinABatch:
