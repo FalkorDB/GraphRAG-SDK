@@ -66,6 +66,17 @@ def _reported_short(reported: Any, expected: int) -> bool:
     return isinstance(reported, int) and not isinstance(reported, bool) and reported < expected
 
 
+def _node_properties(metadata: dict[str, Any], **own: Any) -> dict[str, Any]:
+    """Node properties from caller metadata plus the node's own fields.
+
+    The node's own fields win over same-named metadata, and an ``id`` key is
+    dropped: it would re-key the node its edges are matched on.
+    """
+    properties = {**metadata, **own}
+    properties.pop("id", None)
+    return properties
+
+
 class LexicalGraphWriter:
     """Writes the Document to Chunk provenance chain, and entity mentions.
 
@@ -114,11 +125,10 @@ class LexicalGraphWriter:
         description of the shortfall for the caller to record.
         """
         # Document node
-        doc_node = GraphNode(
-            id=doc_info.uid,
-            label="Document",
-            properties={"path": doc_info.path or "", **doc_info.metadata},
-        )
+        doc_properties = _node_properties(doc_info.metadata, path=doc_info.path or "")
+        # Only _mark_content_hash may record this, once the run is complete.
+        doc_properties.pop("content_hash", None)
+        doc_node = GraphNode(id=doc_info.uid, label="Document", properties=doc_properties)
         await self.graph_store.upsert_nodes([doc_node])
 
         # Chunk nodes + PART_OF relationships
@@ -129,10 +139,7 @@ class LexicalGraphWriter:
         prev_chunk_id: str | None = None
 
         for chunk in chunks.chunks:
-            # The chunk's own fields win over same-named chunker metadata; an
-            # ``id`` key would re-key the node its edges are matched on.
-            properties = {**chunk.metadata, "text": chunk.text, "index": chunk.index}
-            properties.pop("id", None)
+            properties = _node_properties(chunk.metadata, text=chunk.text, index=chunk.index)
             chunk_node = GraphNode(id=chunk.uid, label="Chunk", properties=properties)
             chunk_nodes.append(chunk_node)
 
