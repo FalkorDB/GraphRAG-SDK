@@ -27,6 +27,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -84,13 +85,27 @@ class ColumnProfile:
 _ZERO_PADDED = re.compile(r"^\s*[-+]?0\d")
 
 
+# Digits with optional sign, separators and exponent. Anything else cannot be a
+# whole number, so profiling skips the parse instead of raising on every text cell.
+_NUMERIC_LOOKING = re.compile(r"^\s*[-+]?[\d.,_ \u00a0]*\d[\d.,_ \u00a0]*(?:[eE][-+]?\d+)?\s*$")
+
+
 def _is_oversized_integer(value: object) -> bool:
-    """A whole number FalkorDB cannot store as an integer (outside int64)."""
-    try:
-        whole = int(_normalise_number(str(value), integral=True))
-    except ValueError:
+    """A whole number FalkorDB cannot store as an integer (outside int64).
+
+    Read exactly, so ``9223372036854775808.0`` and ``1e19`` count as the whole
+    numbers they are, while ``1.5`` (not whole) and ``1.0`` (in range) do not.
+    """
+    text = str(value)
+    if not _NUMERIC_LOOKING.match(text):
         return False
-    return not _INT64_MIN <= whole <= _INT64_MAX
+    try:
+        number = Decimal(_normalise_number(text, integral=True))
+    except (ValueError, InvalidOperation):
+        return False
+    if not number.is_finite() or number != number.to_integral_value():
+        return False
+    return not _INT64_MIN <= number <= _INT64_MAX
 
 
 def _types_holding(values: list[str]) -> frozenset[str]:
