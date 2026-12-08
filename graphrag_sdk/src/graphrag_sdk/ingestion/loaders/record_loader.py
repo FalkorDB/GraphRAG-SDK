@@ -139,7 +139,11 @@ class CsvRecordLoader(RecordLoaderStrategy):
         try:
             return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
         except csv.Error:
-            return ","
+            # The sniffer wants every sampled row to agree, so one short row
+            # defeats it. The header names every column, so the separator it
+            # uses most is the file's; with none of them, it is one column.
+            header = sample.splitlines()[0]
+            return max(",;\t|", key=header.count)
 
     def _scan(self, source: str) -> tuple[str, list[str], int]:
         """Check the file and count its records; blocking, so run in a thread."""
