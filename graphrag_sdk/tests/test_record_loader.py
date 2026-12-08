@@ -12,7 +12,11 @@ import os
 import pytest
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.ingestion.loaders.record_loader import CsvRecordLoader, RecordBatch
+from graphrag_sdk.ingestion.loaders.record_loader import (
+    CsvRecordLoader,
+    RecordBatch,
+    _fallback_delimiter,
+)
 
 
 @pytest.fixture
@@ -117,16 +121,16 @@ class TestCsvRecordLoader:
                 ["name;x;y", "age"],
                 [{"name;x;y": "Ann", "age": "1"}, {"name;x;y": "Bob", "age": ""}],
             ),
-            (
-                '"a|b|c",d\n1,2\n3\n',
-                ["a|b|c", "d"],
-                [{"a|b|c": "1", "d": "2"}, {"a|b|c": "3", "d": ""}],
-            ),
             # A one-column file whose header holds a candidate delimiter.
             (
                 "notes;2024\nfirst\nsecond\n",
                 ["notes;2024"],
                 [{"notes;2024": "first"}, {"notes;2024": "second"}],
+            ),
+            (
+                "notes;2024\nToday;done\nTomorrow\n",
+                ["notes;2024"],
+                [{"notes;2024": "Today;done"}, {"notes;2024": "Tomorrow"}],
             ),
         ],
     )
@@ -138,6 +142,31 @@ class TestCsvRecordLoader:
         batch = await CsvRecordLoader().load_records(str(path), ctx)
         assert batch.columns == columns
         assert list(batch) == records
+
+    async def test_tab_is_found_when_every_data_row_is_short(self, tmp_path, ctx: Context):
+        path = tmp_path / "ids.tsv"
+        path.write_text("id\tname\n1\n2\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id", "name"]
+        assert list(batch) == [{"id": "1", "name": ""}, {"id": "2", "name": ""}]
+
+    async def test_an_over_wide_tsv_row_is_reported_not_read_as_one_column(
+        self, tmp_path, ctx: Context
+    ):
+        path = tmp_path / "wide.tsv"
+        path.write_text("id\tname\n1\tAlice\n2\tBob\tExtra\n3\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"row 2 has 3 fields, the header 2"):
+            await CsvRecordLoader().load_records(str(path), ctx)
+
+    async def test_a_tsv_of_exactly_the_sample_size_is_read_as_tsv(self, tmp_path, ctx: Context):
+        """The only full-width row is the last one, with no newline after it."""
+        text = "id\tname\n2\n3\t"
+        text += "x" * (1024 - len(text))
+        path = tmp_path / "exact.tsv"
+        path.write_text(text, encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id", "name"]
+        assert [row["id"] for row in batch] == ["2", "3"]
 
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
@@ -215,6 +244,32 @@ class TestCsvRecordLoader:
         path.write_text("name,city,age\nAnn,Paris\n", encoding="utf-8")
         batch = await CsvRecordLoader().load_records(str(path), ctx)
         assert list(batch) == [{"name": "Ann", "city": "Paris", "age": ""}]
+
+
+class TestFallbackDelimiter:
+    """The choice made once csv.Sniffer has given up, checked directly: a
+    loader test cannot tell whether the sniffer or the fallback decided."""
+
+    @pytest.mark.parametrize(
+        "sample,expected",
+        [
+            # Quote-aware: a candidate inside a quoted header cell is not a split.
+            ('"a|b|c",d\n1,2\n3\n', ","),
+            ('"a\tb",c\n1,2\n3\n', ","),
+            ('"a,b"\tc\n1\t2\n3\n', "\t"),
+            # A complete row ended by a lone CR still counts.
+            ("id\tname\n1\n2\tAlice\r3\n", "\t"),
+            # Header splits on both: tab must fit more rows than comma.
+            ("a,b\tc\n1,2\n3\n", ","),
+            ("a,b\tc\n1\t2\n3\n", "\t"),
+            # Semicolon and pipe are not chosen here; comma stays as before.
+            ("a;b\n1;2\n3\n", ","),
+            ("a|b\n1|2\n3\n", ","),
+            ("name\nAnn\n", ","),
+        ],
+    )
+    def test_choice(self, sample, expected):
+        assert _fallback_delimiter(sample) == expected
 
 
 class TestRecordBatch:

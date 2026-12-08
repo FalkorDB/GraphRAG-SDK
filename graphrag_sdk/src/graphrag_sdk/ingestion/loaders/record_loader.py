@@ -69,39 +69,37 @@ def cell_text(record: dict[str, Any], column: str | None) -> str:
 _DELIMITERS = ",;\t|"
 
 
-def _fallback_delimiter(sample: str, *, complete: bool) -> str:
-    """Pick a delimiter when ``csv.Sniffer`` gives up, else comma.
+def _parsed_rows(sample: str, delimiter: str) -> list[list[str]]:
+    try:
+        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
+        return [row for row in reader if row]
+    except csv.Error:
+        return []
+
+
+def _full_rows(rows: list[list[str]]) -> int:
+    return sum(len(row) == len(rows[0]) for row in rows[1:])
+
+
+def _fallback_delimiter(sample: str) -> str:
+    """Pick tab or comma when ``csv.Sniffer`` gives up.
 
     The sniffer wants every sampled row to agree, so one short row defeats it.
-    Each candidate is scored by parsing the sample with it: the header must
-    split into more than one field, no row may be wider than the header, and
-    the score is the number of rows exactly as wide as it (short rows are
-    allowed, the loader reads them as missing cells). A candidate replaces
-    comma only when it scores higher than comma and every other candidate, so
-    weak or ambiguous evidence keeps comma and a single-column file stays one
-    column. ``complete`` is False when the sample may end mid-row.
+    Tab is chosen when the header, parsed quote-aware, splits into several
+    fields on it. Short rows do not count against it (the loader reads them as
+    missing cells), and a row wider than the header is left for the loader to
+    report. If the header also splits on comma, tab must fit more rows exactly.
+    Every other file gets comma, as before: ``;`` and ``|`` turn up inside
+    ordinary header text ("size (S|M|L)", "notes;2024"), so a header that
+    splits on them is not evidence enough.
     """
-    if not complete:
-        # The last line may be cut off; a partial row would look short.
-        sample = sample[: sample.rfind("\n") + 1] or sample
-    scores: dict[str, int] = {}
-    for delimiter in _DELIMITERS:
-        try:
-            reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
-            rows = [row for row in reader if row]
-        except csv.Error:
-            continue
-        if not rows or len(rows[0]) < 2:
-            continue
-        width = len(rows[0])
-        if any(len(row) > width for row in rows[1:]):
-            continue
-        scores[delimiter] = sum(len(row) == width for row in rows[1:])
-    best = max(scores.values(), default=0)
-    winners = [delimiter for delimiter, score in scores.items() if score == best]
-    if best == 0 or len(winners) > 1 or winners[0] == ",":
+    tab_rows = _parsed_rows(sample, "\t")
+    if not tab_rows or len(tab_rows[0]) < 2:
         return ","
-    return winners[0]
+    comma_rows = _parsed_rows(sample, ",")
+    if comma_rows and len(comma_rows[0]) >= 2 and _full_rows(tab_rows) <= _full_rows(comma_rows):
+        return ","
+    return "\t"
 
 
 class RecordLoaderStrategy(ABC):
@@ -177,7 +175,7 @@ class CsvRecordLoader(RecordLoaderStrategy):
         try:
             return csv.Sniffer().sniff(sample, delimiters=_DELIMITERS).delimiter
         except csv.Error:
-            return _fallback_delimiter(sample, complete=len(sample) < 1024)
+            return _fallback_delimiter(sample)
 
     async def load_records(self, source: str, ctx: Context) -> RecordBatch:
         path = Path(source)
