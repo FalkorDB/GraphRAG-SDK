@@ -33,7 +33,14 @@ from pydantic import BaseModel, Field
 
 from graphrag_sdk.core.models import Ontology
 from graphrag_sdk.core.providers.base import LLMInterface
-from graphrag_sdk.core.tables import RESERVED_PROPERTY_NAMES, Link, unclaimed_property_name
+from graphrag_sdk.core.tables import (
+    _INT64_MAX,
+    _INT64_MIN,
+    RESERVED_PROPERTY_NAMES,
+    Link,
+    _normalise_number,
+    unclaimed_property_name,
+)
 from graphrag_sdk.ingestion.loaders.record_loader import RecordBatch, cell_text
 from graphrag_sdk.ingestion.mapping import (
     Column,
@@ -77,6 +84,15 @@ class ColumnProfile:
 _ZERO_PADDED = re.compile(r"^\s*[-+]?0\d")
 
 
+def _is_oversized_integer(value: object) -> bool:
+    """A whole number FalkorDB cannot store as an integer (outside int64)."""
+    try:
+        whole = int(_normalise_number(str(value), integral=True))
+    except ValueError:
+        return False
+    return not _INT64_MIN <= whole <= _INT64_MAX
+
+
 def _types_holding(values: list[str]) -> frozenset[str]:
     """Every declared type all of ``values`` parse as.
 
@@ -91,8 +107,12 @@ def _types_holding(values: list[str]) -> frozenset[str]:
     # Zip codes, phone numbers and padded account codes parse as numbers and
     # lose their leading zeros on the way. That is a code, not a quantity.
     padded = any(_ZERO_PADDED.match(str(value)) for value in filled)
+    # A whole number past the int64 range is not an INTEGER FalkorDB can store,
+    # and as a FLOAT it would round, so two distinct ids could load as one
+    # value. Such a column stays STRING, which keeps every digit.
+    oversized = any(_is_oversized_integer(value) for value in filled)
     for candidate in _TYPE_ORDER:
-        if candidate == "STRING" or (padded and candidate in ("INTEGER", "FLOAT")):
+        if candidate == "STRING" or ((padded or oversized) and candidate in ("INTEGER", "FLOAT")):
             continue
         probe = Column("probe", candidate)
         try:

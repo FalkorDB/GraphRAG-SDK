@@ -62,6 +62,26 @@ class TestTypesAreReadNotGuessed:
         rows = [{"c": ""}, {"c": ""}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ["9223372036854775807", "9223372036854775808"],
+            ["-9223372036854775809", "1"],
+            ["12345678901234567890", "1.5"],
+        ],
+    )
+    def test_a_whole_number_past_int64_stays_a_string(self, values):
+        """#428: past int64 the INTEGER probe fails, and FLOAT would round the
+        value, so ``...807`` and ``...808`` would load as one number."""
+        rows = [{"c": v} for v in values]
+        profile = profile_columns(batch_of(rows))[0]
+        assert profile.inferred_type == "STRING"
+        assert "FLOAT" not in profile.parses_as
+
+    def test_the_int64_bounds_are_still_integers(self):
+        rows = [{"c": "9223372036854775807"}, {"c": "-9223372036854775808"}]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "INTEGER"
+
 
 class TestTheKeyIsMeasured:
     def test_a_unique_complete_column_is_the_key(self):
