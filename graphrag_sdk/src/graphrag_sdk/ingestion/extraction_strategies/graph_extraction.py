@@ -391,7 +391,11 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
             if isinstance(value, bool):
                 return True, value
             if isinstance(value, (int, float)):
-                return True, bool(value)
+                # Only 0 and 1 mean false and true, as for the strings
+                # "0" and "1"; bool() would read 2 or -1 as true.
+                if value in (0, 1):
+                    return True, bool(value)
+                return False, None
             if isinstance(value, str):
                 v = value.strip().lower()
                 if v in {"true", "yes", "y", "1"}:
