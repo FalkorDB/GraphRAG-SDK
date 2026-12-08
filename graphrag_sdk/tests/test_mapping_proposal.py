@@ -108,6 +108,17 @@ class TestTypesAreReadNotGuessed:
         for text in ["not a number", "N/A", "12abc", "", "inf", "nan", "1e"]:
             assert _is_oversized_integer(text) is False
 
+    def test_a_long_digit_run_before_text_is_rejected_quickly(self):
+        """The prefilter is linear: 10,000 digits then a letter must not backtrack."""
+        import time
+
+        from graphrag_sdk.ingestion.mapping_proposal import _is_oversized_integer
+
+        start = time.perf_counter()
+        assert _is_oversized_integer("9" * 10_000 + "x") is False
+        assert _is_oversized_integer("9" * 10_000 + " " * 10_000 + "x") is False
+        assert time.perf_counter() - start < 0.5
+
     def test_the_int64_bounds_are_still_integers(self):
         rows = [{"c": "9223372036854775807"}, {"c": "-9223372036854775808"}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "INTEGER"

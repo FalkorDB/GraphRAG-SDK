@@ -85,9 +85,11 @@ class ColumnProfile:
 _ZERO_PADDED = re.compile(r"^\s*[-+]?0\d")
 
 
-# Digits with optional sign, separators and exponent. Anything else cannot be a
-# whole number, so profiling skips the parse instead of raising on every text cell.
-_NUMERIC_LOOKING = re.compile(r"^\s*[-+]?[\d.,_ \u00a0]*\d[\d.,_ \u00a0]*(?:[eE][-+]?\d+)?\s*$")
+# Digits with optional sign, separators and exponent, matched against stripped
+# text (linear time: no two parts of the pattern can match the same character).
+# Anything else cannot be a whole number, so profiling skips the parse instead of
+# raising on every text cell.
+_NUMERIC_LOOKING = re.compile(r"[-+]?[\d.,_ \u00a0]+(?:[eE][-+]?\d+)?")
 
 
 def _is_oversized_integer(value: object) -> bool:
@@ -96,8 +98,8 @@ def _is_oversized_integer(value: object) -> bool:
     Read exactly, so ``9223372036854775808.0`` and ``1e19`` count as the whole
     numbers they are, while ``1.5`` (not whole) and ``1.0`` (in range) do not.
     """
-    text = str(value)
-    if not _NUMERIC_LOOKING.match(text):
+    text = str(value).strip()
+    if not _NUMERIC_LOOKING.fullmatch(text) or not any(c.isdigit() for c in text):
         return False
     try:
         number = Decimal(_normalise_number(text, integral=True))
