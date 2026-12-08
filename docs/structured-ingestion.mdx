@@ -503,10 +503,10 @@ mapping that also declares links.
 | `LIST` | a cell parsed as one CSV row, so a quoted element may contain a comma: `"a,b",c` is two items | — |
 
 Values stored before a `datetime` was written as its day keep their timestamp
-strings, and an unchanged source and mapping makes `ingest()` a no-op. To refresh
-them, run `await rag.update(..., force=True, record_loader=...)` with the original
-record loader for a node table, or ingest the source again for a relationship
-table.
+strings. For a node table, an unchanged source and mapping makes `ingest()` a
+no-op, so refresh it with `await rag.update(..., force=True, record_loader=...)`
+and the original record loader. A relationship table is rewritten on every ingest,
+so ingest the source again.
 
 A declared type is enforced when the source is read, so a cell that does not hold
 it fails the ingest with a `MappingError` naming the column and the value, instead
