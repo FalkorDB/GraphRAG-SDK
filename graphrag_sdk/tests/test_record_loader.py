@@ -168,6 +168,27 @@ class TestCsvRecordLoader:
         assert batch.columns == ["id", "name"]
         assert [row["id"] for row in batch] == ["2", "3"]
 
+    async def test_a_row_cut_by_the_sample_does_not_decide_the_delimiter(
+        self, tmp_path, ctx: Context
+    ):
+        """Within the first kilobyte the long comma row has only its tab, which
+        would look like a full tab-separated row."""
+        long_cell = "x\t" + "y" * 1100
+        path = tmp_path / "long.csv"
+        path.write_text(f"a\tb,c\n1\n{long_cell},2\n", encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["a\tb", "c"]
+        assert list(batch) == [{"a\tb": "1", "c": ""}, {"a\tb": long_cell, "c": "2"}]
+
+    async def test_a_tsv_row_cut_by_the_sample_does_not_tip_it_to_comma(
+        self, tmp_path, ctx: Context
+    ):
+        path = tmp_path / "cut.tsv"
+        path.write_text("id,code\tname\n1\tAlice\n2," + "x" * 1001 + "\tBob\n3\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id,code", "name"]
+        assert list(batch)[0] == {"id,code": "1", "name": "Alice"}
+
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
         path.write_text("a;b\n1;2\n", encoding="utf-8")
@@ -262,6 +283,9 @@ class TestFallbackDelimiter:
             # Header splits on both: tab must fit more rows than comma.
             ("a,b\tc\n1,2\n3\n", ","),
             ("a,b\tc\n1\t2\n3\n", "\t"),
+            # A reading with a row wider than its header loses to one without.
+            ("a\tb,c\n1\t2\n3\t4\t5\n6\n", ","),
+            ("a,b\tc\n1,2\n3,4,5\n6\n", "\t"),
             # Semicolon and pipe are not chosen here; comma stays as before.
             ("a;b\n1;2\n3\n", ","),
             ("a|b\n1|2\n3\n", ","),
@@ -270,6 +294,16 @@ class TestFallbackDelimiter:
     )
     def test_choice(self, sample, expected):
         assert _fallback_delimiter(sample) == expected
+
+    def test_a_record_cut_by_the_sample_is_not_scored(self):
+        # Whole, the last row would tie tab with comma; it is only a fragment.
+        sample = "id,code\tname\n1\tAlice\n2,xxxx"
+        assert _fallback_delimiter(sample) == ","
+        assert _fallback_delimiter(sample, cut=True) == "\t"
+
+    def test_a_cut_sample_ending_at_a_row_end_keeps_that_row(self):
+        assert _fallback_delimiter("a,b\tc\n1\t2\n", cut=True) == "\t"
+        assert _fallback_delimiter("a,b\tc\n1\t2\r", cut=True) == "\t"
 
 
 class TestRecordBatch:

@@ -69,37 +69,50 @@ def cell_text(record: dict[str, Any], column: str | None) -> str:
 _DELIMITERS = ",;\t|"
 
 
-def _parsed_rows(sample: str, delimiter: str) -> list[list[str]]:
+def _parsed_rows(sample: str, delimiter: str, *, cut: bool) -> list[list[str]]:
     try:
         reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
-        return [row for row in reader if row]
+        rows = [row for row in reader if row]
     except csv.Error:
         return []
+    if cut and len(rows) > 1 and not sample.endswith(("\n", "\r")):
+        # The read stopped inside the last record; its width means nothing.
+        rows.pop()
+    return rows
 
 
 def _full_rows(rows: list[list[str]]) -> int:
     return sum(len(row) == len(rows[0]) for row in rows[1:])
 
 
-def _fallback_delimiter(sample: str) -> str:
+def _has_wide_row(rows: list[list[str]]) -> bool:
+    return any(len(row) > len(rows[0]) for row in rows[1:])
+
+
+def _fallback_delimiter(sample: str, *, cut: bool = False) -> str:
     """Pick tab or comma when ``csv.Sniffer`` gives up.
 
     The sniffer wants every sampled row to agree, so one short row defeats it.
     Tab is chosen when the header, parsed quote-aware, splits into several
-    fields on it. Short rows do not count against it (the loader reads them as
-    missing cells), and a row wider than the header is left for the loader to
-    report. If the header also splits on comma, tab must fit more rows exactly.
-    Every other file gets comma, as before: ``;`` and ``|`` turn up inside
-    ordinary header text ("size (S|M|L)", "notes;2024"), so a header that
-    splits on them is not evidence enough.
+    fields on it and not on comma. Short rows do not count against it (the
+    loader reads them as missing cells), and a row wider than the header is
+    left for the loader to report. If the header splits on both, a reading
+    with a row wider than its header loses to one without; otherwise tab must
+    fit more rows exactly. Every other file gets comma, as before: ``;`` and
+    ``|`` turn up inside ordinary header text ("size (S|M|L)", "notes;2024"),
+    so a header that splits on them is not evidence enough. ``cut`` says the
+    sample stops short of the end of the file, so its last record may be partial.
     """
-    tab_rows = _parsed_rows(sample, "\t")
+    tab_rows = _parsed_rows(sample, "\t", cut=cut)
     if not tab_rows or len(tab_rows[0]) < 2:
         return ","
-    comma_rows = _parsed_rows(sample, ",")
-    if comma_rows and len(comma_rows[0]) >= 2 and _full_rows(tab_rows) <= _full_rows(comma_rows):
-        return ","
-    return "\t"
+    comma_rows = _parsed_rows(sample, ",", cut=cut)
+    if not comma_rows or len(comma_rows[0]) < 2:
+        return "\t"
+    tab_wide, comma_wide = _has_wide_row(tab_rows), _has_wide_row(comma_rows)
+    if tab_wide != comma_wide:
+        return "," if tab_wide else "\t"
+    return "\t" if _full_rows(tab_rows) > _full_rows(comma_rows) else ","
 
 
 class RecordLoaderStrategy(ABC):
@@ -169,13 +182,15 @@ class CsvRecordLoader(RecordLoaderStrategy):
         if self._delimiter:
             return self._delimiter
         with path.open("r", encoding=self._encoding, newline="") as handle:
-            sample = handle.read(1024)
+            # One character past the sample says whether the file goes on.
+            text = handle.read(1025)
+        sample = text[:1024]
         if not sample:
             return ","
         try:
             return csv.Sniffer().sniff(sample, delimiters=_DELIMITERS).delimiter
         except csv.Error:
-            return _fallback_delimiter(sample)
+            return _fallback_delimiter(sample, cut=len(text) > 1024)
 
     async def load_records(self, source: str, ctx: Context) -> RecordBatch:
         path = Path(source)
