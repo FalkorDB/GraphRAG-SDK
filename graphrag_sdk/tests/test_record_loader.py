@@ -189,6 +189,15 @@ class TestCsvRecordLoader:
         assert batch.columns == ["id,code", "name"]
         assert list(batch)[0] == {"id,code": "1", "name": "Alice"}
 
+    async def test_a_row_ending_just_past_the_sample_still_counts(self, tmp_path, ctx: Context):
+        """The 1024-character sample ends right before this row's line break."""
+        text = "a\tb,c\n1\tv\n0\n2," + "x" * 1010 + "\n3\n"
+        assert text[1024] == "\n"
+        path = tmp_path / "boundary.csv"
+        path.write_text(text, encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["a\tb", "c"]
+
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
         path.write_text("a;b\n1;2\n", encoding="utf-8")
@@ -299,11 +308,19 @@ class TestFallbackDelimiter:
         # Whole, the last row would tie tab with comma; it is only a fragment.
         sample = "id,code\tname\n1\tAlice\n2,xxxx"
         assert _fallback_delimiter(sample) == ","
-        assert _fallback_delimiter(sample, cut=True) == "\t"
+        assert _fallback_delimiter(sample, rest="x") == "\t"
 
     def test_a_cut_sample_ending_at_a_row_end_keeps_that_row(self):
-        assert _fallback_delimiter("a,b\tc\n1\t2\n", cut=True) == "\t"
-        assert _fallback_delimiter("a,b\tc\n1\t2\r", cut=True) == "\t"
+        assert _fallback_delimiter("a,b\tc\n1\t2\n", rest="3") == "\t"
+        assert _fallback_delimiter("a,b\tc\n1\t2\r", rest="3") == "\t"
+        # The row's line break is the first character after the sample.
+        assert _fallback_delimiter("a,b\tc\n1\t2", rest="\n3") == "\t"
+
+    def test_a_sample_cut_inside_a_quoted_cell_drops_that_row(self):
+        # The line break after "x is inside the quotes, so the row goes on.
+        sample = 'a,b\tc\n1\t2\n5,"x\n'
+        assert _fallback_delimiter(sample) == ","
+        assert _fallback_delimiter(sample, rest='y"\t9\n') == "\t"
 
 
 class TestRecordBatch:
