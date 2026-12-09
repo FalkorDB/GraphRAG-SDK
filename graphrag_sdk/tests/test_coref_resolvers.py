@@ -79,6 +79,10 @@ class TestHerPronoun:
                 "Alice arrived. Bob thanked Alice, then left.",
             ),
             ("Alice arrived. Bob thanked her", "Alice arrived. Bob thanked Alice"),
+            (
+                "Alice arrived. Bob said 'I thanked her'.",
+                "Alice arrived. Bob said 'I thanked Alice'.",
+            ),
         ],
     )
     def test_object_her_takes_no_possessive(self, text, expected):

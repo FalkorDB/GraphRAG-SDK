@@ -71,7 +71,7 @@ _POSSESSIVE_PRONOUNS: set[str] = {
 
 # "her" is a possessive only before a noun. At the end of a sentence or clause
 # ("Bob thanked her.") it is the object pronoun and takes no 's.
-_AT_CLAUSE_END = re.compile(r"\s*(?:$|[^\w\s'])")
+_AT_CLAUSE_END = re.compile(r"\s*(?:$|[.,;:!?)\]}\"\u201d\u2019]|'(?!\w))")
 
 
 class FastCorefResolver(CorefResolver):
