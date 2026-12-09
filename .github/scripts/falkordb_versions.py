@@ -142,7 +142,7 @@ def tag_entry(tag: str) -> dict[str, str]:
     A release tag is named by its engine, like the pinned and newest entries;
     any other tag (``edge``, ``latest``, a build tag) by the tag itself.
     """
-    if not DOCKER_TAG.match(tag):
+    if not DOCKER_TAG.fullmatch(tag):
         raise ValueError(f"not a Docker image tag: {tag!r}")
     if RELEASE.match(tag):
         engine = engine_of(release(tag)[0])
