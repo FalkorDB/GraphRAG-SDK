@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
+  ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
+  returned for a BOOLEAN attribute went through `bool()`, so `2`, `-1` or
+  `0.5` was stored as `true`. Now only `0` and `1` (including `0.0` and
+  `1.0`) become `false` and `true`, like the strings `"0"` and `"1"`. Any
+  other number is dropped like any value that cannot be coerced: the property
+  is left out of the write, so a new entity has no value for it and an
+  existing entity keeps the value it already has.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
