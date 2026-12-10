@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A failed coreference model load no longer leaves `transformers` patched**
+  ([#461](https://github.com/FalkorDB/GraphRAG-SDK/issues/461)). The temporary
+  `LongformerModel._sdpa_can_dispatch` override is now removed when the load
+  raises, including before the fallback load. Concurrent loads run one at a time,
+  so they no longer undo or keep each other's override.
 - **Chunker metadata no longer overwrites a Chunk's own fields**
   ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
   chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
