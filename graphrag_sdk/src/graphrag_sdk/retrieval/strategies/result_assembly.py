@@ -134,6 +134,11 @@ def cosine_sim(a: list[float], b: list[float]) -> float:
     return float(np.dot(va, vb) / (na * nb))
 
 
+# Score of a candidate with no vector (its embedding failed). Below every
+# cosine similarity, including -1.0, so such a candidate always ranks last.
+_NO_VECTOR_SCORE = float("-inf")
+
+
 async def rerank_chunks(
     embedder: Embedder,
     query_vector: list[float],
@@ -202,7 +207,7 @@ async def _rerank_chunk_ids(
         for i, cid in enumerate(chunk_ids):
             vec = stored_embeddings.get(cid) or fresh.get(i)
             # Still no vector (embedding failed): place at end.
-            scored.append((i, cosine_sim(query_vector, vec) if vec else -1.0))
+            scored.append((i, cosine_sim(query_vector, vec) if vec else _NO_VECTOR_SCORE))
         scored.sort(key=lambda x: x[1], reverse=True)
         return [chunk_ids[i] for i, _ in scored[:chunk_top_k]]
 
@@ -218,7 +223,11 @@ async def _rerank_chunk_ids(
                 else None
             ),
         )
-        scored = [(i, cosine_sim(query_vector, cvec)) for i, cvec in enumerate(chunk_vectors)]
+        # A text whose embedding failed comes back as []: place it at the end.
+        scored = [
+            (i, cosine_sim(query_vector, cvec) if cvec else _NO_VECTOR_SCORE)
+            for i, cvec in enumerate(chunk_vectors)
+        ]
         scored.sort(key=lambda x: x[1], reverse=True)
         return [chunk_ids[i] for i, _ in scored[:chunk_top_k]]
     except LatencyBudgetExceededError:
