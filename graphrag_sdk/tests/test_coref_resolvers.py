@@ -66,7 +66,8 @@ class TestLongformerPatch:
         attempts: list[bool] = []
 
         def ling_mess_coref(model_name: str) -> str:
-            attempts.append(LongformerModel()._sdpa_can_dispatch())
+            longformer = sys.modules["transformers"].LongformerModel
+            attempts.append(longformer()._sdpa_can_dispatch())
             if len(attempts) <= failures:
                 raise RuntimeError(f"load {len(attempts)} failed")
             return f"loaded {model_name}"
@@ -115,5 +116,6 @@ class TestLongformerPatch:
 
         FastCorefResolver("m")._load_model()
 
+        assert attempts == [False]
         assert "_sdpa_can_dispatch" not in vars(child)
         assert child._sdpa_can_dispatch is base._sdpa_can_dispatch
