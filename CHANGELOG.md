@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
   extracted was lost. Such chunks are now extracted again.
+- **`update()` keeps the previous version when extraction is incomplete.** A
+  failed or skipped chunk used to be reported while the update still cut over,
+  deleting facts only the old chunks held. It now raises `ExtractionError`
+  before writing any entity or relationship.
+- **Chunker metadata no longer overwrites a Chunk's own fields**
+  ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
+  chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
+  stored passage, position or node id. The chunk's values are now kept.
+  The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
+  no longer replace the Document's own values.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
