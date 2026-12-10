@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A passage whose embedding failed no longer outranks valid passages in
+  chunk reranking** ([#451](https://github.com/FalkorDB/GraphRAG-SDK/issues/451)).
+  When no candidate had a stored vector, a failed embedding (`[]`) scored 0,
+  above every passage with a negative cosine similarity. It now ranks last in
+  both reranking paths, also below a stored vector that scores exactly -1.0.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with
