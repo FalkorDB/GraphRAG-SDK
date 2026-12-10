@@ -62,6 +62,67 @@ class TestTypesAreReadNotGuessed:
         rows = [{"c": ""}, {"c": ""}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ["9223372036854775807", "9223372036854775808"],
+            ["-9223372036854775809", "1"],
+            ["12345678901234567890", "1.5"],
+        ],
+    )
+    def test_a_whole_number_past_int64_stays_a_string(self, values):
+        """#428: past int64 the INTEGER probe fails, and FLOAT would round the
+        value, so ``...807`` and ``...808`` would load as one number."""
+        rows = [{"c": v} for v in values]
+        profile = profile_columns(batch_of(rows))[0]
+        assert profile.inferred_type == "STRING"
+        assert "FLOAT" not in profile.parses_as
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ["9223372036854775808.0", "1.5"],
+            ["1e19", "2.5"],
+            ["-9223372036854775809.000", "1"],
+            ["1.0", "9.223372036854775808E18"],
+        ],
+    )
+    def test_a_decimal_spelling_of_a_whole_number_past_int64_stays_a_string(self, values):
+        """``...808.0`` and ``1e19`` are whole numbers past int64 too; as FLOAT
+        ``...808.0`` and ``...809.0`` would load as one value."""
+        rows = [{"c": v} for v in values]
+        profile = profile_columns(batch_of(rows))[0]
+        assert profile.inferred_type == "STRING"
+        assert "FLOAT" not in profile.parses_as
+
+    @pytest.mark.parametrize(
+        "values", [["1.0", "2.5"], ["1e3", "0.5"], ["9223372036854775807.5", "1.5"]]
+    )
+    def test_in_range_or_fractional_decimals_are_still_floats(self, values):
+        rows = [{"c": v} for v in values]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "FLOAT"
+
+    def test_text_cells_are_not_parsed_as_numbers(self):
+        from graphrag_sdk.ingestion.mapping_proposal import _is_oversized_integer
+
+        for text in ["not a number", "N/A", "12abc", "", "inf", "nan", "1e"]:
+            assert _is_oversized_integer(text) is False
+
+    def test_a_long_digit_run_before_text_is_rejected_quickly(self):
+        """The prefilter is linear: 10,000 digits then a letter must not backtrack."""
+        import time
+
+        from graphrag_sdk.ingestion.mapping_proposal import _is_oversized_integer
+
+        start = time.perf_counter()
+        assert _is_oversized_integer("9" * 10_000 + "x") is False
+        assert _is_oversized_integer("9" * 10_000 + " " * 10_000 + "x") is False
+        assert time.perf_counter() - start < 0.5
+
+    def test_the_int64_bounds_are_still_integers(self):
+        rows = [{"c": "9223372036854775807"}, {"c": "-9223372036854775808"}]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "INTEGER"
+
 
 class TestTheKeyIsMeasured:
     def test_a_unique_complete_column_is_the_key(self):
