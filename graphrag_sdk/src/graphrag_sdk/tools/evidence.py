@@ -25,8 +25,10 @@ _CITE = r"\d{1,6}(?:\s*[-–]\s*\d{1,6})?"
 _MARKER_RE = re.compile(rf"\[(\s*{_CITE}(?:\s*[,;]\s*{_CITE})*\s*)\]")
 #: Longest range read as citations; ``[1-200]`` is a page span, not 200 cites.
 _MAX_RANGE = 50
-#: Fenced code blocks (an unclosed fence runs to the end) and inline code.
-_CODE_RE = re.compile(r"```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]*`")
+#: Fenced code blocks (an unclosed fence runs to the end) and inline code. A
+#: fence closes on a run of the same character at least as long as the one that
+#: opened it, so a ```` block may hold ``` lines.
+_CODE_RE = re.compile(r"(`{3,})[\s\S]*?(?:\1(?!`)|\Z)|(~{3,})[\s\S]*?(?:\2(?!~)|\Z)|`[^`\n]*`")
 #: Stands in for a removed marker until the whitespace around it is tidied.
 _REMOVED = "\x00"
 
@@ -337,9 +339,16 @@ def _clean_markers(text: str, valid: set[int] | EvidenceLedger) -> tuple[str, li
         return f"[{', '.join(str(n) for n in keep)}]" if keep else _REMOVED
 
     # Code (fenced blocks, inline spans) is kept verbatim: odd pieces of the
-    # split are code, even pieces are prose.
-    pieces = _CODE_RE.split(text)
-    codes = _CODE_RE.findall(text)
+    # split are code, even pieces are prose. The fence regex has capture
+    # groups, so it is walked with finditer rather than split.
+    pieces: list[str] = []
+    codes: list[str] = []
+    start = 0
+    for code in _CODE_RE.finditer(text):
+        pieces.append(text[start : code.start()])
+        codes.append(code.group(0))
+        start = code.end()
+    pieces.append(text[start:])
     out: list[str] = []
     for i, prose in enumerate(pieces):
         out.append(_MARKER_RE.sub(replace, prose.replace(_REMOVED, "")))

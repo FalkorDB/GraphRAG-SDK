@@ -188,6 +188,45 @@ class TestGroundAnswer:
         g = ground_answer("See [1].\n```\nx = y[9]", ledger(1))
         assert g.answer == "See [1].\n```\nx = y[9]" and g.invalid == []
 
+    def test_longer_fence_is_not_closed_by_a_shorter_run(self):
+        # The inner ``` lines belong to the four-backtick block, so the [1]
+        # between them is code, not a citation.
+        answer = "Example:\n````\n```\n[1]\n```\n````"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.reason == "no_citations"
+        assert g.cited == [] and g.invalid == [] and g.answer == answer
+
+    def test_longer_fence_keeps_an_out_of_range_marker_in_code(self):
+        answer = "Example:\n````\n```\nx = y[9]\n```\n````\nDone [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == [] and g.answer == answer
+
+    def test_longer_tilde_fence_is_not_closed_by_a_shorter_run(self):
+        answer = "Example:\n~~~~\n~~~\n[1]\n~~~\n~~~~"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_fence_closes_on_a_run_at_least_as_long(self):
+        # A closing run longer than the opening one still closes the block, so
+        # the marker after it is prose.
+        g = ground_answer("```\ncode [9]\n````\nthen [8] and [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == [8]
+        assert g.answer == "```\ncode [9]\n````\nthen and [1]."
+
+    def test_fence_closes_on_an_equal_run_and_the_marker_after_it_counts(self):
+        g = ground_answer("```\ncode [9]\n```\nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "```\ncode [9]\n```\nthen [1]."
+
+    def test_unclosed_longer_fence_runs_to_the_end(self):
+        g = ground_answer("````\n```\n[1]\n```", ledger(1))
+        assert not g.grounded and g.cited == []
+
+    def test_claims_inside_a_longer_fence_are_not_checked(self):
+        answer = "Total is 5 [1].\n````\n```\nGlobex owes 99 dollars.\n```\n````"
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.uncited == []
+
     def test_cleanup_keeps_formatting_where_nothing_was_removed(self):
         answer = "Steps:\n- top [1]\n    - nested  item\n```\n    code\n```"
         assert ground_answer(answer, ledger(1)).answer == answer
