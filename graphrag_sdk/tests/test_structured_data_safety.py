@@ -952,6 +952,38 @@ class TestNumbersMeanWhatTheSourceSaid:
         assert "ambiguous" in message
         assert "'1234'" in message and "'1.234'" in message
 
+    @pytest.mark.parametrize("cell", ["+1,234", "-1,234"])
+    async def test_a_sign_does_not_make_an_ambiguous_number_decimal(self, cell):
+        """#447: ``+1,234`` was read as ``1.234`` while ``1,234`` was refused."""
+        with pytest.raises(MappingError, match="ambiguous"):
+            Column("revenue", "FLOAT").cast(cell)
+
+    @pytest.mark.parametrize(
+        ("declared", "cell", "expected"),
+        [
+            ("INTEGER", "+1,000", 1000),
+            ("INTEGER", "+1,234,567", 1234567),
+            ("FLOAT", "+1,234,567", 1234567.0),
+            ("FLOAT", "+880,5", 880.5),
+        ],
+    )
+    async def test_a_leading_plus_reads_like_no_sign(self, declared, cell, expected):
+        assert Column("n", declared).cast(cell) == expected
+
+    @pytest.mark.parametrize("cell", ["+1,2e3", "1,2e3"])
+    async def test_a_comma_before_a_non_digit_tail_is_a_decimal_comma(self, cell):
+        """Three characters after the comma are a thousands group only when all
+        three are digits; ``+1,2e3`` is 1.2e3."""
+        assert Column("n", "FLOAT").cast(cell) == 1200.0
+
+    @pytest.mark.parametrize("declared", ["INTEGER", "FLOAT"])
+    @pytest.mark.parametrize("cell", ["+1,0_0", "1,0_0", "-1,0_0"])
+    async def test_an_underscore_tail_is_refused(self, declared, cell):
+        """``1,0_0`` is neither a thousands group nor a decimal comma; Python
+        would read it as 100 or 1.0, so it is refused in both columns."""
+        with pytest.raises(MappingError):
+            Column("n", declared).cast(cell)
+
 
 class TestForwardReferencesStillWork:
     async def test_a_link_to_a_table_loaded_later(
