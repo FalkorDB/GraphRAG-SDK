@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Chunker metadata no longer overwrites a Chunk's own fields**
+  ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
+  chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
+  stored passage, position or node id. The chunk's values are now kept.
+  The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
+  no longer replace the Document's own values.
 - **A `.markdown` file is parsed as Markdown, like `.md`**
   ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
   loaders for ingestion and ontology discovery and the files tool only checked
