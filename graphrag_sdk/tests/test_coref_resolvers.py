@@ -42,3 +42,60 @@ class TestFastCorefResolver:
     def test_constructor_accepts_model_name(self):
         resolver = FastCorefResolver(model_name="custom-model")
         assert resolver._model_name == "custom-model"
+
+
+class _FakePrediction:
+    def __init__(self, clusters):
+        self._clusters = clusters
+
+    def get_clusters(self, as_strings=False):
+        return self._clusters
+
+
+class _FakeModel:
+    def __init__(self, clusters):
+        self._clusters = clusters
+
+    def predict(self, texts):
+        return [_FakePrediction(self._clusters)]
+
+
+def _resolve(text, mention, pronoun):
+    """Resolve `text` with a model that clusters `mention` with `pronoun`."""
+    m = text.index(mention)
+    p = text.index(pronoun, m + len(mention))
+    resolver = FastCorefResolver()
+    resolver._model = _FakeModel([[(m, m + len(mention)), (p, p + len(pronoun))]])
+    return resolver._resolve_sync(text)
+
+
+class TestHerPronoun:
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("Alice arrived. Bob thanked her.", "Alice arrived. Bob thanked Alice."),
+            (
+                "Alice arrived. Bob thanked her, then left.",
+                "Alice arrived. Bob thanked Alice, then left.",
+            ),
+            ("Alice arrived. Bob thanked her", "Alice arrived. Bob thanked Alice"),
+            (
+                "Alice arrived. Bob said 'I thanked her'.",
+                "Alice arrived. Bob said 'I thanked Alice'.",
+            ),
+        ],
+    )
+    def test_object_her_takes_no_possessive(self, text, expected):
+        assert _resolve(text, "Alice", "her") == expected
+
+    def test_possessive_her_keeps_possessive(self):
+        text = "Alice arrived. Bob met her sister."
+        assert _resolve(text, "Alice", "her") == "Alice arrived. Bob met Alice's sister."
+
+    def test_possessive_her_after_name_ending_in_s(self):
+        text = "Voss arrived. Bob met her sister."
+        assert _resolve(text, "Voss", "her") == "Voss arrived. Bob met Voss' sister."
+
+    def test_hers_stays_possessive_at_clause_end(self):
+        text = "Alice arrived. The book is hers."
+        assert _resolve(text, "Alice", "hers") == "Alice arrived. The book is Alice's."

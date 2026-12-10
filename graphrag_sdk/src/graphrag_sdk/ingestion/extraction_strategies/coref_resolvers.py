@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -67,6 +68,10 @@ _POSSESSIVE_PRONOUNS: set[str] = {
     "my",
     "hers",
 }
+
+# "her" is a possessive only before a noun. At the end of a sentence or clause
+# ("Bob thanked her.") it is the object pronoun and takes no 's.
+_AT_CLAUSE_END = re.compile(r"\s*(?:$|[.,;:!?)\]}\"\u201d\u2019]|'(?!\w))")
 
 
 class FastCorefResolver(CorefResolver):
@@ -146,7 +151,9 @@ class FastCorefResolver(CorefResolver):
                     continue
 
                 # Handle possessive: "her" -> "Voss's"
-                if mention_lower in _POSSESSIVE_PRONOUNS:
+                if mention_lower in _POSSESSIVE_PRONOUNS and not (
+                    mention_lower == "her" and _AT_CLAUSE_END.match(text, end)
+                ):
                     if canonical_text.endswith("s"):
                         replacement = f"{canonical_text}'"
                     else:
