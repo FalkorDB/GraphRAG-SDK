@@ -138,7 +138,7 @@ The cache fails open per chunk: a chunk it cannot rebuild is re-extracted, along
 The graph is the cache. Entities you deleted by hand are not brought back from unchanged chunks, and a change of ontology, prompt or model does not re-extract unchanged chunks. Leave `cache_unchanged_chunks=False` (the default) to force a full rebuild in those cases.
 </Warning>
 
-A failed extraction does not stop the cutover: the old chunks are still replaced, so facts that only a failed chunk held can be deleted. This applies to any chunk sent to the extractor, including unchanged text repeated within the document. Check `UpdateResult.metadata["extraction"]` for `failed_chunks` and `relation_failed_chunks`.
+If any chunk sent to the extractor fails (entities or relations) or is skipped, `update()` raises `ExtractionError` before the cutover and the previous version stays live. Retry the call.
 
 The underlying decorator, `CachedChunkExtraction(inner, graph_store, document_id)`, is exported for custom pipelines.
 

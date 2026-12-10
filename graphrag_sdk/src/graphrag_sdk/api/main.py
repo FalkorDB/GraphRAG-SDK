@@ -4449,6 +4449,8 @@ class GraphRAG:
             ValueError: Invalid argument combination, or the resolved id
                 refers to text-mode without an explicit ``document_id``.
             DocumentNotFoundError: Id unknown and ``if_missing="error"``.
+            ExtractionError: A chunk failed extraction (entities or
+                relations) or was skipped. The previous version stays live.
         """
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
         if source is None and text is None:
@@ -4743,6 +4745,8 @@ class GraphRAG:
             graph_store=self._graph_store,
             vector_store=self._vector_store,
             ontology=self._global_ontology,
+            # The cutover deletes the old chunks and their facts.
+            require_complete_extraction=True,
         )
 
         try:
