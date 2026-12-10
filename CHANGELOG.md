@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the OpenAI API. A backend that returns 1-based or null indices now gets empty
   vectors, and one that returns `0` for every item is retried down to one
   request per text.
+- **Chunker metadata no longer overwrites a Chunk's own fields**
+  ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
+  chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
+  stored passage, position or node id. The chunk's values are now kept.
+  The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
+  no longer replace the Document's own values.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
