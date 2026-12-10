@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored passage, position or node id. The chunk's values are now kept.
   The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
   no longer replace the Document's own values.
+- **`MarkdownLoader` keeps HTML blocks**
+  ([#426](https://github.com/FalkorDB/GraphRAG-SDK/issues/426)). The loader
+  emitted no element for an HTML block, so text such as
+  `<div>Alice Smith is the CTO of Initech.</div>` never reached structural
+  chunks. It is now emitted as an `html` element with its source lines.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
