@@ -353,8 +353,11 @@ class TestVectorSearchTies:
     async def test_equally_close_entities_are_cut_by_id(self, conn):
         # Index first, then data: an index built over existing nodes fills in
         # the background, and a search right away can see only part of it.
+        # Then wait for it: 6.2.x reports even an index on an empty label
+        # under construction for a moment, and rejects a search until then.
         store = VectorStore(conn, embedding_dimension=3)
         assert await store.create_entity_vector_index()
+        await _wait_until_operational(conn, "__Entity__")
         await conn.query(
             # p2 first: the index lists ties in creation order on both engines.
             "CREATE (:__Entity__ {id: 'p2', name: 'A', embedding: vecf32([1.0, 0.0, 0.0])}), "
@@ -373,8 +376,11 @@ class TestVectorSearchTies:
         # alone would hand back an arbitrary subset of them.
         # Index first, then data: an index built over existing nodes fills in
         # the background, and a search right away can see only part of it.
+        # Then wait for it: 6.2.x reports even an index on an empty label
+        # under construction for a moment, and rejects a search until then.
         store = VectorStore(conn, embedding_dimension=3)
         assert await store.create_entity_vector_index()
+        await _wait_until_operational(conn, "__Entity__")
         await conn.query(
             "UNWIND range(11, 0, -1) AS i "
             "CREATE (:__Entity__ {id: 'e' + right('0' + toString(i), 2), name: 'x', "
@@ -390,8 +396,11 @@ class TestVectorSearchTies:
     async def test_equally_close_chunks_are_cut_by_id(self, conn):
         # Index first, then data: an index built over existing nodes fills in
         # the background, and a search right away can see only part of it.
+        # Then wait for it: 6.2.x reports even an index on an empty label
+        # under construction for a moment, and rejects a search until then.
         store = VectorStore(conn, embedding_dimension=3)
         assert await store.create_chunk_vector_index()
+        await _wait_until_operational(conn, "Chunk")
         await conn.query(
             "CREATE (:Chunk {id: 'c2', text: 'b', embedding: vecf32([1.0, 0.0, 0.0])}), "
             "(:Chunk {id: 'c1', text: 'a', embedding: vecf32([1.0, 0.0, 0.0])})"
@@ -402,6 +411,7 @@ class TestVectorSearchTies:
     async def test_a_contextual_chunk_hit_carries_its_original_text(self, conn):
         store = VectorStore(conn, embedding_dimension=3)
         assert await store.create_chunk_vector_index()
+        await _wait_until_operational(conn, "Chunk")
         await conn.query(
             "CREATE (:Chunk {id: 'c1', text: 'Context. a', original_chunk: 'a', "
             "embedding: vecf32([1.0, 0.0, 0.0])}), "
