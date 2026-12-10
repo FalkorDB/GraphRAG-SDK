@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -71,6 +72,10 @@ _POSSESSIVE_PRONOUNS: set[str] = {
 }
 
 
+# Loading patches a class shared by the whole process, so one thread loads at a time.
+_LOAD_LOCK = threading.Lock()
+
+
 @contextmanager
 def _longformer_sdpa_disabled() -> Iterator[None]:
     """Make Longformer report no SDPA support (transformers >= 5.0) inside the block.
@@ -123,15 +128,22 @@ class FastCorefResolver(CorefResolver):
                 "Install with: pip install graphrag-sdk[fastcoref]"
             )
 
-        try:
-            with _longformer_sdpa_disabled():
-                self._model = LingMessCoref(self._model_name)
-        except Exception:
-            # Fallback without patching (SDPA dispatch override not supported)
-            logger.debug("LongformerModel SDPA patch failed, loading without patch", exc_info=True)
-            self._model = LingMessCoref(self._model_name)
+        with _LOAD_LOCK:
+            # Another thread may have loaded it while this one waited.
+            if self._model is not None:
+                return self._model
 
-        return self._model
+            try:
+                with _longformer_sdpa_disabled():
+                    self._model = LingMessCoref(self._model_name)
+            except Exception:
+                # Fallback without patching (SDPA dispatch override not supported)
+                logger.debug(
+                    "LongformerModel SDPA patch failed, loading without patch", exc_info=True
+                )
+                self._model = LingMessCoref(self._model_name)
+
+            return self._model
 
     def _resolve_sync(self, text: str) -> str:
         model = self._load_model()

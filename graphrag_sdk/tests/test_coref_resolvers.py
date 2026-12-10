@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
@@ -119,3 +122,35 @@ class TestLongformerPatch:
         assert attempts == [False]
         assert "_sdpa_can_dispatch" not in vars(child)
         assert child._sdpa_can_dispatch is base._sdpa_can_dispatch
+
+    @pytest.mark.parametrize("shared, loads", [(True, 1), (False, 4)])
+    def test_concurrent_loads_run_one_at_a_time(self, monkeypatch, shared, loads):
+        """Overlapping loads would remove or restore each other's override."""
+        longformer, _ = self._install(monkeypatch, failures=0)
+        original = longformer._sdpa_can_dispatch
+        dispatch_allowed: list[bool] = []
+        active = peak = 0
+
+        def slow_load(model_name: str) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            dispatch_allowed.append(longformer()._sdpa_can_dispatch())
+            time.sleep(0.05)
+            active -= 1
+            return f"loaded {model_name}"
+
+        sys.modules["fastcoref"].LingMessCoref = slow_load
+        resolver = FastCorefResolver("m")
+        start = threading.Barrier(4)
+
+        def load(_: int) -> str:
+            start.wait()
+            return (resolver if shared else FastCorefResolver("m"))._load_model()
+
+        with ThreadPoolExecutor(4) as pool:
+            assert list(pool.map(load, range(4))) == ["loaded m"] * 4
+
+        assert peak == 1
+        assert dispatch_allowed == [False] * loads
+        assert longformer._sdpa_can_dispatch is original
