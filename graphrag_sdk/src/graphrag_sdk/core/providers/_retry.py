@@ -328,8 +328,8 @@ def vectors_in_input_order(
 
     Callers pair vectors with texts by position, so a missing or repeated
     index would attach a vector to the wrong text. Indices must follow the
-    OpenAI contract (0-based): 1-based or null indices are rejected even if
-    the list looks complete, because its order cannot be verified.
+    OpenAI contract (0-based), so 1-based ones are rejected even if the list
+    looks complete. Null indices fail in the sort with ``TypeError``.
 
     Raises:
         EmbeddingError: if the indices are not ``0 .. expected - 1``.

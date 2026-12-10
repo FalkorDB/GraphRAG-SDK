@@ -1063,6 +1063,28 @@ class TestLiteLLMEmbedder:
 
         assert sync_result == async_result == [[0.1], []]
 
+    @pytest.mark.asyncio
+    async def test_mixed_cache_hit_is_retried_without_reading_the_cache(self):
+        """Cached and fresh vectors numbered separately give repeated indices."""
+
+        def response(**kwargs):
+            reply = _mock_litellm_embedding_response([[0.1], [0.2]])
+            if not kwargs.get("cache", {}).get("no-cache"):
+                reply.data[1]["index"] = 0
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+        assert mock_litellm.embedding.call_count == 2
+        assert mock_litellm.aembedding.call_count == 2
+
     def test_embed_documents_empty(self):
         mock_litellm = MagicMock()
         with patch.dict("sys.modules", {"litellm": mock_litellm}):

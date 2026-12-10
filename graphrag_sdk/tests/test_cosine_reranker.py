@@ -71,3 +71,18 @@ class TestCosineReranker:
         for item in reranked.items:
             assert item.score is not None
             assert isinstance(item.score, float)
+
+    async def test_candidate_without_embedding_ranks_after_scored_ones(self):
+        vectors = {"query": [1.0, 0.0], "opposite": [-1.0, 0.0], "missing": []}
+
+        class FixedEmbedder(MockEmbedder):
+            async def aembed_documents(self, texts, **kwargs):
+                return [vectors[t] for t in texts]
+
+        items = [RetrieverResultItem(content=c) for c in ("missing", "opposite")]
+        ctx = Context(tenant_id="test")
+
+        for top_k, expected in ((1, ["opposite"]), (2, ["opposite", "missing"])):
+            reranker = CosineReranker(embedder=FixedEmbedder(dimension=2), top_k=top_k)
+            result = await reranker.rerank("query", RetrieverResult(items=items), ctx)
+            assert [item.content for item in result.items] == expected
