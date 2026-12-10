@@ -386,6 +386,55 @@ class TestGraphExtractionStep2Parsing:
         assert rels[0].source == "Alice"
         assert rels[0].target == "Bob"
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"entities": [], "relationships": None},
+            {"entities": None, "relationships": []},
+            {"entities": None, "relationships": None},
+            {"entities": "Alice", "relationships": 3},
+        ],
+    )
+    def test_parse_null_or_non_list_arrays(self, payload):
+        """#422: ``"relationships": null`` raised TypeError and aborted ingestion."""
+        content = json.dumps(payload)
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert ents == []
+        assert rels == []
+
+    @pytest.mark.parametrize("payload", [{"entities": None}, {"entities": "Alice"}])
+    def test_ner_parse_null_or_non_list_entities(self, payload):
+        """#422, same ``dict.get(key, [])`` pattern in the step-1 NER parser."""
+        assert LLMExtractor._parse_response(json.dumps(payload), ["Person"], "chunk-0") == []
+
+    def test_parse_null_relationships_keeps_the_entities(self):
+        content = json.dumps(
+            {"entities": [{"name": "Alice", "type": "Person"}], "relationships": None}
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert [e.name for e in ents] == ["Alice"]
+        assert rels == []
+
+    def test_parse_scalar_relationships_keeps_the_entities(self):
+        content = json.dumps(
+            {"entities": [{"name": "Alice", "type": "Person"}], "relationships": 3}
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert [e.name for e in ents] == ["Alice"]
+        assert rels == []
+
+    @pytest.mark.parametrize("entities", [None, "Alice"])
+    def test_parse_null_or_scalar_entities_keeps_the_relationships(self, entities):
+        content = json.dumps(
+            {
+                "entities": entities,
+                "relationships": [{"source": "Alice", "target": "Bob", "type": "KNOWS"}],
+            }
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert ents == []
+        assert [(r.source, r.target) for r in rels] == [("Alice", "Bob")]
+
     def test_parse_invalid_json(self):
         ents, rels = GraphExtraction._parse_step2_response("not json", ["Person"], "chunk-0")
         assert ents == []
