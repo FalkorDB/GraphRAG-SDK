@@ -7,6 +7,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -69,6 +71,32 @@ _POSSESSIVE_PRONOUNS: set[str] = {
 }
 
 
+@contextmanager
+def _longformer_sdpa_disabled() -> Iterator[None]:
+    """Make Longformer report no SDPA support (transformers >= 5.0) inside the block.
+
+    The override sits on a class shared by the whole process, so it is removed
+    however the block ends (#461).
+    """
+    import transformers
+
+    longformer = transformers.LongformerModel
+    if not hasattr(longformer, "_sdpa_can_dispatch"):
+        yield
+        return
+
+    # None when the method is inherited: then it is removed, not set on the subclass.
+    own_method = vars(longformer).get("_sdpa_can_dispatch")
+    longformer._sdpa_can_dispatch = lambda self, *args, **kwargs: False
+    try:
+        yield
+    finally:
+        if own_method is None:
+            del longformer._sdpa_can_dispatch
+        else:
+            longformer._sdpa_can_dispatch = own_method
+
+
 class FastCorefResolver(CorefResolver):
     """Coreference resolution via fastcoref (LingMessCoref).
 
@@ -95,16 +123,9 @@ class FastCorefResolver(CorefResolver):
                 "Install with: pip install graphrag-sdk[fastcoref]"
             )
 
-        # Longformer compatibility patch for transformers >= 5.0
         try:
-            import transformers
-
-            _orig_sdpa = getattr(transformers.LongformerModel, "_sdpa_can_dispatch", None)
-            if _orig_sdpa is not None:
-                transformers.LongformerModel._sdpa_can_dispatch = lambda self, *a, **k: False
-            self._model = LingMessCoref(self._model_name)
-            if _orig_sdpa is not None:
-                transformers.LongformerModel._sdpa_can_dispatch = _orig_sdpa
+            with _longformer_sdpa_disabled():
+                self._model = LingMessCoref(self._model_name)
         except Exception:
             # Fallback without patching (SDPA dispatch override not supported)
             logger.debug("LongformerModel SDPA patch failed, loading without patch", exc_info=True)

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
 from graphrag_sdk.ingestion.extraction_strategies.coref_resolvers import (
@@ -42,3 +46,74 @@ class TestFastCorefResolver:
     def test_constructor_accepts_model_name(self):
         resolver = FastCorefResolver(model_name="custom-model")
         assert resolver._model_name == "custom-model"
+
+
+class TestLongformerPatch:
+    """The SDPA override on LongformerModel lasts only while the model loads (#461)."""
+
+    @staticmethod
+    def _install(monkeypatch, *, failures: int) -> tuple[type, list[bool]]:
+        """Stub transformers and fastcoref; the first ``failures`` loads raise.
+
+        Returns the Longformer stub and, for each load attempt, whether SDPA
+        dispatch was allowed while it ran.
+        """
+
+        class LongformerModel:
+            def _sdpa_can_dispatch(self, *args: Any, **kwargs: Any) -> bool:
+                return True
+
+        attempts: list[bool] = []
+
+        def ling_mess_coref(model_name: str) -> str:
+            attempts.append(LongformerModel()._sdpa_can_dispatch())
+            if len(attempts) <= failures:
+                raise RuntimeError(f"load {len(attempts)} failed")
+            return f"loaded {model_name}"
+
+        monkeypatch.setitem(
+            sys.modules, "transformers", SimpleNamespace(LongformerModel=LongformerModel)
+        )
+        monkeypatch.setitem(
+            sys.modules, "fastcoref", SimpleNamespace(LingMessCoref=ling_mess_coref)
+        )
+        return LongformerModel, attempts
+
+    def test_patch_is_removed_after_a_successful_load(self, monkeypatch):
+        longformer, attempts = self._install(monkeypatch, failures=0)
+        original = longformer._sdpa_can_dispatch
+
+        assert FastCorefResolver("m")._load_model() == "loaded m"
+
+        assert attempts == [False]
+        assert longformer._sdpa_can_dispatch is original
+
+    def test_fallback_load_runs_without_the_patch(self, monkeypatch):
+        longformer, attempts = self._install(monkeypatch, failures=1)
+        original = longformer._sdpa_can_dispatch
+
+        assert FastCorefResolver("m")._load_model() == "loaded m"
+
+        assert attempts == [False, True]
+        assert longformer._sdpa_can_dispatch is original
+
+    def test_patch_is_removed_when_every_load_fails(self, monkeypatch):
+        longformer, attempts = self._install(monkeypatch, failures=2)
+        original = longformer._sdpa_can_dispatch
+
+        with pytest.raises(RuntimeError, match="load 2 failed"):
+            FastCorefResolver("m")._load_model()
+
+        assert attempts == [False, True]
+        assert longformer._sdpa_can_dispatch is original
+
+    def test_inherited_method_is_not_left_on_the_class(self, monkeypatch):
+        """Newer transformers define the method on a base class."""
+        base, attempts = self._install(monkeypatch, failures=0)
+        child = type("LongformerModel", (base,), {})
+        sys.modules["transformers"].LongformerModel = child
+
+        FastCorefResolver("m")._load_model()
+
+        assert "_sdpa_can_dispatch" not in vars(child)
+        assert child._sdpa_can_dispatch is base._sdpa_can_dispatch
