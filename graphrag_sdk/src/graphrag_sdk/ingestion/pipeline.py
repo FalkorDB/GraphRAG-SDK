@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.exceptions import IngestionError
+from graphrag_sdk.core.exceptions import ExtractionError, IngestionError
 from graphrag_sdk.core.models import (
     DocumentInfo,
     DocumentOutput,
@@ -220,6 +220,7 @@ class IngestionPipeline(LexicalGraphWriter):
         ontology: Ontology | None = None,
         *,
         schema: Ontology | None = None,  # DEPRECATED: use ``ontology=`` instead
+        require_complete_extraction: bool = False,
     ) -> None:
         # Back-compat: legacy ``schema=`` kwarg forwards to ``ontology=``.
         if schema is not None:
@@ -246,6 +247,9 @@ class IngestionPipeline(LexicalGraphWriter):
         self.graph_store = graph_store
         self.vector_store = vector_store
         self.ontology = ontology or Ontology()
+        # Raise instead of writing a partial extraction. For callers that
+        # replace existing data with what this run writes (``update()``).
+        self.require_complete_extraction = require_complete_extraction
 
     async def run(
         self,
@@ -410,6 +414,16 @@ class IngestionPipeline(LexicalGraphWriter):
             # Step 4: Extract entities & relationships
             ctx.log("Step 4/9: Extracting entities & relationships")
             graph_data = await self.extractor.extract(chunks, self.ontology, ctx)
+            if self.require_complete_extraction and (
+                graph_data.failed_chunks
+                or graph_data.relation_failed_chunks
+                or graph_data.chunks_skipped
+            ):
+                raise ExtractionError(
+                    f"extraction incomplete: {len(graph_data.failed_chunks)} chunk(s) failed, "
+                    f"relations failed for {len(graph_data.relation_failed_chunks)}, "
+                    f"{graph_data.chunks_skipped} skipped"
+                )
 
             # Step 4b: Quality filter — remove empty-ID and invalid nodes
             graph_data = self._filter_quality(graph_data)

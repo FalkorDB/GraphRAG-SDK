@@ -4401,7 +4401,8 @@ class GraphRAG:
                 chunks pay for extraction, and so does an unchanged
                 chunk whose mention edges an earlier SDK version wrote:
                 those never recorded what the chunk said, so it is
-                extracted again. Cache effectiveness is
+                extracted again, as is text that more than one stored
+                chunk of this document holds. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
                 (``cached_chunks`` / ``extracted_chunks``). Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
@@ -4448,6 +4449,8 @@ class GraphRAG:
             ValueError: Invalid argument combination, or the resolved id
                 refers to text-mode without an explicit ``document_id``.
             DocumentNotFoundError: Id unknown and ``if_missing="error"``.
+            ExtractionError: A chunk failed extraction (entities or
+                relations) or was skipped. The previous version stays live.
         """
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
         if source is None and text is None:
@@ -4742,6 +4745,8 @@ class GraphRAG:
             graph_store=self._graph_store,
             vector_store=self._vector_store,
             ontology=self._global_ontology,
+            # The cutover deletes the old chunks and their facts.
+            require_complete_extraction=True,
         )
 
         try:
