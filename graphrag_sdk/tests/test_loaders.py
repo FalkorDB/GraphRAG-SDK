@@ -322,3 +322,29 @@ class TestMarkdownLoader:
         # Verify code block
         assert elements[5].type == "code"
         assert "def foo():" in elements[5].content
+
+    async def test_html_block_text_reaches_structural_chunks(self, ctx, tmp_path):
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        file = tmp_path / "staff.md"
+        file.write_text(
+            "# Staff\n\n"
+            "<div>Alice Smith is the CTO of Initech.</div>\n\n"
+            "Bob Jones runs the sales team.\n"
+        )
+        result = await MarkdownLoader().load(str(file), ctx)
+
+        assert [(e.type, e.content) for e in result.elements] == [
+            ("header", "Staff"),
+            ("html", "<div>Alice Smith is the CTO of Initech.</div>"),
+            ("paragraph", "Bob Jones runs the sales team."),
+        ]
+        assert result.elements[1].breadcrumbs == ["Staff"]
+
+        chunks = await StructuralChunking().chunk_document(result, ctx)
+        chunk_text = "\n".join(c.text for c in chunks.chunks)
+        assert "Alice Smith is the CTO of Initech." in chunk_text
+        assert "Bob Jones runs the sales team." in chunk_text
