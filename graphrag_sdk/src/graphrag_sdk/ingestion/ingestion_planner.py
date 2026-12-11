@@ -895,7 +895,7 @@ def match_path(pattern: str, path: str) -> bool:
     without ``/`` is also tried against the file name, and a leading
     ``**/`` also matches at the top level (``**/*.md`` matches ``a.md``).
     """
-    pattern = pattern.strip().lower()
+    pattern = pattern.lower()
     path = path.replace("\\", "/").lower()
     if not pattern:
         return False
@@ -934,6 +934,7 @@ class PlanRule:
         match = raw.get("match") or "*"
         if not isinstance(match, str):
             raise ValueError("a plan rule's match must be a glob string")
+        match = match.strip()
         plan = IngestionPlan(
             chunker=raw.get("chunker") or DEFAULT_CHUNKER,
             extractor=raw.get("extractor") or DEFAULT_EXTRACTOR,
