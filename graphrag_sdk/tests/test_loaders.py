@@ -322,3 +322,23 @@ class TestMarkdownLoader:
         # Verify code block
         assert elements[5].type == "code"
         assert "def foo():" in elements[5].content
+
+
+class TestMarkdownExtensions:
+    @pytest.mark.parametrize("name", ["team.md", "team.markdown", "TEAM.MARKDOWN"])
+    def test_default_loaders_use_markdown_loader(self, name):
+        from graphrag_sdk.api.main import GraphRAG
+        from graphrag_sdk.discovery.pipeline import _default_loader_for
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        assert isinstance(GraphRAG._default_loader_for(name), MarkdownLoader)
+        assert isinstance(_default_loader_for(name), MarkdownLoader)
+
+    @pytest.mark.parametrize("name", ["team.md", "team.markdown", "TEAM.MARKDOWN"])
+    def test_files_tool_parses_markdown_structure(self, name):
+        from graphrag_sdk.tools.files import document_from_bytes
+
+        output = document_from_bytes(name, b"# Staff\n\nAlice leads the team.\n")
+
+        assert output.document_info.metadata["loader"] == "markdown"
+        assert [e.type for e in output.elements] == ["header", "paragraph"]
