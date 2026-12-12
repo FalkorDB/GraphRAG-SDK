@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import BaseModel
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import EmbeddingError, EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import LLMResponse
 from graphrag_sdk.core.providers import (
     Embedder,
@@ -982,6 +982,26 @@ class TestLiteLLMEmbedder:
         assert result == vec
         mock_litellm.embedding.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_query_without_a_vector_raises_embedding_error(self):
+        """An empty single-text response is EmbeddingError; a null index is still used."""
+        empty = _mock_litellm_embedding_response([])
+        null_index = _mock_litellm_embedding_response([[0.4, 0.5]])
+        null_index.data[0]["index"] = None
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.return_value = empty
+        mock_litellm.aembedding = AsyncMock(return_value=empty)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                embedder.embed_query("hello")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                await embedder.aembed_query("hello")
+            mock_litellm.embedding.return_value = null_index
+            mock_litellm.aembedding = AsyncMock(return_value=null_index)
+            assert embedder.embed_query("hello") == [0.4, 0.5]
+            assert await embedder.aembed_query("hello") == [0.4, 0.5]
+
     def test_embed_documents_batching(self):
         mock_litellm = MagicMock()
         batch1_vecs = [[0.1, 0.2], [0.3, 0.4]]
@@ -1321,6 +1341,30 @@ class TestOpenRouterEmbedder:
             result = embedder.embed_query("hello")
 
         assert result == vec
+
+    @pytest.mark.asyncio
+    async def test_query_without_a_vector_raises_embedding_error(self):
+        """An empty single-text response is EmbeddingError; a null index is still used."""
+        empty = _mock_openai_embedding_response([])
+        null_index = _mock_openai_embedding_response([[0.4, 0.5]])
+        null_index.data[0].index = None
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_async = MagicMock()
+        mock_client.embeddings.create.return_value = empty
+        mock_async.embeddings.create = AsyncMock(return_value=empty)
+        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.AsyncOpenAI.return_value = mock_async
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-ada-002", api_key="k")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                embedder.embed_query("hello")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                await embedder.aembed_query("hello")
+            mock_client.embeddings.create.return_value = null_index
+            mock_async.embeddings.create = AsyncMock(return_value=null_index)
+            assert embedder.embed_query("hello") == [0.4, 0.5]
+            assert await embedder.aembed_query("hello") == [0.4, 0.5]
 
     def test_embed_documents_batching(self):
         mock_openai = MagicMock()

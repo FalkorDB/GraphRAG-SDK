@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import EmbeddingError, EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import ChatMessage, LLMResponse
 from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
@@ -341,6 +341,8 @@ class OpenRouterEmbedder(Embedder):
     def embed_query(self, text: str, **kwargs: Any) -> list[float]:
         client = self._get_client()
         response = client.embeddings.create(model=self.model, input=text, **kwargs)
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0].embedding
 
     def _raw_embed_sync(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
@@ -391,6 +393,8 @@ class OpenRouterEmbedder(Embedder):
             timeout_error=EmbeddingTimeoutError,
             operation=f"OpenRouter embedding query with {self.model}",
         )
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0].embedding
 
     async def aembed_documents(

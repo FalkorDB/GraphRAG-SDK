@@ -15,7 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text that still gets no vector is left without one. (#463)
   With a LiteLLM cache enabled, the batch is first requested once more without
   reading the cache, and `CosineReranker` ranks candidates without a vector last.
-  **Compatibility:** embedding responses must use 0-based `index` values, as in
+  A single-text call (`embed_query`, `aembed_query`) with no vector raises
+  `EmbeddingError` instead of `IndexError`. One returned vector is taken from
+  the first item.
+  **Compatibility:** batch responses must use 0-based `index` values, as in
   the OpenAI API. A backend that returns 1-based or null indices now gets empty
   vectors, and one that returns `0` for every item is retried down to one
   request per text.

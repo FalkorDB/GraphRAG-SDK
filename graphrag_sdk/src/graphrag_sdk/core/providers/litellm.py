@@ -343,6 +343,8 @@ class LiteLLMEmbedder(Embedder):
     def embed_query(self, text: str, **kwargs: Any) -> list[float]:
         litellm = self._import_litellm()
         response = litellm.embedding(**self._embedding_kwargs(text, **kwargs))
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0]["embedding"]
 
     def _raw_embed_sync(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
@@ -426,6 +428,8 @@ class LiteLLMEmbedder(Embedder):
             timeout_error=EmbeddingTimeoutError,
             operation=f"LiteLLM embedding query with {self.model}",
         )
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0]["embedding"]
 
     async def aembed_documents(
