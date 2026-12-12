@@ -10,13 +10,14 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import EmbeddingError, EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import ChatMessage, LLMResponse
 from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
     binary_split_retry_sync,
     final_failure_log_level,
     summarize_exception,
+    vectors_in_input_order,
 )
 from graphrag_sdk.core.providers._sampling import SamplingParams, name_says_reasoning
 from graphrag_sdk.core.providers._timeout import validate_timeout, wait_for_provider_call
@@ -342,14 +343,36 @@ class LiteLLMEmbedder(Embedder):
     def embed_query(self, text: str, **kwargs: Any) -> list[float]:
         litellm = self._import_litellm()
         response = litellm.embedding(**self._embedding_kwargs(text, **kwargs))
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0]["embedding"]
 
     def _raw_embed_sync(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
         """Raw sync embed without retry — called by binary_split_retry_sync."""
         litellm = self._import_litellm()
-        response = litellm.embedding(**self._embedding_kwargs(texts, **kwargs))
-        sorted_data = sorted(response.data, key=lambda x: x["index"])
-        return [d["embedding"] for d in sorted_data]
+        request = self._embedding_kwargs(texts, **kwargs)
+        try:
+            return self._ordered_vectors(litellm.embedding(**request), len(texts))
+        except EmbeddingError:
+            if getattr(litellm, "cache", None) is None:
+                raise
+        response = litellm.embedding(**self._without_cache_read(request))
+        return self._ordered_vectors(response, len(texts))
+
+    @staticmethod
+    def _ordered_vectors(response: Any, expected: int) -> list[list[float]]:
+        return vectors_in_input_order(
+            [(d["index"], d["embedding"]) for d in response.data], expected
+        )
+
+    @staticmethod
+    def _without_cache_read(request: dict[str, Any]) -> dict[str, Any]:
+        """Same request, answered by the provider instead of the LiteLLM cache.
+
+        A partial cache hit can number cached and fresh vectors separately, and
+        splitting the batch would hit the same cache entries again.
+        """
+        return {**request, "cache": {**(request.get("cache") or {}), "no-cache": True}}
 
     async def _raw_embed_async(
         self,
@@ -361,14 +384,25 @@ class LiteLLMEmbedder(Embedder):
         """Raw async embed without retry — called by binary_split_retry_async."""
         validate_timeout(timeout)
         litellm = self._import_litellm()
-        response = await wait_for_provider_call(
-            litellm.aembedding(**self._embedding_kwargs(texts, **kwargs)),
+        request = self._embedding_kwargs(texts, **kwargs)
+
+        async def embed() -> list[list[float]]:
+            response = await litellm.aembedding(**request)
+            try:
+                return self._ordered_vectors(response, len(texts))
+            except EmbeddingError:
+                if getattr(litellm, "cache", None) is None:
+                    raise
+            response = await litellm.aembedding(**self._without_cache_read(request))
+            return self._ordered_vectors(response, len(texts))
+
+        # One deadline covers both attempts.
+        return await wait_for_provider_call(
+            embed(),
             timeout=timeout,
             timeout_error=EmbeddingTimeoutError,
             operation=f"LiteLLM embedding batch with {self.model}",
         )
-        sorted_data = sorted(response.data, key=lambda x: x["index"])
-        return [d["embedding"] for d in sorted_data]
 
     def embed_documents(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
         if not texts:
@@ -394,6 +428,8 @@ class LiteLLMEmbedder(Embedder):
             timeout_error=EmbeddingTimeoutError,
             operation=f"LiteLLM embedding query with {self.model}",
         )
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0]["embedding"]
 
     async def aembed_documents(

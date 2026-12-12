@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject an incomplete embedding
+  batch.** A response missing an index shortened the vector list, so a vector
+  could be stored on a different text. The batch is now split and retried, and a
+  text that still gets no vector is left without one. (#463)
+  With a LiteLLM cache enabled, the batch is first requested once more without
+  reading the cache, and `CosineReranker` ranks candidates without a vector last.
+  A single-text call (`embed_query`, `aembed_query`) with no vector raises
+  `EmbeddingError` instead of `IndexError`. One returned vector is taken from
+  the first item.
+  **Compatibility:** batch responses must use 0-based `index` values, as in
+  the OpenAI API. A backend that returns 1-based or null indices now gets empty
+  vectors, and one that returns `0` for every item is retried down to one
+  request per text.
 - **Chunker metadata no longer overwrites a Chunk's own fields**
   ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
   chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
