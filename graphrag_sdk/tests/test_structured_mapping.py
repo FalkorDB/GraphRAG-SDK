@@ -13,7 +13,7 @@ write path consumes, and it is where a link's own faults surface.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 
@@ -72,6 +72,10 @@ class TestColumn:
             (date(2024, 1, 5), "2024-01-05"),
             (datetime(2024, 1, 5, 13, 45, 7), "2024-01-05"),
             (datetime(2024, 1, 5, 13, 45, 7, tzinfo=timezone.utc), "2024-01-05"),
+            (
+                datetime(2024, 1, 6, 1, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+                "2024-01-06",
+            ),
             ("2024-01-05T13:45:07", "2024-01-05"),
         ],
     )
