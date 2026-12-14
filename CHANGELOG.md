@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An uppercase planner correction now wins over the draft before it**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
+  `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
+  `sentence`, because the object was chosen before its values were lowercased.
+
 - **`update()` no longer drops entities or relationships when two chunks of a
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
