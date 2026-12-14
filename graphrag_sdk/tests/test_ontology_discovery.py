@@ -1616,6 +1616,20 @@ class TestDBpediaCatalog:
         sparql_calls = [c for c in spy.call_args_list if "sparql" in _call_url(c)]
         assert len(sparql_calls) == 1
 
+    def test_link_entity_caller_cannot_change_the_cache(self, tmp_path) -> None:
+        """Clearing the returned list does not empty the cached result."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        mock = _make_mock_urlopen(sparql_types_for={"Einstein": ["Person"]})
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=mock):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            cat.link_entity("Einstein").clear()
+            again = cat.link_entity("Einstein")
+            again.clear()
+            assert cat.link_entity("Einstein") == ["Person"]
+
     def test_lookup_returns_schema_org_provenance(self, catalog) -> None:
         """Person comes from Schema.org's JSON-LD vocabulary."""
         person = catalog.lookup("Person")
