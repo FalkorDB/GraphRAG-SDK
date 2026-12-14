@@ -277,6 +277,17 @@ BACKFILL_RELATION_PATTERN_PROMPT = (
 )
 
 
+def _json_type(value: Any) -> str:
+    """The JSON name of a parsed value's type, for a log line."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
+
+
 def _format_property_for_prompt(prop: Attribute) -> str:
     desc = f" — {prop.description}" if prop.description else ""
     return f"    - {prop.name} ({prop.type}){desc}"
@@ -1063,14 +1074,19 @@ class GraphExtraction(ExtractionStrategy):
         Raises ``ValueError`` when it is not one: malformed, cut off at the
         output limit (no provider reports why a reply ended, and a cut-off
         object does not parse), or another JSON type. Such a reply is lost; it
-        does not mean the chunk has no entities or relations.
+        does not mean the chunk has no entities or relations. So is an object
+        whose ``entities`` or ``relationships`` is there but not an array,
+        ``null`` included: the prompt asks for arrays.
         """
         try:
             data = json.loads(_strip_markdown_fences(content))
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
         if not isinstance(data, dict):
-            raise ValueError(f"a JSON {type(data).__name__}, not an object")
+            raise ValueError(f"a JSON {_json_type(data)}, not an object")
+        for key in ("entities", "relationships"):
+            if key in data and not isinstance(data[key], list):
+                raise ValueError(f'"{key}" is a JSON {_json_type(data[key])}, not an array')
         return data
 
     @staticmethod

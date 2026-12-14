@@ -1685,6 +1685,46 @@ class TestUnusableStep2ReplyIsARelationFailure:
         assert result.relation_failed_chunks == ["chunk-0"]
         assert len(result.nodes) == 1
 
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"entities": [], "relationships": None},
+            {"entities": None, "relationships": []},
+            {"entities": [], "relationships": "none"},
+            {"entities": {"name": "x"}, "relationships": []},
+        ],
+    )
+    async def test_object_with_a_non_array_field_is_reported(self, ctx, caplog, reply):
+        # Review finding: {"relationships": null} passed the object check,
+        # then the parser iterated None and raised TypeError out of extract().
+        import logging
+
+        strategy = GraphExtraction(
+            llm=_ReplyByIndexLLM({}, default=json.dumps(reply)),
+            entity_extractor=self._Entities(),
+        )
+        with caplog.at_level(logging.WARNING):
+            result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == ["chunk-0"]
+        assert len(result.nodes) == 1  # step 1's entity is kept
+        bad = next(k for k, v in reply.items() if not isinstance(v, list))
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert f'"{bad}" is a JSON' in text and "not an array" in text
+
+    async def test_a_missing_field_is_not_a_failure(self, ctx):
+        strategy = GraphExtraction(
+            llm=_ReplyByIndexLLM({}, default=json.dumps({"entities": []})),
+            entity_extractor=self._Entities(),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == []
+
+    def test_parse_step2_response_reads_a_null_field_as_nothing(self):
+        out = GraphExtraction._parse_step2_response(
+            json.dumps({"entities": [], "relationships": None}), ["Person"], "chunk-0"
+        )
+        assert out == ([], [])
+
     async def test_valid_empty_reply_is_not_a_failure(self, ctx):
         strategy = GraphExtraction(
             llm=_ReplyByIndexLLM({}, default=_STEP2_EMPTY_JSON),
