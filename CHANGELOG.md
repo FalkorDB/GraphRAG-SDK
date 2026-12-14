@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`abatch_invoke(max_concurrency=0)` now raises `ValueError`**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 17).
+  Zero fell back to the instance default, so calls ran concurrently; a zero or
+  negative override is now rejected like it is in the constructor.
 - **`update()` no longer drops entities or relationships when two chunks of a
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
