@@ -26,9 +26,19 @@ _MARKER_RE = re.compile(rf"\[(\s*{_CITE}(?:\s*[,;]\s*{_CITE})*\s*)\]")
 #: Longest range read as citations; ``[1-200]`` is a page span, not 200 cites.
 _MAX_RANGE = 50
 #: Fenced code blocks (an unclosed fence runs to the end) and inline code. A
-#: fence closes on a run of the same character at least as long as the one that
-#: opened it, so a ```` block may hold ``` lines.
-_CODE_RE = re.compile(r"(`{3,})[\s\S]*?(?:\1(?!`)|\Z)|(~{3,})[\s\S]*?(?:\2(?!~)|\Z)|`[^`\n]*`")
+#: fence closes on a line holding only a run of the same character at least as
+#: long as the one that opened it (indentation and trailing blanks allowed), so
+#: a ```` block may hold ``` lines and a run in the middle of a line closes
+#: nothing. A backtick fence has no backtick on its opening line; ```code```
+#: is an inline span. An opener is tried only at the start of a run and a
+#: closer only at a line start, compared with the rest of its own line, so
+#: matching stays linear in the text length.
+_CODE_RE = re.compile(
+    r"(?<!`)(`{3,})(?=[^`\n]*$)[\s\S]*?(?:^[^\S\n]*\1`*[^\S\n]*$|\Z)"
+    r"|(?<!~)(~{3,})[\s\S]*?(?:^[^\S\n]*\2~*[^\S\n]*$|\Z)"
+    r"|`[^`\n]*`",
+    re.MULTILINE,
+)
 #: Stands in for a removed marker until the whitespace around it is tidied.
 _REMOVED = "\x00"
 

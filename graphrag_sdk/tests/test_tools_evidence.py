@@ -227,6 +227,46 @@ class TestGroundAnswer:
         g = ground_answer(answer, ledger(1))
         assert g.grounded and g.uncited == []
 
+    def test_a_run_inside_a_line_does_not_close_a_fence(self):
+        # Only a line holding just the run closes the block, so the [1] after
+        # "foo ````x" is still code.
+        answer = "````\n```\nfoo ````x\n[1]\n````"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_a_tilde_run_inside_a_line_does_not_close_a_fence(self):
+        answer = "~~~\nfoo ~~~x\n[1]\n~~~"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_closing_fence_may_be_indented_and_followed_by_blanks(self):
+        g = ground_answer("```\ncode [9]\n  ```  \nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_closing_fence_with_crlf_line_ends(self):
+        g = ground_answer("```\r\ncode [9]\r\n```\r\nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_closing_fence_with_text_after_it_does_not_close(self):
+        g = ground_answer("```\ncode [9]\n``` then [1].", ledger(1))
+        assert not g.grounded and g.cited == []
+
+    def test_triple_backticks_on_one_line_are_an_inline_span(self):
+        # No fence opens, so the span is code and the marker after it counts.
+        g = ground_answer("Use ```x[9]``` here [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "Use ```x[9]``` here [1]."
+
+    def test_long_backtick_runs_are_matched_in_linear_time(self):
+        # A fence opened by N backticks and a following run of N-1 once cost
+        # O(N^2) and held the event loop; the bound is far above the linear time.
+        n = 100_000
+        answer = "`" * n + "x" + "`" * (n - 1) + "\n[1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert not g.grounded and g.cited == []
+
     def test_cleanup_keeps_formatting_where_nothing_was_removed(self):
         answer = "Steps:\n- top [1]\n    - nested  item\n```\n    code\n```"
         assert ground_answer(answer, ledger(1)).answer == answer
