@@ -276,16 +276,21 @@ class LLMInterface(ABC):
         Args:
             prompts: List of prompt strings to process.
             max_concurrency: Override the instance default concurrency limit.
+                Must be >= 1 when given.
             max_retries: Retry count passed to each ``ainvoke`` call.
             **kwargs: Extra arguments forwarded to ``ainvoke``.
 
         Returns:
             List of ``LLMBatchItem`` in the same order as *prompts*.
         """
+        if max_concurrency is None:
+            max_concurrency = self.max_concurrency
+        elif max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         if not prompts:
             return []
 
-        sem = asyncio.Semaphore(max_concurrency or self.max_concurrency)
+        sem = asyncio.Semaphore(max_concurrency)
 
         async def _call(i: int, prompt: str) -> LLMBatchItem:
             async with sem:
