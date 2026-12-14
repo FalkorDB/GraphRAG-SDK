@@ -197,6 +197,12 @@ class TestNonFiniteNumbersAreDropped:
     def test_float(self, value):
         assert _coerce_attribute_value(value, "FLOAT") == (False, None)
 
+    @pytest.mark.parametrize("prop_type", ["INTEGER", "FLOAT"])
+    def test_python_int_too_large_for_a_float(self, prop_type):
+        """float(10**400) raises OverflowError itself (no infinity is produced),
+        so this reaches the OverflowError handler directly."""
+        assert _coerce_attribute_value(10**400, prop_type) == (False, None)
+
     def test_finite_numbers_still_coerce(self):
         assert _coerce_attribute_value("1.5", "FLOAT") == (True, 1.5)
         assert _coerce_attribute_value("1e3", "INTEGER") == (True, 1000)
