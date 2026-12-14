@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
+  A negative size made batch embedding return `[]` without calling the
+  provider, and zero raised a `range()` error on the first batch call. Both now
+  raise `ValueError` when constructed.
 - **`update()` no longer drops entities or relationships when two chunks of a
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
