@@ -29,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the missing relations went unnoticed. Such a chunk is now in
   `relation_failed_chunks`, and the warning names the reason, so `update()`
   keeps the previous version instead of cutting over without those relations.
+  A reply whose `entities` or `relationships` is not an array (`null`
+  included) counts the same way; it used to raise `TypeError` out of
+  extraction.
+- **`update(cache_unchanged_chunks=True)` no longer carries an incomplete
+  ingest forward.** A document whose last write was incomplete has no
+  `content_hash`, which promises a full re-run, but the cache rebuilt its
+  unchanged chunks from what was stored, gaps included, and the update then
+  recorded the hash. Such a document now has every chunk extracted.
 - **Chunker metadata no longer overwrites a Chunk's own fields**
   ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
   chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the

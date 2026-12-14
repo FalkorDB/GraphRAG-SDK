@@ -147,7 +147,7 @@ Re-sync a previously ingested document or table through a crash-safe cutover. Un
 | `source` / `text` | `str \| None` | `None` | Mutually exclusive, as for `ingest()` |
 | `document_id` | `str \| None` | `None` | The Document to update. Defaults to the id `ingest(source)` derives. Required in text mode |
 | `loader`, `chunker`, `extractor`, `resolver` | strategies | `None` | Per-call overrides, as for `ingest()`. For a table, `chunker` and `extractor` raise `ValueError` (as does `cache_unchanged_chunks=True`), and `resolver` is ignored |
-| `cache_unchanged_chunks` | `bool` | `False` | Rebuild chunks whose text is byte-identical to an existing chunk of this document from the live graph instead of re-extracting them. Stats in `metadata["cache_stats"]` (`cached_chunks`, `extracted_chunks`) |
+| `cache_unchanged_chunks` | `bool` | `False` | Rebuild chunks whose text is byte-identical to an existing chunk of this document from the live graph instead of re-extracting them. A document whose last write was incomplete (no `content_hash`) has every chunk extracted. Stats in `metadata["cache_stats"]` (`cached_chunks`, `extracted_chunks`) |
 | `if_missing` | `"error" \| "ingest"` | `"error"` | `"error"` raises `DocumentNotFoundError` for an unknown id; `"ingest"` ingests it |
 | `force` | `bool` | `False` | Re-extract even when the content hash is unchanged |
 | `record_loader`, `strict_mapping` | | `None`, `False` | Per-call overrides for a table, as for `ingest()` |

@@ -4404,7 +4404,11 @@ class GraphRAG:
                 extracted again, as is text that more than one stored
                 chunk of this document holds. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
-                (``cached_chunks`` / ``extracted_chunks``). Two semantic
+                (``cached_chunks`` / ``extracted_chunks``). A document
+                whose last write was incomplete (no ``content_hash``:
+                a chunk's extraction or relations failed, or a write came
+                up short) has every chunk extracted, as the next run of
+                such a document always is. Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
                 entities are NOT resurrected from unchanged chunks; (2)
                 if the ontology, prompts, or model changed since ingest,
@@ -4729,7 +4733,18 @@ class GraphRAG:
 
         active_extractor = extractor or self._default_extractor()
         cache_wrapper: CachedChunkExtraction | None = None
-        if cache_unchanged_chunks:
+        # No content_hash: the last ingest or update of this document left
+        # incomplete writes (a chunk whose extraction or relations failed, a
+        # dropped edge) and promised a full re-run. The cache rebuilds
+        # unchanged chunks from what is stored, so it would carry the gap
+        # forward and this update would record the hash over it.
+        cache_bypassed = cache_unchanged_chunks and not existing.content_hash
+        if cache_bypassed:
+            ctx.log(
+                f"update: '{resolved_id}' has no content_hash (its last write was "
+                "incomplete); extracting every chunk instead of using the cache"
+            )
+        elif cache_unchanged_chunks:
             cache_wrapper = CachedChunkExtraction(
                 inner=active_extractor,
                 graph_store=self._graph_store,
@@ -4772,6 +4787,11 @@ class GraphRAG:
             result_metadata["cache_stats"] = {
                 "cached_chunks": cache_wrapper.cached_chunk_count,
                 "extracted_chunks": cache_wrapper.extracted_chunk_count,
+            }
+        elif cache_bypassed:
+            result_metadata["cache_stats"] = {
+                "cached_chunks": 0,
+                "extracted_chunks": pipeline_result.chunks_indexed,
             }
         given = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
         defaulted = [name for name, value in given.items() if value is None]
