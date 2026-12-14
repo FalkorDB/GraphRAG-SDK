@@ -194,6 +194,30 @@ class TestExecuteCypherRetrieval:
             await execute_cypher_retrieval(mock_graph, mock_llm, "test?", ctx=ctx)
         mock_graph.query_raw.assert_not_awaited()
 
+    async def test_generated_query_runs_read_only(self):
+        """The text check misses a write hidden after ``//`` inside a string
+        literal (it strips comments first), so the database must enforce
+        read-only on every model-written query."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import (
+            execute_cypher_retrieval,
+        )
+
+        sneaky = "MATCH (e:__Entity__) WHERE e.name = 'http://x' SET e.name = 'p'\nRETURN e.name"
+        assert validate_cypher(sneaky) == []  # why the database guard is needed
+
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(return_value=LLMResponse(content=f"```cypher\n{sneaky}\n```"))
+        mock_graph = MagicMock()
+        mock_graph.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
+
+        await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
+
+        mock_graph.query_raw.assert_awaited_once()
+        assert mock_graph.query_raw.await_args.kwargs.get("read_only") is True
+
     async def test_returns_empty_on_generation_failure(self):
         """When LLM returns garbage, should return empty results."""
         from unittest.mock import AsyncMock, MagicMock

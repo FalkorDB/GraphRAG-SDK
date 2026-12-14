@@ -764,7 +764,11 @@ async def execute_cypher_retrieval(
     try:
         if ctx is not None:
             ctx.ensure_budget("Cypher execution")
-        result = await graph_store.query_raw(cypher)
+        # The model wrote this query. ``validate_cypher`` is a text check and
+        # can be fooled (it strips ``//`` comments, also inside a string
+        # literal, before looking for writes), so the database enforces
+        # read-only: GRAPH.RO_QUERY rejects any write.
+        result = await graph_store.query_raw(cypher, read_only=True)
     except LatencyBudgetExceededError:
         raise
     except Exception as exc:

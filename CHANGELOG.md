@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed or skipped chunk used to be reported while the update still cut over,
   deleting facts only the old chunks held. It now raises `ExtractionError`
   before writing any entity or relationship.
+- **Text-to-Cypher queries run read-only.** With `enable_cypher=True`, the
+  model's query ran as a normal query, guarded only by a text check. That check
+  strips `//` comments, also inside a string literal, before looking for
+  writes, so `... WHERE e.name = 'http://x' SET e.name = 'p'` passed and
+  changed the graph. The query now runs with `GRAPH.RO_QUERY`, so the database
+  rejects any write.
+- **A step-2 extraction reply that does not parse is reported as lost.** A
+  malformed reply, or one cut off at the output limit, was read as "this chunk
+  has no relations". The chunk kept its step-1 entities but was not listed, so
+  the missing relations went unnoticed. Such a chunk is now in
+  `relation_failed_chunks`, and the warning names the reason, so `update()`
+  keeps the previous version instead of cutting over without those relations.
 - **Chunker metadata no longer overwrites a Chunk's own fields**
   ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
   chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
