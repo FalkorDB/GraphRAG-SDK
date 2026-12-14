@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
+  cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
+  item 14). The caller and the cache shared one list; each call now returns a copy.
+
 - **`update()` no longer drops entities or relationships when two chunks of a
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
