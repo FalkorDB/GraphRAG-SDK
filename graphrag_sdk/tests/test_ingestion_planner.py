@@ -116,6 +116,12 @@ class TestParsePlan:
 
     def test_garbage_returns_none(self):
         assert parse_plan("hello world") is None
+
+    def test_an_uppercase_correction_is_selected(self):
+        """A later object naming a strategy in any case wins over an earlier one."""
+        plan = parse_plan('{"chunker": "sentence"}\nCorrection: {"chunker": "FIXED"}')
+        assert plan is not None
+        assert plan.chunker == "fixed"
         assert parse_plan("") is None
         assert parse_plan("   ") is None
 

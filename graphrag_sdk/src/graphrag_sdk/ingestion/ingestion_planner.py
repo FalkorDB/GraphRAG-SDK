@@ -522,8 +522,10 @@ _MAX_REPLY_CHARS = 20_000
 
 def _names_strategy(obj: Mapping[str, Any]) -> bool:
     # A list or dict value is an invalid field, not a crash: it is unhashable.
+    # The case and the spaces are stripped here too, so a correction written
+    # as {"chunker": "FIXED"} is recognised as naming a strategy and selected.
     return any(
-        isinstance(obj.get(key), str) and obj[key] in names
+        isinstance(obj.get(key), str) and obj[key].strip().lower() in names
         for key, names in (
             ("chunker", _CHUNKER_SET),
             ("extractor", _EXTRACTOR_SET),
