@@ -123,6 +123,8 @@ jobs:
       tests: ${{ steps.list.outputs.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2   # the merge commit and the base branch's tip, to diff
       - id: auryn
         uses: FalkorDB/auryn-test-impact@324fb945328415acfc994d9a1d0a545cb78a53b8 # v1.0.3
         # A failure here runs the whole suite (`run-all` below), never fewer tests.
@@ -134,11 +136,14 @@ jobs:
         # (pytest then runs all its cases): some cases' ids are kilobytes long.
         # A list still over 64 KB runs the whole suite instead: the integration
         # job gets it through an environment variable (Linux: 128 KiB at most).
+        # A change to CI (the workflows, the pinned FalkorDB versions) or to
+        # docker-compose.yml changes how every test runs: the whole suite.
         env:
           OK: ${{ steps.auryn.outcome == 'success' }}
           ALL: ${{ steps.auryn.outputs.run-all }}
           FILE: ${{ steps.auryn.outputs.tests-file }}
         run: |
+          if git diff --name-only HEAD^1 HEAD | grep -qE '^(\.github/|docker-compose\.yml$)'; then ALL=true; fi
           tests=[]
           if [ "$OK" = true ] && [ "$ALL" != true ]; then
             tests=$(sed 's/\[.*$//' "$FILE" | sort -u | jq -R . | jq -s -c .)
