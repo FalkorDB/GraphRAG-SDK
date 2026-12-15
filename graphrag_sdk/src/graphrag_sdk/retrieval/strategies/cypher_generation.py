@@ -166,6 +166,32 @@ def _outside_strings_and_comments(cypher: str, rewrite: Callable[[str], str]) ->
     return "".join(parts)
 
 
+def _without_final_semicolons(cypher: str) -> str:
+    """``cypher`` without the ``;`` that only whitespace and comments follow,
+    so a clause can be added after it: ``RETURN n; // done`` gives
+    ``RETURN n // done``."""
+    pieces: list[tuple[str, bool]] = []  # (text, whether it is code)
+    end = 0
+    for match in _CYPHER_TOKENS.finditer(cypher):
+        pieces.append((cypher[end : match.start()], True))
+        pieces.append((match.group(0), False))
+        end = match.end()
+    pieces.append((cypher[end:], True))
+    for n in range(len(pieces) - 1, -1, -1):
+        text, is_code = pieces[n]
+        if not is_code:
+            if text.startswith("/"):  # a comment: look before it
+                continue
+            break  # a string or a backticked name
+        i = len(text)
+        while i and (text[i - 1].isspace() or text[i - 1] == ";"):
+            i -= 1
+        pieces[n] = (text[:i] + text[i:].replace(";", ""), True)
+        if i:
+            break
+    return "".join(text for text, _ in pieces)
+
+
 def _labels_from_ontology(ontology: Ontology | None) -> frozenset[str]:
     """Return the entity labels declared in ``ontology``, falling back to the
     historical hardcoded set when the ontology is empty (open-ontology mode).
@@ -511,7 +537,8 @@ def _sanitize_cypher(cypher: str) -> str:
 
     # Add LIMIT if missing (prevent runaway scans); one in a string is no LIMIT.
     if not re.search(r"\bLIMIT\b", _blank_strings_and_comments(cypher), re.IGNORECASE):
-        cypher = cypher.rstrip().rstrip(";") + "\nLIMIT 25"
+        # On a line of its own, so a trailing ``//`` comment ends before it.
+        cypher = _without_final_semicolons(cypher).rstrip() + "\nLIMIT 25"
 
     return cypher
 

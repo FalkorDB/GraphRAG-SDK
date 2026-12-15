@@ -199,6 +199,20 @@ class TestSanitizeCypher:
         cypher = "MATCH (d:Document) WHERE d.path = 'a.md' RETURN d.path LIMIT 5"
         assert _sanitize_cypher(cypher) == cypher
 
+    @pytest.mark.parametrize(
+        ("cypher", "expected"),
+        [
+            ("MATCH (n) RETURN n;", "MATCH (n) RETURN n"),
+            ("MATCH (n) RETURN n ; ;\n", "MATCH (n) RETURN n"),
+            ("MATCH (n) RETURN n; // LIMIT requested", "MATCH (n) RETURN n // LIMIT requested"),
+            ("MATCH (n) RETURN n; /* a; */ // b;", "MATCH (n) RETURN n /* a; */ // b;"),
+            ("MATCH (n) RETURN n.`a;`; // x", "MATCH (n) RETURN n.`a;` // x"),
+            ("MATCH (n) RETURN 'a;' // x", "MATCH (n) RETURN 'a;' // x"),
+        ],
+    )
+    def test_a_final_semicolon_goes_before_limit_is_added(self, cypher, expected):
+        assert _sanitize_cypher(cypher) == expected + "\nLIMIT 25"
+
     def test_limit_in_a_string_or_comment_is_no_limit(self):
         cypher = "MATCH (n:Person) WHERE n.note = 'no LIMIT' RETURN n.name // LIMIT"
         assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"

@@ -54,7 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `'(x)'`, and `'path = joy'` as `'joy'`. A property named `path` lost its
   name (`d.path = 'a.md'` became `d.'a.md'`, which fails), and a `LIMIT` in
   a string or comment kept the default `LIMIT 25` from being added. Strings,
-  backticked names and comments are now kept as written.
+  backticked names and comments are now kept as written. A query ending in
+  `;` and a comment (`RETURN n; // done`) got `LIMIT 25` after the `;`, a
+  second statement that fails; the `;` is now dropped first.
 - **`update()` no longer drops entities or relationships when two chunks of a
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
