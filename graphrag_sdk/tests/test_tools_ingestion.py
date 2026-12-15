@@ -1662,6 +1662,23 @@ class TestDocumentFromBytes:
         with pytest.raises(LoaderError, match="not UTF-8"):
             fs.document_from_bytes("bad.txt", b"\xff\xfe bad")
 
+    def test_a_pdf_is_read_within_the_pdf_limits(self, tmp_path, monkeypatch):
+        pytest.importorskip("pypdf")
+        from functools import partial
+
+        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
+
+        _text_pdf(tmp_path / "r.pdf", 3)
+        data = (tmp_path / "r.pdf").read_bytes()
+        assert "page2" in fs.document_from_bytes("r.pdf", data).text
+        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_pages=2))
+        # Refused as over the limit, not reported as a PDF that failed to parse.
+        with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has 3 pages, over max_pages=2\.$"):
+            fs.document_from_bytes("r.pdf", data)
+        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_chars=20))
+        with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has more than max_chars=20 "):
+            fs.document_from_bytes("r.pdf", data)
+
 
 class TestPreviewConfinement:
     @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")

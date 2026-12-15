@@ -19,6 +19,7 @@ from typing import BinaryIO
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.ingestion_planner import match_path
+from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
 from graphrag_sdk.tools.errors import ToolError
 
 #: File types the ingestion tools read (tables have their own path).
@@ -487,6 +488,8 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
 
 
 def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
+    """``data`` parsed as a PDF, within :class:`PdfLoader`'s default page and
+    text limits (:func:`read_pdf_pages`)."""
     try:
         import fitz  # PyMuPDF
     except ImportError:
@@ -494,9 +497,9 @@ def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
     try:
         if fitz is not None:
             with fitz.open(stream=data, filetype="pdf") as doc:
-                pages = [page.get_text(sort=True) for page in doc]
                 count, backend = len(doc), "pymupdf"
-            pages = [t for t in pages if t and t.strip()]
+                pages = read_pdf_pages(doc, count, lambda p: p.get_text(sort=True), name=rel)
+            pages = [t for t in pages if t.strip()]
         else:
             try:
                 from pypdf import PdfReader
@@ -507,9 +510,10 @@ def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
                     "  pip install graphrag-sdk[pdf-fast]  # PyMuPDF, AGPL-3.0"
                 ) from None
             reader = PdfReader(io.BytesIO(data))
-            pages = [t for t in (page.extract_text() for page in reader.pages) if t]
             count, backend = len(reader.pages), "pypdf"
-    except ImportError:
+            texts = read_pdf_pages(reader.pages, count, lambda p: p.extract_text(), name=rel)
+            pages = [t for t in texts if t]
+    except (ImportError, LoaderError):
         raise
     except Exception as exc:
         raise LoaderError(f"Failed to read PDF {rel!r}: {exc}") from exc

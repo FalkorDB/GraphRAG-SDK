@@ -17,6 +17,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node it matched. The query now runs with `GRAPH.RO_QUERY`, so FalkorDB
   refuses any write. The validator also reads strings and comments as
   FalkorDB does, so it rejects these forms and the model is asked again.
+- **A PDF is limited to 10,000 pages and 50,000,000 characters of text**, in
+  `PdfLoader` and in the toolkit's `ingest(files=...)`. A small PDF whose
+  pages all draw one shared content stream extracts to hundreds of times its
+  size (a 79 KB file to 30 million characters), all of it held in memory
+  before any limit applied; `max_file_bytes` bounds only the file. A PDF over
+  a limit now raises `LoaderError`: the page count is checked before any page
+  is read, and reading stops at the page that passes the text limit.
+  `PdfLoader(max_pages=..., max_chars=...)` sets the limits, and `None` lifts
+  one. **Breaking:** a PDF over either limit, which loaded before, is now
+  refused.
 
 ### Fixed
 

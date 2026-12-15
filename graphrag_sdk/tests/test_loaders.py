@@ -3,11 +3,44 @@
 from __future__ import annotations
 
 import logging
+import zlib
 
 import pytest
 
 from graphrag_sdk.core.exceptions import LoaderError
+from graphrag_sdk.ingestion.loaders.pdf_loader import PdfLoader, read_pdf_pages
 from graphrag_sdk.ingestion.loaders.text_loader import TextLoader
+
+
+def _shared_stream_pdf(path, pages: int, lines: int) -> int:
+    """A PDF whose ``pages`` pages all draw one compressed content stream of
+    ``lines`` lines of text: a small file that extracts to far more text.
+    Returns its size in bytes."""
+    line = b"(The quick brown fox jumps over the lazy dog again) '\n"
+    body = zlib.compress(b"BT /F1 6 Tf 10 800 Td 7 TL\n" + line * lines + b"ET", 9)
+    objs = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        4: b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(body) + body + b"\nendstream",
+    }
+    for i in range(pages):
+        objs[5 + i] = (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] "
+            b"/Resources << /Font << /F1 3 0 R >> >> /Contents 4 0 R >>"
+        )
+    kids = b" ".join(b"%d 0 R" % (5 + i) for i in range(pages))
+    objs[2] = b"<< /Type /Pages /Kids [" + kids + b"] /Count %d >>" % pages
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for oid in sorted(objs):
+        offsets[oid] = len(out)
+        out += b"%d 0 obj\n" % oid + objs[oid] + b"\nendobj\n"
+    xref, size = len(out), max(objs) + 1
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    out += b"".join(b"%010d 00000 n \n" % offsets[oid] for oid in range(1, size))
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, xref)
+    path.write_bytes(bytes(out))
+    return len(out)
 
 
 class TestTextLoader:
@@ -188,6 +221,52 @@ class TestPdfLoader:
 
         with pytest.raises(ImportError, match=r"graphrag-sdk\[pdf"):
             await pdf_mod.PdfLoader().load(str(file), ctx)
+
+    async def test_a_small_pdf_that_expands_is_stopped_at_the_limits(
+        self, ctx, tmp_path, pdf_available
+    ):
+        path = tmp_path / "expands.pdf"
+        size = _shared_stream_pdf(path, pages=50, lines=200)
+        doc = await PdfLoader().load(str(path), ctx)
+        assert len(doc.text) > 50 * size  # within the default limits
+        assert doc.document_info.metadata["page_count"] == 50
+        with pytest.raises(LoaderError, match=r"more than max_chars=100,000 .* of 50\)\.$"):
+            await PdfLoader(max_chars=100_000).load(str(path), ctx)
+        with pytest.raises(LoaderError, match=r"has 50 pages, over max_pages=49\.$"):
+            await PdfLoader(max_pages=49).load(str(path), ctx)
+
+
+class TestPdfLimits:
+    def test_too_many_pages_are_refused_before_a_page_is_read(self):
+        read: list[int] = []
+        with pytest.raises(LoaderError, match=r"^PDF 'a.pdf' has 5 pages, over max_pages=4\.$"):
+            read_pdf_pages(range(5), 5, read.append, name="a.pdf", max_pages=4)
+        assert read == []
+
+    def test_reading_stops_at_the_page_that_passes_max_chars(self):
+        read: list[int] = []
+
+        def page(i: int) -> str:
+            read.append(i)
+            return " \n" * 200  # blank text counts too
+
+        with pytest.raises(LoaderError, match=r"max_chars=1,000 .*\(passed on page 3 of 100\)"):
+            read_pdf_pages(range(100), 100, page, name="a.pdf", max_chars=1000)
+        assert read == [0, 1, 2]
+
+    def test_none_lifts_a_limit(self):
+        texts = read_pdf_pages(range(3), 3, str, name="a.pdf", max_pages=None, max_chars=None)
+        assert texts == ["0", "1", "2"]
+        assert read_pdf_pages([1], 1, lambda _: None, name="a.pdf") == [""]
+
+    def test_limits_must_be_positive_whole_numbers(self):
+        for bad in (0, -1, 1.5, True):
+            with pytest.raises(ValueError, match="max_pages"):
+                PdfLoader(max_pages=bad)
+            with pytest.raises(ValueError, match="max_chars"):
+                PdfLoader(max_chars=bad)
+        loader = PdfLoader(max_pages=None, max_chars=None)
+        assert loader.max_pages is None and loader.max_chars is None
 
 
 class TestMarkdownLoader:
