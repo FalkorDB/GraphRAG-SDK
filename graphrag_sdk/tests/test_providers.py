@@ -389,6 +389,16 @@ class TestAbatchInvoke:
         assert all(r.ok for r in results)
         assert peak_concurrent <= 2
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_concurrency", [0, -1])
+    async def test_a_non_positive_max_concurrency_is_rejected(self, max_concurrency):
+        llm = SimpleLLM()
+        with pytest.raises(ValueError, match="max_concurrency must be >= 1"):
+            await llm.abatch_invoke(["a"], max_concurrency=max_concurrency)
+        # The override is validated before the empty-list shortcut.
+        with pytest.raises(ValueError, match="max_concurrency must be >= 1"):
+            await llm.abatch_invoke([], max_concurrency=max_concurrency)
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Helpers for built-in provider tests
