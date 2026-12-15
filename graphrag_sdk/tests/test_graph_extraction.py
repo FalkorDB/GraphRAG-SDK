@@ -1670,6 +1670,114 @@ class TestRelationFailureIsSeparateFromExtractionFailure:
         assert "relationship" in text
 
 
+class TestMalformedFieldIsReportedNotEmpty:
+    """galshubeli on #489: a malformed field is not a valid empty array. The
+    valid siblings are kept, and the chunk is reported incomplete so ``update()``
+    can refuse to replace the live document with a half-extraction."""
+
+    @pytest.mark.parametrize("value", [None, 3, "Alice", {"a": 1}])
+    def test_ner_flags_a_malformed_entities_field(self, value):
+        ents, malformed = LLMExtractor._parse_ner(
+            json.dumps({"entities": value}), ["Person"], "chunk-0"
+        )
+        assert ents == []
+        assert malformed is True
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            json.dumps({"entities": []}),
+            json.dumps({}),
+            json.dumps([]),
+            json.dumps([{"name": "Alice", "type": "Person"}]),
+            "not json",
+        ],
+    )
+    def test_ner_does_not_flag_a_valid_empty_or_unrelated_response(self, content):
+        _, malformed = LLMExtractor._parse_ner(content, ["Person"], "chunk-0")
+        assert malformed is False
+
+    @pytest.mark.parametrize("field", ["entities", "relationships"])
+    @pytest.mark.parametrize("value", [None, 3, "x"])
+    def test_step2_flags_a_malformed_field_and_keeps_the_other(self, field, value):
+        payload = {
+            "entities": [{"name": "Alice", "type": "Person"}],
+            "relationships": [{"source": "Alice", "target": "Bob", "type": "KNOWS"}],
+        }
+        payload[field] = value
+        ents, rels, malformed = GraphExtraction._parse_step2(
+            json.dumps(payload), ["Person"], "chunk-0"
+        )
+        assert malformed is True
+        if field == "entities":
+            assert ents == []
+            assert [(r.source, r.target) for r in rels] == [("Alice", "Bob")]
+        else:
+            assert [e.name for e in ents] == ["Alice"]
+            assert rels == []
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"entities": [], "relationships": []},
+            {"entities": [{"name": "Alice", "type": "Person"}]},
+            {},
+        ],
+    )
+    def test_step2_does_not_flag_a_valid_empty_or_missing_field(self, payload):
+        _, _, malformed = GraphExtraction._parse_step2(json.dumps(payload), ["Person"], "chunk-0")
+        assert malformed is False
+
+    async def test_llm_extractor_raises_on_a_null_entities_field(self):
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        extractor = LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})]))
+        with pytest.raises(ExtractionError, match="malformed entities"):
+            await extractor.extract_entities("Alice.", ["Person"], "chunk-0")
+
+    async def test_null_entities_in_step1_lands_in_failed_chunks(self, ctx):
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_JSON]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == ["chunk-0"]
+        assert result.relation_failed_chunks == []
+
+    async def test_null_relationships_keeps_the_entities_and_reports_the_chunk(self, ctx):
+        step2 = json.dumps(
+            {"entities": [{"name": "Alice", "type": "Person"}], "relationships": None}
+        )
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[step2]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[_STEP1_JSON])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == ["chunk-0"]
+        assert result.failed_chunks == []
+        assert [n.properties["name"] for n in result.nodes] == ["Alice"]
+        assert result.extraction_failed is False
+
+    async def test_a_valid_empty_array_is_not_reported(self, ctx):
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_JSON]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[_STEP1_JSON])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == []
+        assert result.relation_failed_chunks == []
+
+    async def test_malformed_step2_after_a_failed_step1_is_not_double_counted(self, ctx):
+        step2 = json.dumps({"entities": [], "relationships": None})
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[step2]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == ["chunk-0"]
+        assert result.relation_failed_chunks == []
+
+
 class _TruncatingContext(Context):
     """Context whose budget runs out after ``allow`` ``budget_exceeded`` reads,
     so the truncation path can be exercised without wall-clock timing."""

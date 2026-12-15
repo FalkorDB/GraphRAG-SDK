@@ -33,6 +33,7 @@ from graphrag_sdk.core.exceptions import (
     ConfigError,
     DatabaseError,
     DocumentNotFoundError,
+    ExtractionError,
     IngestionError,
     LatencyBudgetExceededError,
     LoaderError,
@@ -4330,6 +4331,13 @@ class GraphRAG:
         the document is promoted without one, so the next ``ingest()`` or
         ``update()`` re-runs and repairs it instead of skipping.
 
+        If extraction itself came back incomplete (a chunk's entity or
+        relationship step failed, or a model response had a malformed
+        ``entities`` / ``relationships`` field), ``update()`` raises
+        ``ExtractionError`` before the cutover: the pending copy is dropped and
+        the live document keeps its chunks and relationship facts, so the same
+        text can be updated again.
+
         State-machine cutover (crash-safe). Columns:
         ``pend`` = pending Document exists;
         ``r2c`` = ``ready_to_commit`` marker on the pending;
@@ -4763,6 +4771,30 @@ class GraphRAG:
             raise
 
         result_metadata = dict(pipeline_result.metadata)
+
+        # An extraction that came back incomplete (a chunk's entity or
+        # relationship step failed, or a response field was malformed) must not
+        # replace the live document: the cutover deletes the old chunks and
+        # their relationship facts, and the new content would be missing part of
+        # them. Nothing is committed yet, so drop the pending copy and leave the
+        # live document as it was; the same text can be updated again.
+        extraction_report = result_metadata.get("extraction") or {}
+        failed_chunks = list(extraction_report.get("failed_chunks") or [])
+        relation_failed_chunks = list(extraction_report.get("relation_failed_chunks") or [])
+        if failed_chunks or relation_failed_chunks:
+            try:
+                await self._graph_store.cleanup_pending_documents(resolved_id)
+            except Exception:
+                logger.debug(
+                    "update: pending cleanup failed after incomplete extraction", exc_info=True
+                )
+            raise ExtractionError(
+                f"update of '{resolved_id}' left the existing document in place: "
+                f"extraction was incomplete for {len(failed_chunks)} chunk(s) "
+                f"(entities) and {len(relation_failed_chunks)} chunk(s) (relationships). "
+                "Update again to retry."
+            )
+
         if cache_wrapper is not None:
             result_metadata["cache_stats"] = {
                 "cached_chunks": cache_wrapper.cached_chunk_count,

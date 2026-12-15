@@ -849,11 +849,14 @@ class GraphData(DataModel):
     - ``chunks_skipped``: chunks never attempted because the latency budget
       ran out first. A truncated run is *not* a healthy short one; this is
       how the caller tells them apart.
-    - ``failed_chunks``: uids whose entity extraction (step 1) raised. These
-      chunks produced no entities of their own.
+    - ``failed_chunks``: uids whose entity extraction (step 1) raised or came
+      back with a malformed ``entities`` field. These chunks produced no
+      entities of their own.
     - ``relation_failed_chunks``: uids whose entity extraction succeeded but
-      whose relationship extraction (step 2) failed. Their entities are in
-      the graph; their edges are not. Disjoint from ``failed_chunks``.
+      whose relationship extraction (step 2) failed or came back with a
+      malformed ``entities`` / ``relationships`` field. Their entities are in
+      the graph, and so are any records from the field that was valid; the
+      missing ones are not. Disjoint from ``failed_chunks``.
 
     Read the lists, not the entity counts: a successful extraction can
     legitimately yield zero entities (``chunks_attempted > 0``,
