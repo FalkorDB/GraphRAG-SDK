@@ -107,6 +107,34 @@ _WRITE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+#: Strings, backticked names and comments, read left to right as FalkorDB
+#: reads them: a backslash escapes a quote, only a newline ends ``//``.
+_CYPHER_TOKENS = re.compile(
+    r"'(?:[^'\\]|\\.)*'"
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|`[^`]*`"
+    r"|//[^\n]*"
+    r"|/\*.*?\*/",
+    re.DOTALL,
+)
+
+
+def _blank_strings_and_comments(cypher: str) -> str:
+    """``cypher`` with each string emptied and each comment made a space.
+
+    A comment becomes a space, as it separates tokens (``SET/**/n.x`` is a
+    ``SET``); a string is emptied so text in it (``'//'``, ``';'``) is not
+    read as a comment, a keyword or a statement break.
+    """
+
+    def blank(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("/"):
+            return " "
+        return token if token.startswith("`") else "''"
+
+    return _CYPHER_TOKENS.sub(blank, cypher)
+
 
 def _labels_from_ontology(ontology: Ontology | None) -> frozenset[str]:
     """Return the entity labels declared in ``ontology``, falling back to the
@@ -486,7 +514,10 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     """Validate generated Cypher for safety and correctness.
 
     Uses an allowlist approach: the query must start with a read-only
-    keyword, and dangerous constructs are explicitly rejected.
+    keyword, and dangerous constructs are explicitly rejected. The checks
+    read the query with its strings emptied and its comments made spaces.
+    They tell the model what to fix on a retry; they are not what keeps a
+    query from writing: :func:`execute_cypher_retrieval` runs it read-only.
 
     When ``ontology`` is provided, label validation uses the labels declared
     in the ontology (plus structural labels); otherwise it falls back to the
@@ -500,9 +531,8 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
         errors.append("Empty Cypher query")
         return errors
 
-    # Normalize: strip comments and trailing semicolons
-    cypher_norm = re.sub(r"//.*?$", "", cypher, flags=re.MULTILINE)
-    cypher_norm = re.sub(r"/\*.*?\*/", "", cypher_norm, flags=re.DOTALL)
+    # Normalize: blank strings and comments, strip trailing semicolons
+    cypher_norm = _blank_strings_and_comments(cypher)
     cypher_norm = re.sub(r";\s*$", "", cypher_norm).strip()
 
     if not cypher_norm:
@@ -746,7 +776,9 @@ async def execute_cypher_retrieval(
 
     Results are intended to go DIRECTLY to the final LLM context
     (as a dedicated "Cypher Query Results" section), NOT through
-    the cosine reranker.
+    the cosine reranker. The generated query runs read-only
+    (``GRAPH.RO_QUERY``), so the database refuses a write whatever the
+    model wrote.
 
     Returns:
         fact_strings: Formatted rows from Cypher execution.
@@ -764,7 +796,9 @@ async def execute_cypher_retrieval(
     try:
         if ctx is not None:
             ctx.ensure_budget("Cypher execution")
-        result = await graph_store.query_raw(cypher)
+        # GRAPH.RO_QUERY: FalkorDB refuses any write the model slipped past
+        # validate_cypher, which is a text check and not the safeguard.
+        result = await graph_store.query_raw(cypher, read_only=True)
     except LatencyBudgetExceededError:
         raise
     except Exception as exc:

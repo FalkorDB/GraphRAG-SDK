@@ -99,6 +99,26 @@ class TestValidateCypher:
         cypher = "// CREATE is not allowed\nMATCH (n:Person) RETURN n.name"
         assert validate_cypher(cypher) == []
 
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n) SET/**/n.name = 'x' RETURN count(n)",
+            "MATCH (n) REMOVE/**/n.name RETURN count(n)",
+            "MATCH (n) DETACH/**/DELETE/**/n RETURN count(n)",
+            # '//' in a string is no comment: FalkorDB runs the SET after it.
+            "MATCH (n) WHERE n.name <> '//' SET n.name = 'x'\nRETURN count(n)",
+            "MATCH (n) WHERE n.name = 'it\\'s //' SET n.name = 'x'\nRETURN count(n)",
+        ],
+    )
+    def test_rejects_writes_hidden_by_comments_or_strings(self, cypher):
+        assert any("Write" in e for e in validate_cypher(cypher))
+
+    def test_text_in_strings_is_not_read_as_cypher(self):
+        cypher = (
+            "MATCH (n:Person) WHERE n.name IN ['a;b', 'CALL x', '/* (m:Spaceship)'] RETURN n.name"
+        )
+        assert validate_cypher(cypher) == []
+
     def test_optional_match_allowed(self):
         cypher = "OPTIONAL MATCH (n:Person)-[:RELATES]-(m) RETURN n.name, m.name"
         assert validate_cypher(cypher) == []
@@ -228,6 +248,25 @@ class TestExecuteCypherRetrieval:
         facts, entities = await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
         assert facts == []
         assert entities == {}
+
+    async def test_generated_query_runs_read_only(self):
+        """FalkorDB, not the text check, refuses a write the model wrote."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import (
+            execute_cypher_retrieval,
+        )
+
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(
+            return_value=LLMResponse(content="```cypher\nMATCH (n:Person) RETURN n.name\n```")
+        )
+        mock_graph = MagicMock()
+        mock_graph.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
+
+        await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
+        assert mock_graph.query_raw.await_args.kwargs == {"read_only": True}
 
     async def test_parses_result_rows(self):
         """Successful execution should parse rows into facts and entities."""

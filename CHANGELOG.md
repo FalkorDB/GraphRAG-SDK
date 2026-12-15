@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Text-to-Cypher runs the generated query read-only.** With
+  `enable_cypher=True`, a question could steer the model into a write that
+  passed validation: a comment between a keyword and what follows it
+  (`SET/**/n.name`), or `//` inside a string, hid the write from the text
+  check, and the query ran as an ordinary write, changing or deleting every
+  node it matched. The query now runs with `GRAPH.RO_QUERY`, so FalkorDB
+  refuses any write. The validator also reads strings and comments as
+  FalkorDB does, so it rejects these forms and the model is asked again.
+
 ### Fixed
 
 - **`update()` no longer drops entities or relationships when two chunks of a
