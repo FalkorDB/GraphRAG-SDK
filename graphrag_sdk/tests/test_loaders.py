@@ -17,7 +17,9 @@ def _shared_stream_pdf(path, pages: int, lines: int) -> int:
     ``lines`` lines of text: a small file that extracts to far more text.
     Returns its size in bytes."""
     line = b"(The quick brown fox jumps over the lazy dog again) '\n"
-    body = zlib.compress(b"BT /F1 6 Tf 10 800 Td 7 TL\n" + line * lines + b"ET", 9)
+    # 3-point text, 4 points apart, from y=830: up to 200 lines stay on the page,
+    # which PyMuPDF requires (it leaves out text drawn off the page).
+    body = zlib.compress(b"BT /F1 3 Tf 10 830 Td 4 TL\n" + line * lines + b"ET", 9)
     objs = {
         1: b"<< /Type /Catalog /Pages 2 0 R >>",
         3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
