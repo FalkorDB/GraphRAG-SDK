@@ -119,6 +119,34 @@ class TestValidateCypher:
         )
         assert validate_cypher(cypher) == []
 
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n) RETURN n, ' SET n.x = 1",
+            'MATCH (n) RETURN n, "x',
+            "MATCH (n) WHERE n.name = 'a\\' RETURN n",
+            "MATCH (n) RETURN n.`a b",
+            "MATCH (n) RETURN n /* note",
+        ],
+    )
+    def test_reports_an_unclosed_string_name_or_comment(self, cypher):
+        assert "Unclosed string, backticked name or /* comment" in validate_cypher(cypher)
+
+    def test_closed_ones_are_not_reported(self):
+        cypher = "MATCH (n) WHERE n.name = 'it\\'s' AND n.p = 'a\\\\' RETURN n.`a b` // '"
+        assert validate_cypher(cypher) == []
+
+    def test_an_unclosed_string_is_read_in_linear_time(self):
+        # Each escaped quote used to be a new start for the string pattern:
+        # 31 KB of them took about 2 s, and 200 KB would take over a minute.
+        import time
+
+        cypher = "WITH '" + "\\'" * 100_000 + " AS v RETURN v"
+        start = time.perf_counter()
+        errors = validate_cypher(cypher)
+        assert time.perf_counter() - start < 1.0
+        assert "Unclosed string, backticked name or /* comment" in errors
+
     def test_optional_match_allowed(self):
         cypher = "OPTIONAL MATCH (n:Person)-[:RELATES]-(m) RETURN n.name, m.name"
         assert validate_cypher(cypher) == []

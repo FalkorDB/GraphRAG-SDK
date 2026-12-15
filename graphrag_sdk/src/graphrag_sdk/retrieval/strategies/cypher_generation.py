@@ -109,15 +109,31 @@ _WRITE_KEYWORDS = re.compile(
 )
 
 #: Strings, backticked names and comments, read left to right as FalkorDB
-#: reads them: a backslash escapes a quote, only a newline ends ``//``.
+#: reads them: a backslash escapes a quote, only a newline ends ``//``. One
+#: left open runs to the end of the query (FalkorDB refuses such a query), so
+#: each is matched once and a malformed query is read in linear time.
 _CYPHER_TOKENS = re.compile(
+    r"'(?:[^'\\]|\\.)*(?:'|\\?\Z)"
+    r'|"(?:[^"\\]|\\.)*(?:"|\\?\Z)'
+    r"|`[^`]*(?:`|\Z)"
+    r"|//[^\n]*"
+    r"|/\*.*?(?:\*/|\Z)",
+    re.DOTALL,
+)
+#: One of those tokens, closed.
+_CLOSED_TOKEN = re.compile(
     r"'(?:[^'\\]|\\.)*'"
     r'|"(?:[^"\\]|\\.)*"'
     r"|`[^`]*`"
-    r"|//[^\n]*"
-    r"|/\*.*?\*/",
+    r"|//.*"
+    r"|/\*.*\*/",
     re.DOTALL,
 )
+
+
+def _left_open(cypher: str) -> bool:
+    """Whether a string, backticked name or ``/*`` comment is never closed."""
+    return any(not _CLOSED_TOKEN.fullmatch(m.group(0)) for m in _CYPHER_TOKENS.finditer(cypher))
 
 
 def _blank_strings_and_comments(cypher: str) -> str:
@@ -559,6 +575,10 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     if not cypher_norm:
         errors.append("Cypher query is empty after removing comments")
         return errors
+
+    # An unclosed one runs to the end of the query, and FalkorDB refuses it.
+    if _left_open(cypher):
+        errors.append("Unclosed string, backticked name or /* comment")
 
     # Allowlist: must start with a read-only keyword
     if not re.match(r"^(MATCH|OPTIONAL\s+MATCH|UNWIND|WITH)\b", cypher_norm, re.IGNORECASE):
