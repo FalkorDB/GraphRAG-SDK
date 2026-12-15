@@ -2,8 +2,8 @@
 # The ingestion tools read only files below one root the server operator
 # chose. Paths from the agent are relative; absolute paths, ".." and symlinks
 # that leave the root are refused, and hidden files and folders are skipped.
-# That a file is read from under the root even if the folder changes during
-# the read is guaranteed on POSIX only (see open_confined).
+# A file is read from under the root even if the folder changes during the
+# read (see open_confined).
 
 from __future__ import annotations
 
@@ -388,14 +388,16 @@ def open_confined(
     ``rel`` must be canonical (see :func:`canonical_file`).
 
     Without ``dir_fd`` support (Windows) the path is resolved, checked to be
-    under the root and then reopened by name, so a symlink or junction
-    swapped in between the check and the open is followed: there, the
-    guarantee that nothing outside the root is read does not hold against a
-    folder changed during the read. Blocking: call it from a worker thread.
+    under the root and opened by name, which follows a symlink or junction
+    swapped in meanwhile. So the open file's own path, as the system names
+    it now (:func:`_opened_path`), must then be the path that was checked;
+    a file opened through a swapped link is refused. Blocking: call it from
+    a worker thread.
     """
     pure = PurePosixPath(rel)
     if pure.is_absolute() or not pure.parts or ".." in pure.parts:
         raise _gone(rel)
+    real: Path | None = None  # the path opened by name, without dir_fd
     try:
         if _FD_WALK:
             folder = _open_root(root, root_id)
@@ -415,6 +417,8 @@ def open_confined(
     except OSError as exc:
         raise _open_failed(rel, exc) from None
     try:
+        if real is not None and not _opened_as(fd, real):
+            raise _gone(rel)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise _gone(rel)
@@ -424,6 +428,53 @@ def open_confined(
     except BaseException:
         os.close(fd)
         raise
+
+
+def _opened_as(fd: int, checked: Path) -> bool:
+    """Whether the open file ``fd`` is the file at ``checked`` by its own path
+    now. Fails closed when the path cannot be read; ``True`` where the system
+    gives no path (a platform without ``dir_fd`` other than Windows)."""
+    try:
+        opened = _opened_path(fd)
+    except OSError:
+        return False
+    return opened is None or opened == Path(_strip_extended_prefix(str(checked)))
+
+
+def _opened_path(fd: int) -> Path | None:  # pragma: no cover - Windows only
+    """The path of the open file ``fd`` as Windows names it now (junctions and
+    symlinks resolved, case as stored), from ``GetFinalPathNameByHandleW``,
+    as ``Path.resolve`` spells it; ``None`` on any other system."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    final_path.restype = wintypes.DWORD
+    handle = msvcrt.get_osfhandle(fd)
+    size = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS (0), as Path.resolve asks.
+        length = final_path(handle, buf, size, 0)
+        if not length:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            return Path(_strip_extended_prefix(buf.value))
+        size = length  # too small: the size needed, the closing null included
+
+
+def _strip_extended_prefix(path: str) -> str:
+    r"""``path`` without Windows' extended-length prefix: ``\\?\C:\x`` as
+    ``C:\x``, ``\\?\UNC\server\share`` as ``\\server\share``."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\" + path[7:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
 
 
 def _too_large(rel: str, size: int, max_bytes: int) -> ToolError:
