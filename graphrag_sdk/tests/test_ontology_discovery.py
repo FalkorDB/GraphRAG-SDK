@@ -1594,6 +1594,13 @@ class TestDBpediaCatalog:
         # No entry in the SPARQL fixture → empty bindings → empty list.
         assert catalog.link_entity("Someone Not In KB") == []
 
+    def test_a_caller_cannot_mutate_the_cached_types(self, catalog) -> None:
+        """Clearing the returned list must not empty the cache with it."""
+        first = catalog.link_entity("Albert Einstein")
+        first.clear()
+
+        assert catalog.link_entity("Albert Einstein") == ["Person", "Scientist"]
+
     def test_link_entity_results_are_cached(self, tmp_path) -> None:
         """A second link_entity call for the same name hits the in-memory
         cache and does not re-issue the SPARQL query."""
