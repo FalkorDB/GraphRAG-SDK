@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -134,6 +135,19 @@ def _blank_strings_and_comments(cypher: str) -> str:
         return token if token.startswith("`") else "''"
 
     return _CYPHER_TOKENS.sub(blank, cypher)
+
+
+def _outside_strings_and_comments(cypher: str, rewrite: Callable[[str], str]) -> str:
+    """``cypher`` with ``rewrite`` applied to the text between its strings,
+    backticked names and comments, which are kept as written."""
+    parts: list[str] = []
+    end = 0
+    for match in _CYPHER_TOKENS.finditer(cypher):
+        parts.append(rewrite(cypher[end : match.start()]))
+        parts.append(match.group(0))
+        end = match.end()
+    parts.append(rewrite(cypher[end:]))
+    return "".join(parts)
 
 
 def _labels_from_ontology(ontology: Ontology | None) -> frozenset[str]:
@@ -460,20 +474,27 @@ def extract_cypher(text: str) -> str:
 def _sanitize_cypher(cypher: str) -> str:
     """Fix common LLM-generated Cypher issues before execution.
 
-    Catches patterns that would cause FalkorDB runtime errors.
+    Catches patterns that would cause FalkorDB runtime errors. Strings,
+    backticked names and comments are kept as written, so a value such as
+    ``'shortestPath('`` is searched for as given.
     """
-    # Remove shortestPath / allShortestPaths wrappers
-    cypher = re.sub(
-        r"\b(allShortestPaths|shortestPath)\s*\(",
-        "(",
-        cypher,
-        flags=re.IGNORECASE,
-    )
-    # Remove path variable assignments: "path = MATCH" -> "MATCH"
-    cypher = re.sub(r"\bpath\s*=\s*", "", cypher, flags=re.IGNORECASE)
 
-    # Add LIMIT if missing (prevent runaway scans)
-    if not re.search(r"\bLIMIT\b", cypher, re.IGNORECASE):
+    def rewrite(code: str) -> str:
+        # Remove shortestPath / allShortestPaths wrappers
+        code = re.sub(
+            r"\b(allShortestPaths|shortestPath)\s*\(",
+            "(",
+            code,
+            flags=re.IGNORECASE,
+        )
+        # Remove path variable assignments: "MATCH path = (a)" -> "MATCH (a)";
+        # a property of that name (n.path = 'x') is kept.
+        return re.sub(r"(?<!\.)\bpath\s*=\s*", "", code, flags=re.IGNORECASE)
+
+    cypher = _outside_strings_and_comments(cypher, rewrite)
+
+    # Add LIMIT if missing (prevent runaway scans); one in a string is no LIMIT.
+    if not re.search(r"\bLIMIT\b", _blank_strings_and_comments(cypher), re.IGNORECASE):
         cypher = cypher.rstrip().rstrip(";") + "\nLIMIT 25"
 
     return cypher

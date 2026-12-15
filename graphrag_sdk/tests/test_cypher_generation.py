@@ -160,6 +160,21 @@ class TestSanitizeCypher:
         result = _sanitize_cypher(cypher)
         assert "path =" not in result and "path=" not in result
 
+    def test_strings_and_comments_are_kept_as_written(self):
+        cypher = (
+            "MATCH (n:Person) WHERE n.name = 'CALL shortestPath(' "
+            'AND n.motto = "path = joy" RETURN n.name // shortestPath('
+        )
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
+
+    def test_a_property_named_path_is_kept(self):
+        cypher = "MATCH (d:Document) WHERE d.path = 'a.md' RETURN d.path LIMIT 5"
+        assert _sanitize_cypher(cypher) == cypher
+
+    def test_limit_in_a_string_or_comment_is_no_limit(self):
+        cypher = "MATCH (n:Person) WHERE n.note = 'no LIMIT' RETURN n.name // LIMIT"
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
+
 
 # ── execute_cypher_retrieval ──────────────────────────────────────
 
@@ -267,6 +282,19 @@ class TestExecuteCypherRetrieval:
 
         await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
         assert mock_graph.query_raw.await_args.kwargs == {"read_only": True}
+
+    async def test_a_generated_query_keeps_its_string_values(self):
+        """A value that looks like Cypher is searched for as the model wrote it."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import generate_cypher
+
+        cypher = "MATCH (n:Person) WHERE n.name = 'CALL shortestPath(' RETURN n.name"
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(return_value=LLMResponse(content=f"```cypher\n{cypher}\n```"))
+
+        assert await generate_cypher(mock_llm, "q") == cypher + "\nLIMIT 25"
 
     async def test_parses_result_rows(self):
         """Successful execution should parse rows into facts and entities."""
