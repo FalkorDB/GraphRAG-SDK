@@ -27,6 +27,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PdfLoader(max_pages=..., max_chars=...)` sets the limits, and `None` lifts
   one. **Breaking:** a PDF over either limit, which loaded before, is now
   refused.
+- **The MCP server can serve HTTPS, and warns when it serves plain HTTP off
+  localhost.** Off localhost the bearer token is the only credential, and
+  the SSE server only spoke plain HTTP, so anyone on the network path could
+  read the token and replay it, with every tool served (the write tools
+  unless `--read-only`). `--ssl-certfile` / `--ssl-keyfile` (or
+  `GRAPHRAG_MCP_SSL_CERTFILE` / `GRAPHRAG_MCP_SSL_KEYFILE`, or `ssl_certfile=`
+  / `ssl_keyfile=` to `run("sse", ...)`) now serve HTTPS. Serving plain HTTP
+  off localhost still works, for a TLS-terminating proxy in front, but logs
+  a warning. A key file without a certificate, or a path that is not a
+  file, stops the server before it starts.
 - **On Windows, a file reached through a junction swapped in while it was
   opened is refused.** Without `dir_fd`, the toolkit checks a file's path is
   under `files_root` and then opens it by name, which follows a symlink or

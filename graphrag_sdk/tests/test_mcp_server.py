@@ -27,6 +27,7 @@ from graphrag_sdk.mcp.server import (
     TEXT_INGEST_GUIDE,
     bearer_token_guard,
     check_sse_binding,
+    check_sse_tls,
     redact,
 )
 from graphrag_sdk.tools import TOOL_NAMES, ToolError
@@ -649,6 +650,69 @@ class TestAuth:
         with pytest.raises(ValueError, match="without an auth token"):
             check_sse_binding("0.0.0.0", None)
 
+    def test_sse_tls_rules(self, tmp_path):
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("cert")
+        key.write_text("key")
+        check_sse_tls(None, None)
+        check_sse_tls(str(cert), str(key))
+        check_sse_tls(str(cert), None)  # a certificate file that holds its key
+        with pytest.raises(ValueError, match="without its certificate"):
+            check_sse_tls(None, str(key))
+        with pytest.raises(ValueError, match=r"--ssl-keyfile '.*missing.pem' is not a file"):
+            check_sse_tls(str(cert), str(tmp_path / "missing.pem"))
+
+
+class TestSSETransport:
+    """``_run_sse`` hands uvicorn the TLS files, and warns of plain HTTP off localhost."""
+
+    @pytest.fixture
+    def configs(self, server: GraphRAGMCPServer, monkeypatch) -> list[dict[str, Any]]:
+        import sys
+
+        seen: list[dict[str, Any]] = []
+
+        class Server:
+            def __init__(self, config: Any) -> None:
+                pass
+
+            async def serve(self) -> None:
+                pass
+
+        uvicorn = SimpleNamespace(Config=lambda app, **kw: seen.append(kw), Server=Server)
+        monkeypatch.setitem(sys.modules, "uvicorn", uvicorn)
+        monkeypatch.setattr(server, "_sse_app", lambda *a, **kw: "app")
+        return seen
+
+    @pytest.fixture
+    def tls(self, tmp_path) -> dict[str, str]:
+        (tmp_path / "cert.pem").write_text("cert")
+        (tmp_path / "key.pem").write_text("key")
+        return {
+            "ssl_certfile": str(tmp_path / "cert.pem"),
+            "ssl_keyfile": str(tmp_path / "key.pem"),
+        }
+
+    async def test_plain_http_off_localhost_warns(self, server, configs, caplog):
+        await server._run_sse(None, None, host="0.0.0.0", port=9000)
+        assert configs[0]["ssl_certfile"] is None and configs[0]["ssl_keyfile"] is None
+        assert "plain HTTP on '0.0.0.0'" in caplog.text
+        assert "--ssl-certfile" in caplog.text
+
+    async def test_https_off_localhost_does_not_warn(self, server, configs, tls, caplog):
+        await server._run_sse(None, None, host="0.0.0.0", port=9000, **tls)
+        assert configs == [{"host": "0.0.0.0", "port": 9000, "log_level": "info", **tls}]
+        assert "plain HTTP" not in caplog.text
+
+    async def test_plain_http_on_localhost_does_not_warn(self, server, configs, caplog):
+        await server._run_sse(None, None, host="127.0.0.1", port=9000)
+        assert configs and "plain HTTP" not in caplog.text
+
+    async def test_a_key_without_its_certificate_is_refused(self, server, configs, tls):
+        with pytest.raises(ValueError, match="without its certificate"):
+            await server._run_sse(None, None, host="0.0.0.0", ssl_keyfile=tls["ssl_keyfile"])
+        assert configs == []
+
 
 class TestCLI:
     def test_build_rag_uses_the_right_constructor_arguments(self, monkeypatch):
@@ -770,6 +834,60 @@ class TestCLI:
         monkeypatch.setattr(cli.asyncio, "run", fake_run)
         cli.main()
         assert seen["read_only"] is expected
+
+    @pytest.mark.parametrize("from_env", [False, True])
+    def test_tls_files_reach_the_sse_server(self, monkeypatch, tmp_path, from_env):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("cert")
+        key.write_text("key")
+        seen: dict[str, Any] = {}
+
+        class FakeServer:
+            def __init__(self, rag: Any, **_: Any) -> None:
+                pass
+
+            async def run(self, transport: str, **kwargs: Any) -> None:
+                seen.update(kwargs, transport=transport)
+
+        class FakeRAG:
+            async def __aenter__(self) -> FakeRAG:
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                pass
+
+        argv = ["--transport", "sse", "--host", "0.0.0.0", "--token", "t"]
+        if from_env:
+            monkeypatch.setenv("GRAPHRAG_MCP_SSL_CERTFILE", str(cert))
+            monkeypatch.setenv("GRAPHRAG_MCP_SSL_KEYFILE", str(key))
+        else:
+            argv += ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)]
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", FakeRAG)
+        monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
+        cli.main()
+        assert seen == {
+            "transport": "sse",
+            "host": "0.0.0.0",
+            "port": 8080,
+            "ssl_certfile": str(cert),
+            "ssl_keyfile": str(key),
+        }
+
+    def test_a_tls_key_without_its_certificate_stops_before_serving(self, monkeypatch, tmp_path):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        (tmp_path / "key.pem").write_text("key")
+        monkeypatch.delenv("GRAPHRAG_MCP_SSL_CERTFILE", raising=False)
+        monkeypatch.setattr(
+            "sys.argv",
+            ["graphrag-mcp", "--transport", "sse", "--ssl-keyfile", str(tmp_path / "key.pem")],
+        )
+        monkeypatch.setattr(cli, "_build_rag", lambda: pytest.fail("built the graph"))
+        with pytest.raises(SystemExit, match="without its certificate"):
+            cli.main()
 
 
 class TestSSESecurity:

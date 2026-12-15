@@ -723,7 +723,14 @@ class GraphRAGMCPServer:
         return server
 
     async def run(self, transport: Transport = "stdio", **kwargs: Any) -> None:
-        """Run the server over the given transport until the client disconnects."""
+        """Run the server over the given transport until the client disconnects.
+
+        For ``"sse"`` the keyword arguments are ``host``, ``port``, and
+        ``ssl_certfile`` / ``ssl_keyfile`` to serve HTTPS (the key file may be
+        left out when the certificate file holds the key). Off localhost the
+        bearer token is the only credential, so serving plain HTTP there logs
+        a warning: anyone on the network path could read and replay it.
+        """
         _require_mcp()
         server = self._build_server()
         init_options = server.create_initialization_options()
@@ -745,11 +752,23 @@ class GraphRAGMCPServer:
         *,
         host: str = "127.0.0.1",
         port: int = 8080,
-    ) -> None:  # pragma: no cover - network server
+        ssl_certfile: str | None = None,
+        ssl_keyfile: str | None = None,
+    ) -> None:
         import uvicorn  # type: ignore
 
         app = self._sse_app(server, init_options, host=host, port=port)
-        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        check_sse_tls(ssl_certfile, ssl_keyfile)
+        if host not in _LOOPBACK_HOSTS and not ssl_certfile:
+            logger.warning(_PLAINTEXT_WARNING, host)
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level="info",
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+        )
         await uvicorn.Server(config).serve()
 
     def _sse_app(self, server: Any, init_options: Any, *, host: str, port: int) -> Any:
@@ -844,6 +863,27 @@ def check_sse_binding(host: str, auth_token: str | None) -> None:
             f"Refusing to serve MCP over SSE on {host!r} without an auth token. "
             "Set GRAPHRAG_MCP_TOKEN (or pass --token / auth_token=), or bind 127.0.0.1."
         )
+
+
+_PLAINTEXT_WARNING = (
+    "Serving MCP over plain HTTP on %r: the bearer token crosses the network "
+    "unencrypted, and anyone who reads it can replay it until it is changed. Serve "
+    "HTTPS with --ssl-certfile and --ssl-keyfile (ssl_certfile= / ssl_keyfile=), or "
+    "put a TLS-terminating proxy in front."
+)
+
+
+def check_sse_tls(ssl_certfile: str | None, ssl_keyfile: str | None) -> None:
+    """Refuse TLS settings that cannot serve HTTPS: a key file without a
+    certificate file, or a path that is not a file."""
+    if ssl_keyfile and not ssl_certfile:
+        raise ValueError(
+            "An SSL key file was given without its certificate: "
+            "pass --ssl-certfile (ssl_certfile=) too."
+        )
+    for flag, path in (("--ssl-certfile", ssl_certfile), ("--ssl-keyfile", ssl_keyfile)):
+        if path and not os.path.isfile(path):
+            raise ValueError(f"{flag} {path!r} is not a file.")
 
 
 def sse_security_kwargs(host: str, port: int) -> dict[str, Any]:

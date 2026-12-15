@@ -1,14 +1,15 @@
 # GraphRAG SDK — MCP server CLI
 # Usage:
 #   python -m graphrag_sdk.mcp --transport stdio --files-root ./docs
-#   GRAPHRAG_MCP_TOKEN=... python -m graphrag_sdk.mcp --transport sse --host 0.0.0.0
+#   GRAPHRAG_MCP_TOKEN=... python -m graphrag_sdk.mcp --transport sse --host 0.0.0.0 \
+#       --ssl-certfile cert.pem --ssl-keyfile key.pem
 #
 # Connection and model are read from environment variables / CLI flags so
 # the server can be launched by an MCP client without code:
 #   FALKOR_HOST / FALKOR_PORT / FALKOR_USERNAME / FALKOR_PASSWORD, GRAPHRAG_GRAPH,
 #   GRAPHRAG_MODEL, GRAPHRAG_EMBED_MODEL, GRAPHRAG_EMBED_DIM,
 #   GRAPHRAG_EMBED_SEND_DIMENSIONS, GRAPHRAG_MCP_TOKEN, GRAPHRAG_MCP_READ_ONLY,
-#   GRAPHRAG_MCP_FILES_ROOT.
+#   GRAPHRAG_MCP_FILES_ROOT, GRAPHRAG_MCP_SSL_CERTFILE, GRAPHRAG_MCP_SSL_KEYFILE.
 
 from __future__ import annotations
 
@@ -89,6 +90,23 @@ def main() -> None:
         help="SSE bearer token (default: $GRAPHRAG_MCP_TOKEN). Required off localhost.",
     )
     parser.add_argument(
+        "--ssl-certfile",
+        default=os.getenv("GRAPHRAG_MCP_SSL_CERTFILE") or None,
+        help=(
+            "SSE: serve HTTPS with this PEM certificate (default: "
+            "$GRAPHRAG_MCP_SSL_CERTFILE). Off localhost, plain HTTP sends the "
+            "bearer token unencrypted."
+        ),
+    )
+    parser.add_argument(
+        "--ssl-keyfile",
+        default=os.getenv("GRAPHRAG_MCP_SSL_KEYFILE") or None,
+        help=(
+            "SSE: the certificate's PEM private key (default: "
+            "$GRAPHRAG_MCP_SSL_KEYFILE); not needed when the certificate file holds it."
+        ),
+    )
+    parser.add_argument(
         "--read-only",
         action=argparse.BooleanOptionalAction,
         default=_env_flag("GRAPHRAG_MCP_READ_ONLY"),
@@ -125,10 +143,11 @@ def main() -> None:
         ) from exc
 
     if args.transport == "sse":
-        from graphrag_sdk.mcp.server import check_sse_binding
+        from graphrag_sdk.mcp.server import check_sse_binding, check_sse_tls
 
         try:
             check_sse_binding(args.host, args.token)
+            check_sse_tls(args.ssl_certfile, args.ssl_keyfile)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
 
@@ -151,7 +170,13 @@ def main() -> None:
     async def _serve() -> None:
         async with rag:  # type: ignore[attr-defined]
             if args.transport == "sse":
-                await server.run("sse", host=args.host, port=args.port)
+                await server.run(
+                    "sse",
+                    host=args.host,
+                    port=args.port,
+                    ssl_certfile=args.ssl_certfile,
+                    ssl_keyfile=args.ssl_keyfile,
+                )
             else:
                 await server.run("stdio")
 
