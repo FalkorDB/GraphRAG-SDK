@@ -387,17 +387,18 @@ def open_confined(
     cannot block) within ``max_bytes``. The caller reads that same open file.
     ``rel`` must be canonical (see :func:`canonical_file`).
 
-    Without ``dir_fd`` support (Windows) the path is resolved, checked to be
-    under the root and opened by name, which follows a symlink or junction
-    swapped in meanwhile. So the open file's own path, as the system names
-    it now (:func:`_opened_path`), must then be the path that was checked;
-    a file opened through a swapped link is refused. Blocking: call it from
-    a worker thread.
+    Without ``dir_fd`` support (Windows) the path is checked to be under the
+    root and opened by name, which follows a symlink or junction swapped in
+    since ``rel`` was validated. So the open file's own path, as the system
+    names it now (:func:`_opened_path`), must then be ``root / rel`` itself:
+    a file reached through any link is refused, even one to a file under the
+    root (a hidden one, say), just as ``O_NOFOLLOW`` refuses it on POSIX.
+    Blocking: call it from a worker thread.
     """
     pure = PurePosixPath(rel)
     if pure.is_absolute() or not pure.parts or ".." in pure.parts:
         raise _gone(rel)
-    real: Path | None = None  # the path opened by name, without dir_fd
+    by_name: Path | None = None  # the path opened by name, without dir_fd
     try:
         if _FD_WALK:
             folder = _open_root(root, root_id)
@@ -409,15 +410,15 @@ def open_confined(
                 fd = os.open(pure.parts[-1], os.O_RDONLY | _NOFOLLOW | _NONBLOCK, dir_fd=folder)
             finally:
                 os.close(folder)
-        else:  # no dir_fd (Windows): check the resolved path, then open it
-            real = (root / rel).resolve()
-            if not _inside(root, real):
+        else:  # no dir_fd (Windows): check the path, open it, then check the file
+            by_name = root / rel
+            if not _inside(root, by_name):
                 raise _gone(rel)
-            fd = os.open(real, os.O_RDONLY | _BINARY | _NONBLOCK)
+            fd = os.open(by_name, os.O_RDONLY | _BINARY | _NONBLOCK)
     except OSError as exc:
         raise _open_failed(rel, exc) from None
     try:
-        if real is not None and not _opened_as(fd, real):
+        if by_name is not None and not _opened_as(fd, by_name):
             raise _gone(rel)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
@@ -447,13 +448,13 @@ def _opened_path(fd: int) -> Path | None:  # pragma: no cover - Windows only
     as ``Path.resolve`` spells it; ``None`` on any other system."""
     if os.name != "nt":
         return None
-    import ctypes
+    import ctypes.wintypes
     import msvcrt
-    from ctypes import wintypes
 
+    win = ctypes.wintypes
     final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
-    final_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
-    final_path.restype = wintypes.DWORD
+    final_path.argtypes = (win.HANDLE, win.LPWSTR, win.DWORD, win.DWORD)
+    final_path.restype = win.DWORD
     handle = msvcrt.get_osfhandle(fd)
     size = 512
     while True:

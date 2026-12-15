@@ -1734,6 +1734,14 @@ class TestOpenConfinedWithoutDirFd:
         with pytest.raises(ToolError, match="no longer a file under the files root"):
             fs.read_confined(root, "notes/b.md")
 
+    def test_a_link_swapped_in_before_the_open_is_refused(self, root):
+        # Swapped after canonical_file() validated the path, before the open:
+        # resolving the path now leads to the hidden file, under the root.
+        (root / "notes" / "b.md").unlink()
+        (root / "notes" / "b.md").symlink_to(root / ".secret.md")
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
     def test_an_unreadable_open_path_is_refused(self, root, monkeypatch):
         def fail(fd):
             raise OSError("no path")
@@ -1757,13 +1765,19 @@ def test_the_extended_length_prefix_is_dropped(path, expected):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="GetFinalPathNameByHandleW is Windows-only")
-def test_the_opened_path_is_spelled_as_resolve_spells_it(tmp_path):
-    (tmp_path / "a.md").write_text("x")
-    fd = os.open(tmp_path / "a.md", os.O_RDONLY)
+def test_the_opened_path_is_spelled_as_the_validated_path(tmp_path):
+    # open_confined requires the opened file's path to be root / rel exactly,
+    # with root from resolve_root and rel from canonical_file.
+    root = fs.resolve_root(tmp_path)
+    (root / "Notes").mkdir()
+    (root / "Notes" / "A.md").write_text("x")
+    rel = fs.canonical_file(root, "notes/a.md")
+    fd = os.open(root / rel, os.O_RDONLY)
     try:
-        assert fs._opened_path(fd) == (tmp_path / "a.md").resolve()
+        assert fs._opened_path(fd) == root / rel
     finally:
         os.close(fd)
+    assert fs.read_confined(root, rel) == b"x"
 
 
 class TestDocumentFromBytes:

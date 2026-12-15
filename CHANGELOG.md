@@ -41,9 +41,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opened is refused.** Without `dir_fd`, the toolkit checks a file's path is
   under `files_root` and then opens it by name, which follows a symlink or
   junction swapped in between, so a file outside the root could be
-  previewed or ingested. The open file's own path, from
-  `GetFinalPathNameByHandleW`, must now be the path that was checked. POSIX
-  already opened each folder without following links and is unchanged.
+  previewed or ingested, or a hidden one inside it. The open file's own
+  path, from `GetFinalPathNameByHandleW`, must now be the path that was
+  validated, so a file reached through any link is refused. POSIX already
+  opened each folder without following links and is unchanged.
 
 ### Fixed
 
