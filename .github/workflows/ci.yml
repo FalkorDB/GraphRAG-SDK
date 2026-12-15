@@ -70,6 +70,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
+      # The pinned C version, whatever the event: Auryn records coverage on
+      # the engine and version pull requests are tested on.
+      pinned_c: ${{ steps.pinned.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test the version resolver
@@ -93,6 +96,11 @@ jobs:
           else
             python3 .github/scripts/falkordb_versions.py >> "$GITHUB_OUTPUT"
           fi
+      - name: Pinned C version (Auryn's coverage)
+        id: pinned
+        run: |
+          python3 .github/scripts/falkordb_versions.py | sed -n 's/^matrix=//p' \
+            | jq -r '"version=" + (.[] | select(.engine == "C") | .version)' >> "$GITHUB_OUTPUT"
 
   # Test-impact analysis with Auryn (FalkorDB/auryn-test-impact): a pull request's
   # integration jobs run only the tests that execute the code it changes.
@@ -148,14 +156,17 @@ jobs:
     runs-on: ubuntu-latest
     # The whole suite under coverage, integration tests included: ~7 minutes.
     timeout-minutes: 45
+    # One recording at a time, in push order: an older run finishing last
+    # would replace the newer graph in the cache.
+    concurrency:
+      group: auryn-record-coverage
+      cancel-in-progress: false
     permissions:
       contents: read
       actions: write   # to replace the graph's cache entry, not pile them up
     services:
       falkordb:
-        # The first entry is the C engine (the pinned one, or the newest on the
-        # nightly run).
-        image: falkordb/falkordb:${{ fromJSON(needs.falkordb-versions.outputs.matrix)[0].version }}
+        image: falkordb/falkordb:${{ needs.falkordb-versions.outputs.pinned_c }}
         ports:
           - 6379:6379
         options: >-
