@@ -285,12 +285,11 @@ jobs:
         # (the structured-ingestion, backfill, cached-extraction and
         # ontology-evolution suites) runs here against the live service. The
         # unit job skips them, so this is the only place they run at all.
-        # On a pull request, the C engine runs only the tests Auryn selected
-        # (select-tests): the whole suite when it could not tell, or when it
-        # failed. Rust runs the whole suite: the coverage is recorded on C, and
-        # the SDK takes some different paths on each engine.
+        # On a pull request, both engines run the same tests: the ones Auryn
+        # selected (select-tests), or the whole suite when it could not tell,
+        # or when it failed.
         env:
-          RUN_ALL: ${{ github.event_name != 'pull_request' || matrix.engine != 'C' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
+          RUN_ALL: ${{ github.event_name != 'pull_request' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
           SELECTED: ${{ needs.select-tests.outputs.tests }}
         run: |
           if [ "$RUN_ALL" = true ]; then
