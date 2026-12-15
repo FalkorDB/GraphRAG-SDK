@@ -19,7 +19,9 @@ logger = logging.getLogger(__name__)
 MAX_PDF_PAGES = 10_000
 #: Most characters of text a PDF may yield. Reading stops at the page that
 #: passes it, so a small file whose pages expand to far more text (many pages
-#: drawing one shared content stream, say) is refused before it fills memory.
+#: drawing one shared content stream, say) is refused before that text piles
+#: up. It bounds the text kept, not the memory to extract one page: a page's
+#: text is read whole before it is counted.
 MAX_PDF_CHARS = 50_000_000
 
 
@@ -81,8 +83,10 @@ class PdfLoader(LoaderStrategy):
             is refused with :class:`LoaderError` before a page is read.
         max_chars: Most characters of text a PDF may yield (default
             50,000,000); reading stops with :class:`LoaderError` at the page
-            that passes it, so a small file that expands to far more text
-            cannot fill memory. ``None`` lifts either limit.
+            that passes it, so the text of a small file that expands to far
+            more cannot pile up. One page's text is read whole before it is
+            counted, so this bounds the text kept, not the memory to extract
+            one page. ``None`` lifts either limit.
     """
 
     max_pages: int | None = MAX_PDF_PAGES
