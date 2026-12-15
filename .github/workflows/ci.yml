@@ -122,17 +122,23 @@ jobs:
         with:
           auryn-version: 1.3.0
       - id: list
-        # The ids as a JSON array: an id can hold spaces (a parameter case).
+        # The ids as a JSON array, a parametrized test once by its function
+        # (pytest then runs all its cases): some cases' ids are kilobytes long.
+        # A list still over 64 KB runs the whole suite instead: the integration
+        # job gets it through an environment variable (Linux: 128 KiB at most).
         env:
           OK: ${{ steps.auryn.outcome == 'success' }}
           ALL: ${{ steps.auryn.outputs.run-all }}
           FILE: ${{ steps.auryn.outputs.tests-file }}
         run: |
-          if [ "$OK" != true ] || [ "$ALL" = true ]; then
+          tests=[]
+          if [ "$OK" = true ] && [ "$ALL" != true ]; then
+            tests=$(sed 's/\[.*$//' "$FILE" | sort -u | jq -R . | jq -s -c .)
+          fi
+          if [ "$OK" != true ] || [ "$ALL" = true ] || [ "${#tests}" -gt 65536 ]; then
             echo "run-all=true" >> "$GITHUB_OUTPUT"; echo "tests=[]" >> "$GITHUB_OUTPUT"
           else
-            echo "run-all=false" >> "$GITHUB_OUTPUT"
-            echo "tests=$(jq -R . "$FILE" | jq -s -c .)" >> "$GITHUB_OUTPUT"
+            echo "run-all=false" >> "$GITHUB_OUTPUT"; echo "tests=$tests" >> "$GITHUB_OUTPUT"
           fi
 
   record-coverage:
@@ -263,10 +269,12 @@ jobs:
         # (the structured-ingestion, backfill, cached-extraction and
         # ontology-evolution suites) runs here against the live service. The
         # unit job skips them, so this is the only place they run at all.
-        # On a pull request, only the tests Auryn selected (select-tests): the
-        # whole suite when it could not tell, or when it failed.
+        # On a pull request, the C engine runs only the tests Auryn selected
+        # (select-tests): the whole suite when it could not tell, or when it
+        # failed. Rust runs the whole suite: the coverage is recorded on C, and
+        # the SDK takes some different paths on each engine.
         env:
-          RUN_ALL: ${{ github.event_name != 'pull_request' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
+          RUN_ALL: ${{ github.event_name != 'pull_request' || matrix.engine != 'C' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
           SELECTED: ${{ needs.select-tests.outputs.tests }}
         run: |
           if [ "$RUN_ALL" = true ]; then
