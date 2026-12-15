@@ -110,7 +110,9 @@ jobs:
   # request. Pushes, the nightly run and manual runs still run the whole suite.
   select-tests:
     name: Select tests (Auryn)
-    if: github.event_name == 'pull_request'
+    # Coverage is recorded on main: a pull request into staging runs the
+    # whole suite.
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     # Reads the graph and the diff; runs no test, so needs no server and no
     # install of the SDK.
