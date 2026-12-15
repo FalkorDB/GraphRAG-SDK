@@ -185,6 +185,34 @@ def is_whole_word(text: str, start: int, end: int) -> bool:
     return not (end < len(text) and _one_word(text[end], text[end - 1]))
 
 
+def _casefold_spans(text: str, name: str) -> Iterable[tuple[int, int]]:
+    """Overlapping case-folded matches, in the original text's coordinates."""
+    folded = text.casefold()
+    needle = name.casefold()
+    start = folded.find(needle)
+    if start == -1:
+        return
+
+    # Folding can expand a character (ß -> ss). Only in that case do we
+    # need a map back to the original character boundaries. Neither end
+    # of a match can fall inside an expansion.
+    boundaries = None
+    if len(folded) != len(text):
+        boundaries = {0: 0}
+        offset = 0
+        for index, char in enumerate(text, 1):
+            offset += len(char.casefold())
+            boundaries[offset] = index
+
+    while start != -1:
+        end = start + len(needle)
+        if boundaries is None:
+            yield start, end
+        elif start in boundaries and end in boundaries:
+            yield boundaries[start], boundaries[end]
+        start = folded.find(needle, start + 1)
+
+
 def find_spans(text: str, name: str) -> list[tuple[int, int]]:
     """Every occurrence of ``name`` in ``text`` as a whole word
     (:func:`is_whole_word`), whatever its case, none overlapping another.
@@ -198,12 +226,7 @@ def find_spans(text: str, name: str) -> list[tuple[int, int]]:
     name = name.strip()
     if not name:
         return []
-    folded = name.casefold()
-    found = [
-        m.span(1)
-        for m in re.finditer(f"(?=({re.escape(name)}))", text, re.IGNORECASE)
-        if text[m.start(1) : m.end(1)].casefold() == folded and is_whole_word(text, *m.span(1))
-    ]
+    found = [(s, e) for s, e in _casefold_spans(text, name) if is_whole_word(text, s, e)]
     if any(c.isupper() for c in name):
         cased = [(s, e) for s, e in found if not text[s:e].islower()]
         found = cased if cased or name.isupper() else found

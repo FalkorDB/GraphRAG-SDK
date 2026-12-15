@@ -100,6 +100,23 @@ def test_a_name_is_found_only_as_a_whole_name():
     assert find_spans(text, "Ann") == [(17, 20)]
 
 
+def test_expanding_case_folds_keep_the_original_text_offsets():
+    text = "A meeting in WEISSENBURG."
+    spans = find_spans(text, "Weißenburg")
+    assert spans == [(13, 24)]
+    assert evidence_text(text, spans) == text
+
+    # Both the preceding text and the match itself expand when folded.
+    text = "Groß: Weißenburg, WEISSENBURG."
+    assert find_spans(text, "WEISSENBURG") == [(6, 16), (18, 29)]
+    assert find_spans(text, "Weißenburg") == [(6, 16), (18, 29)]
+
+
+def test_a_match_cannot_split_a_character_that_expands():
+    assert find_spans("ß", "s") == []
+    assert find_spans("Weissenburger", "Weißenburg") == []
+
+
 def test_a_name_in_capitals_is_never_found_all_lowercase():
     assert find_spans("They told us to go. The US agreed.", "US") == [(24, 26)]
     assert find_spans("they told us to go.", "US") == []
