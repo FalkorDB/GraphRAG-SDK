@@ -509,6 +509,52 @@ class TestCallTool:
         assert server._session_toolkit(Session()) is server.toolkit
 
 
+class TestLimits:
+    """Server-wide limits on tool calls running at once and SSE connections."""
+
+    @pytest.mark.parametrize("name", ["max_connections", "max_concurrent_calls"])
+    @pytest.mark.parametrize("value", [0, -1, True, 2.0, "3"])
+    def test_a_limit_is_a_positive_whole_number(self, name, value):
+        with pytest.raises(ValueError, match=f"{name} must be a positive whole number"):
+            GraphRAGMCPServer(FakeRAG(), **{name: value})
+
+    def test_none_lifts_a_limit(self):
+        GraphRAGMCPServer(FakeRAG(), max_connections=None, max_concurrent_calls=None)
+
+    async def test_a_call_past_the_limit_is_refused_until_one_ends(self, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=2)
+        release = asyncio.Event()
+        run = server.toolkit.call
+
+        async def slow(name: str, arguments: dict[str, Any]) -> Any:
+            await release.wait()
+            return await run(name, arguments)
+
+        server.toolkit.call = slow  # type: ignore[method-assign]
+        answer = {"answer": "No claims."}
+        running = [asyncio.create_task(server.call_tool("check_citations", answer)) for _ in "ab"]
+        while server._calls_running < 2:
+            await asyncio.sleep(0)
+        with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+            text, is_error = await server.call_tool("check_citations", answer)
+        assert is_error and text == (
+            "The server is busy: it is running 2 tool calls, as many as it runs at once. "
+            "Hint: Wait for one of your calls to finish, then try again."
+        )
+        assert "max_concurrent_calls=2" in caplog.text
+        release.set()
+        assert [is_error for _, is_error in await asyncio.gather(*running)] == [False, False]
+        assert (await server.call_tool("check_citations", answer))[1] is False
+        assert server._calls_running == 0
+
+    async def test_a_failed_call_frees_its_place(self):
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
+        for _ in range(3):
+            text, is_error = await server.call_tool("ingest", {"text": "x"})
+            assert is_error and "internal error" in text
+        assert server._calls_running == 0
+
+
 class TestFitJson:
     def test_small_results_unchanged(self):
         data = {"rows": [1, 2, 3], "hint": None}
@@ -889,6 +935,59 @@ class TestCLI:
         with pytest.raises(SystemExit, match="without its certificate"):
             cli.main()
 
+    @pytest.mark.parametrize(
+        ("env", "argv", "expected"),
+        [
+            ({}, [], {}),
+            (
+                {},
+                ["--max-connections", "5", "--max-concurrent-calls", "0"],
+                {"max_connections": 5, "max_concurrent_calls": None},
+            ),
+            ({"GRAPHRAG_MCP_MAX_CONNECTIONS": "7"}, [], {"max_connections": 7}),
+            (
+                {"GRAPHRAG_MCP_MAX_CONCURRENT_CALLS": "7"},
+                ["--max-concurrent-calls", "3"],
+                {"max_concurrent_calls": 3},
+            ),
+        ],
+    )
+    def test_limits_reach_the_server(self, monkeypatch, env, argv, expected):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        seen: dict[str, Any] = {}
+
+        class FakeServer:
+            def __init__(self, rag: Any, **kwargs: Any) -> None:
+                seen.update(kwargs)
+
+        for name in ("GRAPHRAG_MCP_MAX_CONNECTIONS", "GRAPHRAG_MCP_MAX_CONCURRENT_CALLS"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", lambda: "RAG")
+        monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
+        monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
+        cli.main()
+        limits = {k: v for k, v in seen.items() if k.startswith("max_c")}
+        assert limits == expected
+
+    @pytest.mark.parametrize(
+        ("env", "argv"),
+        [({"GRAPHRAG_MCP_MAX_CONNECTIONS": "many"}, []), ({}, ["--max-concurrent-calls", "-1"])],
+    )
+    def test_a_bad_limit_stops_before_serving(self, monkeypatch, capsys, env, argv):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", lambda: pytest.fail("built the graph"))
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert "max-con" in capsys.readouterr().err
+
 
 class TestSSESecurity:
     def test_loopback_server_gets_dns_rebinding_protection(self):
@@ -981,6 +1080,43 @@ class TestSSEConnections:
                     assert json.loads(_text(await c.call_tool("status", {})))["n"] == 1
             await asyncio.sleep(0.1)  # let the closed streams' handlers finish
         assert counted.toolkit.ledger.items == []
+        assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
+
+    async def test_connections_past_the_limit_are_answered_503(self, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_connections=2)
+
+        async def stream(base: str) -> tuple[bytes, list[bytes], Any]:
+            host, port = base.removeprefix("http://").split(":")
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(f"GET /sse HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            await writer.drain()
+            status = (await reader.readline()).split()[1]
+            headers = []
+            while (line := await reader.readline()) not in (b"\r\n", b""):
+                headers.append(line.strip().lower())
+            return status, headers, writer
+
+        async def open_count(n: int) -> None:
+            for _ in range(200):
+                if server._open_connections == n:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"{server._open_connections} open, expected {n}")
+
+        async with self.serve(server) as base:
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                first, second, third = [await stream(base) for _ in range(3)]
+            assert [first[0], second[0], third[0]] == [b"200", b"200", b"503"]
+            assert b"retry-after: 5" in third[1]
+            assert "max_connections=2" in caplog.text
+            await open_count(2)
+            first[2].close()
+            await open_count(1)  # a closed connection frees its place
+            fourth = await stream(base)
+            assert fourth[0] == b"200"
+            for _, _, writer in (second, third, fourth):
+                writer.close()
+            await open_count(0)
         assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
 
     async def test_a_rejected_host_is_answered_without_a_traceback(self, server, caplog):

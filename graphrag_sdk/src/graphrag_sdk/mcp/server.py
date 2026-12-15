@@ -195,6 +195,11 @@ def guide_for(toolkit: GraphRAGToolkit) -> str:
 MAX_RESULT_CHARS = 40_000
 # Evidence ledgers kept for HTTP sessions identified only by id.
 MAX_SESSIONS = 1024
+#: Most SSE connections served at once; one more is answered ``503``.
+MAX_CONNECTIONS = 32
+#: Most tool calls run at once, across all clients; one more is answered at
+#: once with a "busy" error, so the client can try again.
+MAX_CONCURRENT_CALLS = 16
 _LONG_STRING_CHARS = 1000
 
 
@@ -436,6 +441,25 @@ class _ToolFailed(Exception):
     """Raised inside an mcp 1.x handler so the client receives isError."""
 
 
+def _check_limit(name: str, value: int | None) -> int | None:
+    """``value`` if it is a positive whole number or ``None`` (no limit)."""
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"{name} must be a positive whole number or None, not {value!r}.")
+    return value
+
+
+async def _send_busy(send: Any) -> None:
+    """Answer an HTTP request ``503 Service Unavailable``."""
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 503,
+            "headers": [(b"content-type", b"text/plain"), (b"retry-after", b"5")],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"Too many connections"})
+
+
 def bearer_token_guard(app: ASGIApp, token: str) -> ASGIApp:
     """Wrap an ASGI app so every HTTP request must send ``Authorization: Bearer <token>``.
 
@@ -522,6 +546,14 @@ class GraphRAGMCPServer:
             50 MiB); passed to :class:`GraphRAGToolkit`.
         instructions: Server instructions sent to the client; defaults to
             :func:`guide_for` the served tools.
+        max_connections: Most SSE connections served at once (default 32);
+            one more is answered ``503`` before any session is made for it.
+            ``None`` lifts the limit.
+        max_concurrent_calls: Most tool calls run at once across all clients
+            and transports (default 16); one more is answered at once with
+            a "busy" error, so the client can try again. It also bounds the
+            database, model and file work the calls start. ``None`` lifts
+            the limit.
     """
 
     def __init__(
@@ -537,7 +569,15 @@ class GraphRAGMCPServer:
         plan_limits: Mapping[str, Any] | None = None,
         max_file_bytes: int | None = MAX_FILE_BYTES,
         instructions: str | None = None,
+        max_connections: int | None = MAX_CONNECTIONS,
+        max_concurrent_calls: int | None = MAX_CONCURRENT_CALLS,
     ) -> None:
+        self._max_connections = _check_limit("max_connections", max_connections)
+        self._max_concurrent_calls = _check_limit("max_concurrent_calls", max_concurrent_calls)
+        # Counted on the event loop the server runs on: no await between a
+        # check and its count, so no lock is needed.
+        self._open_connections = 0
+        self._calls_running = 0
         self._rag = rag
         self._name = name
         self._auth_token = auth_token or None
@@ -644,7 +684,31 @@ class GraphRAGMCPServer:
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None, session: Any = None
     ) -> tuple[str, bool]:
-        """Run tool ``name`` for ``session``; returns ``(text, is_error)``."""
+        """Run tool ``name`` for ``session``; returns ``(text, is_error)``.
+
+        With ``max_concurrent_calls`` calls already running, the call is not
+        run: it is answered at once with an error saying to try again.
+        """
+        limit = self._max_concurrent_calls
+        if limit is not None and self._calls_running >= limit:
+            logger.warning(
+                "Refused MCP tool call %s: already running max_concurrent_calls=%d.", name, limit
+            )
+            calls = f"{limit} tool call" + ("s" if limit != 1 else "")
+            busy = ToolError(
+                f"The server is busy: it is running {calls}, as many as it runs at once.",
+                hint="Wait for one of your calls to finish, then try again.",
+            )
+            return str(busy), True
+        self._calls_running += 1
+        try:
+            return await self._run_tool(name, arguments, session)
+        finally:
+            self._calls_running -= 1
+
+    async def _run_tool(
+        self, name: str, arguments: dict[str, Any] | None, session: Any
+    ) -> tuple[str, bool]:
         toolkit = self._session_toolkit(session)
         first = toolkit.ledger.next_number
         try:
@@ -781,13 +845,24 @@ class GraphRAGMCPServer:
         sse = SseServerTransport("/messages/", **sse_security_kwargs(host, port))
 
         async def handle_sse(scope: Any, receive: Any, send: Any) -> None:
-            with self.connection_scope():
-                try:
-                    async with sse.connect_sse(scope, receive, send) as (read, write):
-                        await server.run(_OwnContextStream(read), write, init_options)
-                except ValueError as exc:
-                    # The transport already answered (bad Host/Origin, 4xx) and logged why.
-                    logger.debug("SSE connection rejected: %s", exc)
+            limit = self._max_connections
+            if limit is not None and self._open_connections >= limit:
+                logger.warning(
+                    "Refused an SSE connection: already serving max_connections=%d.", limit
+                )
+                await _send_busy(send)
+                return
+            self._open_connections += 1
+            try:
+                with self.connection_scope():
+                    try:
+                        async with sse.connect_sse(scope, receive, send) as (read, write):
+                            await server.run(_OwnContextStream(read), write, init_options)
+                    except ValueError as exc:
+                        # The transport already answered (bad Host/Origin, 4xx) and logged why.
+                        logger.debug("SSE connection rejected: %s", exc)
+            finally:
+                self._open_connections -= 1
 
         app: Any = Starlette(
             routes=[

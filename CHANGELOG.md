@@ -46,6 +46,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   validated, so a file reached through any link is refused. POSIX already
   opened each folder without following links and is unchanged.
 
+- **The MCP server limits the tool calls it runs at once and its SSE
+  connections.** Every connection and call ran as soon as it came, so one
+  client holding the token, or any local one, could keep the database, the
+  model provider (and its bill) and the server busy for everyone. At most 16
+  tool calls now run at once across all clients; a call past that comes back
+  at once as a "busy" error the agent can retry. At most 32 SSE connections
+  are served at once; one more is answered `503` with `Retry-After`. Set
+  them with `GraphRAGMCPServer(max_concurrent_calls=..., max_connections=...)`
+  (`None` lifts one), `--max-concurrent-calls` / `--max-connections` or
+  `GRAPHRAG_MCP_MAX_CONCURRENT_CALLS` / `GRAPHRAG_MCP_MAX_CONNECTIONS` (`0`
+  lifts one). A client that ran more calls at once than that now gets busy
+  errors for the extra ones.
+
 ### Fixed
 
 - **Text-to-Cypher keeps a generated query's string values and `path`

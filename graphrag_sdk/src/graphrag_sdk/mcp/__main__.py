@@ -9,7 +9,8 @@
 #   FALKOR_HOST / FALKOR_PORT / FALKOR_USERNAME / FALKOR_PASSWORD, GRAPHRAG_GRAPH,
 #   GRAPHRAG_MODEL, GRAPHRAG_EMBED_MODEL, GRAPHRAG_EMBED_DIM,
 #   GRAPHRAG_EMBED_SEND_DIMENSIONS, GRAPHRAG_MCP_TOKEN, GRAPHRAG_MCP_READ_ONLY,
-#   GRAPHRAG_MCP_FILES_ROOT, GRAPHRAG_MCP_SSL_CERTFILE, GRAPHRAG_MCP_SSL_KEYFILE.
+#   GRAPHRAG_MCP_FILES_ROOT, GRAPHRAG_MCP_SSL_CERTFILE, GRAPHRAG_MCP_SSL_KEYFILE,
+#   GRAPHRAG_MCP_MAX_CONNECTIONS, GRAPHRAG_MCP_MAX_CONCURRENT_CALLS.
 
 from __future__ import annotations
 
@@ -23,6 +24,17 @@ _TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in _TRUE_VALUES
+
+
+def _limit(text: str) -> int:
+    """A limit from the command line or the environment: a whole number, 0 for none."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is negative; 0 sets no limit")
+    return value
 
 
 def _quiet_litellm() -> None:
@@ -126,6 +138,25 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--max-connections",
+        type=_limit,
+        default=os.getenv("GRAPHRAG_MCP_MAX_CONNECTIONS") or None,
+        help=(
+            "SSE: most connections served at once; one more is answered 503. "
+            "Default: $GRAPHRAG_MCP_MAX_CONNECTIONS, else 32; 0 sets no limit."
+        ),
+    )
+    parser.add_argument(
+        "--max-concurrent-calls",
+        type=_limit,
+        default=os.getenv("GRAPHRAG_MCP_MAX_CONCURRENT_CALLS") or None,
+        help=(
+            "Most tool calls run at once across all clients; one more gets a "
+            "'busy' error to retry. Default: $GRAPHRAG_MCP_MAX_CONCURRENT_CALLS, "
+            "else 16; 0 sets no limit."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         help="Logging level (DEBUG, INFO, WARNING, ...).",
@@ -162,9 +193,18 @@ def main() -> None:
         except ValueError as exc:
             raise SystemExit(f"--files-root: {exc}.") from exc
 
+    # A limit left unset keeps the server's default; 0 lifts it.
+    limits = {
+        name: value or None
+        for name, value in (
+            ("max_connections", args.max_connections),
+            ("max_concurrent_calls", args.max_concurrent_calls),
+        )
+        if value is not None
+    }
     rag = _build_rag()
     server = GraphRAGMCPServer(
-        rag, auth_token=args.token, read_only=args.read_only, files_root=files_root
+        rag, auth_token=args.token, read_only=args.read_only, files_root=files_root, **limits
     )
 
     async def _serve() -> None:
