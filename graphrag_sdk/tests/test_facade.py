@@ -1951,6 +1951,24 @@ class TestGraphRAGIngestValidation:
 # ── v1.1.0: Path-as-id, update, delete_document, apply_changes ──
 
 
+def _written_beyond_lexical_layer(store) -> list[str]:
+    """Labels and relationship types written to a mocked graph store, other than
+    the Document and Chunk provenance layer that update() drops on failure."""
+    labels = [
+        n.label
+        for call in store.upsert_nodes.await_args_list
+        for n in call.args[0]
+        if n.label not in {"Document", "Chunk"}
+    ]
+    types = [
+        r.type
+        for call in store.upsert_relationships.await_args_list
+        for r in call.args[0]
+        if r.type not in {"PART_OF", "NEXT_CHUNK"}
+    ]
+    return labels + types
+
+
 def _stub_graph_store_for_update(
     g: GraphRAG,
     *,
@@ -2308,11 +2326,13 @@ class TestGraphRAGUpdate:
         )
         store = graphrag._graph_store
 
-        with pytest.raises(ExtractionError, match="existing document in place"):
+        with pytest.raises(ExtractionError, match="extraction was incomplete"):
             await graphrag.update(text=text, document_id="my-doc", extractor=extractor)
 
-        # Nothing of the live document was touched: no cutover, no stale-fact
-        # or orphan cleanup. The uncommitted pending copy was dropped.
+        # No entity or RELATES edge was written, and nothing of the live document
+        # was touched: no cutover, no stale-fact or orphan cleanup. The
+        # uncommitted pending copy was dropped.
+        assert _written_beyond_lexical_layer(store) == []
         store.rollforward_cutover.assert_not_awaited()
         store.mark_pending_committed.assert_not_awaited()
         store.delete_stale_relationships.assert_not_awaited()
@@ -2351,6 +2371,7 @@ class TestGraphRAGUpdate:
                 text="Alice knows Bob.", document_id="my-doc", extractor=extractor
             )
 
+        assert _written_beyond_lexical_layer(graphrag._graph_store) == []
         graphrag._graph_store.rollforward_cutover.assert_not_awaited()
 
     async def test_phase0_rolls_forward_committed_pending_without_hash(self, graphrag):

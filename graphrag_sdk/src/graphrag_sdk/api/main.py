@@ -33,7 +33,6 @@ from graphrag_sdk.core.exceptions import (
     ConfigError,
     DatabaseError,
     DocumentNotFoundError,
-    ExtractionError,
     IngestionError,
     LatencyBudgetExceededError,
     LoaderError,
@@ -4334,9 +4333,10 @@ class GraphRAG:
         If extraction itself came back incomplete (a chunk's entity or
         relationship step failed, or a model response had a malformed
         ``entities`` / ``relationships`` field), ``update()`` raises
-        ``ExtractionError`` before the cutover: the pending copy is dropped and
-        the live document keeps its chunks and relationship facts, so the same
-        text can be updated again.
+        ``ExtractionError`` before anything but the pending Document and Chunk
+        nodes is written: the pending copy is dropped and the live document
+        keeps its chunks and relationship facts, so the same text can be
+        updated again.
 
         State-machine cutover (crash-safe). Columns:
         ``pend`` = pending Document exists;
@@ -4759,9 +4759,14 @@ class GraphRAG:
                 text=loaded_text if text is not None else None,
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
+                reject_incomplete_extraction=True,
             )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
+            # An incomplete extraction lands here too: the pipeline raises it
+            # right after extraction, before any entity or relationship is
+            # written, so dropping the pending Document and Chunk nodes leaves
+            # the graph as it was and the live document intact.
             # cleanup_pending_documents only removes pendings WITHOUT the
             # commit marker, so this is safe even under racing retries.
             try:
@@ -4771,29 +4776,6 @@ class GraphRAG:
             raise
 
         result_metadata = dict(pipeline_result.metadata)
-
-        # An extraction that came back incomplete (a chunk's entity or
-        # relationship step failed, or a response field was malformed) must not
-        # replace the live document: the cutover deletes the old chunks and
-        # their relationship facts, and the new content would be missing part of
-        # them. Nothing is committed yet, so drop the pending copy and leave the
-        # live document as it was; the same text can be updated again.
-        extraction_report = result_metadata.get("extraction") or {}
-        failed_chunks = list(extraction_report.get("failed_chunks") or [])
-        relation_failed_chunks = list(extraction_report.get("relation_failed_chunks") or [])
-        if failed_chunks or relation_failed_chunks:
-            try:
-                await self._graph_store.cleanup_pending_documents(resolved_id)
-            except Exception:
-                logger.debug(
-                    "update: pending cleanup failed after incomplete extraction", exc_info=True
-                )
-            raise ExtractionError(
-                f"update of '{resolved_id}' left the existing document in place: "
-                f"extraction was incomplete for {len(failed_chunks)} chunk(s) "
-                f"(entities) and {len(relation_failed_chunks)} chunk(s) (relationships). "
-                "Update again to retry."
-            )
 
         if cache_wrapper is not None:
             result_metadata["cache_stats"] = {
