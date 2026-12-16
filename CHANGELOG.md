@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The toolkit's and MCP server's `ingest` no longer report a document as
+  ingested when its model calls failed.** With a key the model provider
+  rejected, the local entity step still wrote entities, every LLM and
+  embedding call failed, and the pipeline withheld the content hash and
+  logged "left incomplete writes", yet `ingest` replied `"status":
+  "ingested"` with `"failed": 0`. A document stored with writes missing now
+  has the status `incomplete` (for text, and per file in `documents`) and an
+  `incomplete` field: the chunks whose entity extraction failed
+  (`extraction_failed`), whose relation extraction failed
+  (`relations_failed`) and that have no embedding (`not_embedded`), and each
+  shortfall as the pipeline reported it (`reported`). The hint says whether
+  every LLM or embedding call failed, which points at the model setup (API
+  key, model, quota), or only some, and that calling `ingest` again with the
+  same input extracts the document again in full. The call still succeeds
+  rather than returning an error, since the document's other writes were
+  made. `GraphRAG.ingest()` still returns without raising; its result gains
+  `metadata["chunks_embedded"]`, the chunks given an embedding, beside
+  `chunks_indexed`, which counts the chunks written to the graph.
+
 ## [1.8.0] - 2026-12-16
 
 Security fixes from a review of the SDK: text-to-Cypher runs its query

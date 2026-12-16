@@ -598,14 +598,69 @@ class PrunedTypes(BaseModel):
         return "; ".join(parts)
 
 
+class IncompleteWrites(BaseModel):
+    """What a stored document is missing: writes the pipeline reported short.
+
+    The counts are chunks. A model call that failed (a rejected key, a
+    rate limit, an unusable answer) shows up here rather than as an error:
+    the document's other writes were made. Its content hash is withheld, so
+    the next ingest of the same input extracts it again in full.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    extraction_failed: int = Field(
+        default=0, description="Chunks whose entity extraction failed: they added no entities."
+    )
+    relations_failed: int = Field(
+        default=0,
+        description="Chunks whose relation extraction failed: entities kept, relations lost.",
+    )
+    not_embedded: int = Field(
+        default=0, description="Chunks stored without an embedding: vector search misses them."
+    )
+    reported: list[str] = Field(
+        default_factory=list, description="Each shortfall as the ingestion pipeline reported it."
+    )
+
+    @classmethod
+    def from_metadata(cls, metadata: Any, chunks: int) -> IncompleteWrites | None:
+        """From an ingest result's ``metadata`` and its ``chunks_indexed``;
+        ``None`` when the pipeline reported every write complete."""
+        if not isinstance(metadata, dict):
+            return None
+        reported = [str(s) for s in metadata.get("incomplete_writes") or []]
+        if not reported:
+            return None
+        extraction = metadata.get("extraction")
+        extraction = extraction if isinstance(extraction, dict) else {}
+        embedded = metadata.get("chunks_embedded")
+        counted = isinstance(embedded, int) and not isinstance(embedded, bool)
+        return cls(
+            extraction_failed=len(extraction.get("failed_chunks") or []),
+            relations_failed=len(extraction.get("relation_failed_chunks") or []),
+            not_embedded=max(chunks - embedded, 0) if counted else 0,
+            reported=reported,
+        )
+
+    @property
+    def model_calls_failed(self) -> bool:
+        """True when an LLM or embedding call is among the shortfalls."""
+        return bool(self.extraction_failed or self.relations_failed or self.not_embedded)
+
+
 class IngestedDocument(BaseModel):
     """The outcome for one file of an ingest call."""
 
     model_config = ConfigDict(extra="forbid")
     path: str
     document_id: str | None = None
-    status: Literal["ingested", "unchanged", "reextracted", "updated", "failed"] = Field(
-        description="updated: the file changed since its last ingest and was replaced."
+    status: Literal["ingested", "unchanged", "reextracted", "updated", "incomplete", "failed"] = (
+        Field(
+            description=(
+                "updated: the file changed since its last ingest and was replaced. "
+                "incomplete: stored, but some of it is missing (see incomplete)."
+            )
+        )
     )
     chunks_indexed: int = 0
     nodes_created: int = 0
@@ -614,6 +669,7 @@ class IngestedDocument(BaseModel):
         default=None, description="Strategies used: chunker, extractor, resolver, params, reason."
     )
     pruned: PrunedTypes | None = None
+    incomplete: IncompleteWrites | None = None
     error: str | None = None
 
 
@@ -622,12 +678,18 @@ class IngestResult(ToolResult):
 
     For text, ``document_id`` names the stored document; for files,
     ``documents`` has one entry per file. ``pruned`` totals what the
-    ontology did not declare and was dropped.
+    ontology did not declare and was dropped. A document stored with some
+    of its writes missing (a model call failed, a write came up short) has
+    the status ``incomplete`` and says what is missing in ``incomplete``.
     """
 
     document_id: str | None = None
-    status: Literal["ingested", "unchanged", "reextracted"] | None = Field(
-        default=None, description="For text: whether it was extracted, or already stored as is."
+    status: Literal["ingested", "unchanged", "reextracted", "incomplete"] | None = Field(
+        default=None,
+        description=(
+            "For text: whether it was extracted, already stored as is, or stored "
+            "with some of it missing (incomplete)."
+        ),
     )
     chunks_indexed: int = 0
     nodes_created: int = 0
@@ -635,6 +697,9 @@ class IngestResult(ToolResult):
     documents: list[IngestedDocument] = Field(default_factory=list)
     failed: int = 0
     pruned: PrunedTypes | None = None
+    incomplete: IncompleteWrites | None = Field(
+        default=None, description="For text: what the document is missing. Files: per document."
+    )
     finalized: bool = False
     hint: str | None = None
 
@@ -654,6 +719,12 @@ class IngestResult(ToolResult):
             doc = _clean(self.document_id)
             if self.status == "unchanged":
                 lines = [f"Document '{doc}' is already stored unchanged; nothing was extracted."]
+            elif self.status == "incomplete":
+                missing = "; ".join(self.incomplete.reported) if self.incomplete else "unknown"
+                lines = [
+                    f"Stored document '{doc}' incompletely ({totals}); "
+                    f"missing: {_snippet(missing, 300)}."
+                ]
             elif self.status == "reextracted":
                 lines = [f"Re-extracted document '{doc}' ({totals})."]
             else:
@@ -682,6 +753,8 @@ class IngestResult(ToolResult):
                 line += f" — {_snippet(doc.error, 160)}"
             else:
                 line += f" ({doc.chunks_indexed} chunks, {doc.nodes_created} nodes)"
+            if doc.incomplete is not None:
+                line += f" — missing: {_snippet('; '.join(doc.incomplete.reported), 160)}"
             if doc.plan:
                 p = doc.plan
                 line += f" [{p.get('chunker')}/{p.get('extractor')}/{p.get('resolver')}]"

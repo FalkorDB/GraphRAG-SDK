@@ -61,6 +61,7 @@ from graphrag_sdk.tools.models import (
     EvidenceRef,
     Fact,
     FinalizeReport,
+    IncompleteWrites,
     IngestedDocument,
     IngestResult,
     OntologyResult,
@@ -450,18 +451,81 @@ def _failed(rel: str, exc: BaseException) -> IngestedDocument:
     )
 
 
+def _incomplete(res: Any) -> IncompleteWrites | None:
+    """What an ingest or update result reports missing; ``None`` if nothing.
+
+    The pipeline does not raise when a model call fails or a write comes up
+    short: it keeps what it wrote, lists the shortfall in
+    ``metadata["incomplete_writes"]`` and withholds the content hash.
+    """
+    return IncompleteWrites.from_metadata(getattr(res, "metadata", None), res.chunks_indexed)
+
+
 def _ingested(path: str, res: Any, status: str, plan: dict[str, Any] | None) -> IngestedDocument:
     meta = getattr(res, "metadata", None) or {}
+    incomplete = _incomplete(res)
     return IngestedDocument(
         path=path,
         document_id=res.document_info.uid,
-        status=status,
+        status="incomplete" if incomplete is not None else status,
         chunks_indexed=res.chunks_indexed,
         nodes_created=res.nodes_created,
         relationships_created=res.relationships_created,
         plan=plan,
         pruned=PrunedTypes.from_report(meta.get("pruned")),
+        incomplete=incomplete,
     )
+
+
+def _incomplete_hint(out: IngestResult) -> str | None:
+    """Advice for documents stored with writes missing; ``None`` if there are none.
+
+    Whether every model call failed decides the advice: then the model setup
+    (a rejected key, a wrong model name, no quota) is the likely cause and the
+    user has to fix it; when only some failed, a retry usually completes the
+    document. The cause itself is not known here: the extractor and the
+    vector store keep only which chunks failed, and the provider's error is
+    in the server log.
+    """
+    stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
+    if out.incomplete is not None:
+        stored.append((out.incomplete, out.chunks_indexed))
+    if not stored:
+        return None
+    what = "The document was" if out.document_id is not None else f"{len(stored)} file(s) were"
+    hints = [f"{what} stored incompletely (see incomplete)."]
+    # A document of this call stored in full had its model calls answered.
+    complete = any(d.status in ("ingested", "reextracted", "updated") for d in out.documents)
+    llm = [(i, n) for i, n in stored if i.extraction_failed or i.relations_failed]
+    embed = [(i, n) for i, n in stored if i.not_embedded]
+    llm_all = bool(llm) and not complete and len(llm) == len(stored)
+    llm_all = llm_all and all(i.extraction_failed + i.relations_failed >= n for i, n in llm)
+    embed_all = bool(embed) and not complete and len(embed) == len(stored)
+    embed_all = embed_all and all(i.not_embedded >= n for i, n in embed)
+    calls = []
+    if llm:
+        calls.append("every LLM call" if llm_all else "some LLM calls")
+    if embed:
+        calls.append("every embedding call" if embed_all else "some embedding calls")
+    again = "call ingest again with the same input, which extracts such a document again in full"
+    if not calls:
+        hints.append(f"Some graph writes came up short; {again}.")
+    else:
+        failed = " and ".join(calls) + " failed"
+        failed = failed[0].upper() + failed[1:]
+        if llm_all or embed_all:
+            hints.append(
+                f"{failed}: the server's model setup needs attention (API key, model, "
+                "quota; details are in the server log). Tell the user; once it is fixed, "
+                f"{again}."
+            )
+        else:
+            hints.append(
+                f"{failed} (a rate limit, an unusable answer or the model setup; details "
+                f"are in the server log). To complete it, {again}; tell the user if it "
+                "keeps failing."
+            )
+    return " ".join(hints)
 
 
 class GraphRAGToolkit:
@@ -1364,13 +1428,15 @@ class GraphRAGToolkit:
                     )
                 unchanged = (result.metadata or {}).get("skipped_unchanged")
                 status = "unchanged" if unchanged else "ingested"
+            incomplete = _incomplete(result)
             out = IngestResult(
                 document_id=result.document_info.uid,
-                status=status,
+                status="incomplete" if incomplete is not None else status,
                 chunks_indexed=result.chunks_indexed,
                 nodes_created=result.nodes_created,
                 relationships_created=result.relationships_created,
                 pruned=PrunedTypes.from_report(result.metadata.get("pruned")),
+                incomplete=incomplete,
             )
         else:
             out, failed_after_write = await self._ingest_files(
@@ -1379,7 +1445,7 @@ class GraphRAGToolkit:
         # Only a document written needs a finalize: an unchanged one or a file
         # refused before writing does not, but a file that failed later may
         # have left nodes behind.
-        written = ("ingested", "reextracted", "updated")
+        written = ("ingested", "reextracted", "updated", "incomplete")
         wrote = out.status in written or any(d.status in written for d in out.documents)
         wrote = wrote or failed_after_write
         finalize_error = None
@@ -1651,6 +1717,9 @@ class GraphRAGToolkit:
 
     def _ingest_hint(self, out: IngestResult) -> str | None:
         hints: list[str] = []
+        incomplete = _incomplete_hint(out)
+        if incomplete:
+            hints.append(incomplete)
         if out.failed:
             hints.append(f"{out.failed} file(s) failed; see each document's error.")
         if out.pruned is not None and out.pruned.missing_types:
