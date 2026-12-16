@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **A tenant ID can't name another graph's ontology graph.**
+  `GraphRAGToolkit.for_tenant()` names a tenant's graph `<base>__<tenant_id>`,
+  and a graph's ontology lives in `<graph>__ontology`. So tenant
+  `acme__ontology` was given tenant `acme`'s ontology graph, and tenant
+  `ontology` the base graph's, and could read, change or delete it. A tenant ID
+  of `ontology`, or one ending in `__ontology`, is now refused with a
+  `ValueError`. **Breaking** only for a tenant that already has such an ID,
+  which was sharing that graph.
+
 ## [1.8.0] - 2026-12-16
 
 Security fixes from a review of the SDK: text-to-Cypher runs its query

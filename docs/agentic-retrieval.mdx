@@ -62,7 +62,7 @@ Options:
 | `finalize_policy` | `"manual"` | `"manual"`: call `finalize` after a batch. `"on_write"`: finalize after every ingest that changed something (demos only — cost grows with the graph). `"never"`: you call `rag.finalize()`. |
 | `ledger_capacity` | 2000 | Evidence items kept per session. |
 
-`GraphRAGToolkit.for_tenant(base_config, "acme", llm=..., embedder=...)` binds a toolkit to the graph `<base>__acme` and closes it on `aclose()` / `async with`.
+`GraphRAGToolkit.for_tenant(base_config, "acme", llm=..., embedder=...)` binds a toolkit to the graph `<base>__acme` and closes it on `aclose()` / `async with`. A tenant ID is 1–64 letters, digits, `_` or `-`, and may not be `ontology` or end in `__ontology`: that graph name holds another graph's ontology (`<graph>__ontology`).
 
 ## Building the graph from a folder
 
