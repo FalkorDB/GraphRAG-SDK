@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of `ontology`, or one ending in `__ontology`, is now refused with a
   `ValueError`. **Breaking** only for a tenant that already has such an ID,
   which was sharing that graph.
+- **Text-to-Cypher bounds the work of a generated query.** A `LIMIT 25` was
+  added only when no `LIMIT` appeared anywhere, so an explicit `LIMIT 1000000`,
+  a `LIMIT` on an inner `WITH`, or an alias named `` `LIMIT` `` let a query
+  return every row, and an unbounded path (`-[*]-`) could walk the whole graph.
+  Now the final `LIMIT` above 25 is lowered to 25 (or to `max_cypher_out`, if
+  that is larger), and a query without one gets `LIMIT 25`. A `LIMIT` that
+  isn't a whole number, or a variable-length path without an upper bound of at
+  most 5 hops, is refused, so the model is asked again. A generated query runs
+  for at most 10 seconds, also when the connection's `query_timeout_ms` is
+  longer or `None`. New constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
+  `MAX_GENERATED_QUERY_MS`; `generate_cypher()` and
+  `execute_cypher_retrieval()` take `max_rows=`.
 
 ## [1.8.0] - 2026-12-16
 

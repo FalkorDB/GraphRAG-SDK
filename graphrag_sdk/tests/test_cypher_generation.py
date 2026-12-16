@@ -217,6 +217,77 @@ class TestSanitizeCypher:
         cypher = "MATCH (n:Person) WHERE n.note = 'no LIMIT' RETURN n.name // LIMIT"
         assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
 
+    def test_an_alias_named_limit_is_no_limit(self):
+        cypher = "MATCH (n:Person) RETURN n.name AS `LIMIT`"
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
+
+    @pytest.mark.parametrize(
+        ("cypher", "expected"),
+        [
+            ("MATCH (n) RETURN n LIMIT 1000000", "MATCH (n) RETURN n LIMIT 25"),
+            (
+                "MATCH (n) RETURN n SKIP 5 LIMIT 500 // all",
+                "MATCH (n) RETURN n SKIP 5 LIMIT 25 // all",
+            ),
+            ("MATCH (n) RETURN n\nlimit\n99;", "MATCH (n) RETURN n\nlimit\n25;"),
+            ("MATCH (n) RETURN n LIMIT 25", "MATCH (n) RETURN n LIMIT 25"),
+            ("MATCH (n) RETURN n LIMIT 3", "MATCH (n) RETURN n LIMIT 3"),
+        ],
+    )
+    def test_a_final_limit_above_the_cap_is_lowered(self, cypher, expected):
+        assert _sanitize_cypher(cypher) == expected
+
+    def test_an_inner_limit_does_not_limit_the_rows_returned(self):
+        cypher = "MATCH (n) WITH n LIMIT 5 MATCH (n)--(m) RETURN m.name AS name"
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
+
+    def test_the_cap_can_be_raised(self):
+        assert _sanitize_cypher("MATCH (n) RETURN n LIMIT 80", 50) == "MATCH (n) RETURN n LIMIT 50"
+        assert _sanitize_cypher("MATCH (n) RETURN n", 50) == "MATCH (n) RETURN n\nLIMIT 50"
+
+
+class TestBoundedQueries:
+    """validate_cypher refuses a query whose work can't be bounded before it
+    runs, so the model is asked again."""
+
+    @pytest.mark.parametrize(
+        "limit",
+        [
+            "LIMIT $n",
+            "LIMIT toInteger('5')",
+            "LIMIT 10 * 1000",
+            "LIMIT 2 + 3",
+            "LIMIT 10.5",
+            "LIMIT",
+        ],
+    )
+    def test_a_limit_must_be_a_whole_number(self, limit):
+        errors = validate_cypher(f"MATCH (n:Person) RETURN n.name AS name {limit}")
+        assert any("whole number" in e for e in errors)
+
+    def test_an_alias_named_limit_is_not_a_limit(self):
+        assert validate_cypher("MATCH (n:Person) RETURN n.name AS `LIMIT`") == []
+
+    @pytest.mark.parametrize(
+        "pattern",
+        ["-[*]-", "-[:RELATES*]->", "<-[r*2..]-", "-[*1..9]-", "-[*6]-", "-[ * ]-"],
+    )
+    def test_a_path_needs_a_small_upper_bound(self, pattern):
+        errors = validate_cypher(f"MATCH (a:Person){pattern}(b:Person) RETURN b.name AS name")
+        assert any("upper bound" in e for e in errors)
+
+    @pytest.mark.parametrize("pattern", ["-[*1..3]-", "-[*3]-", "-[:RELATES*..5]->", "-[r]-"])
+    def test_a_bounded_path_is_allowed(self, pattern):
+        cypher = f"MATCH (a:Person){pattern}(b:Person) RETURN b.name AS name"
+        assert validate_cypher(cypher) == []
+
+    def test_a_star_outside_a_relationship_is_not_a_path(self):
+        cypher = (
+            "MATCH (a:Person) WHERE a.note = '-[*]-' "
+            "RETURN [x IN range(1, 3) | x * 2] AS xs, count(*) AS n"
+        )
+        assert validate_cypher(cypher) == []
+
 
 # ── execute_cypher_retrieval ──────────────────────────────────────
 
@@ -323,7 +394,48 @@ class TestExecuteCypherRetrieval:
         mock_graph.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
 
         await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
-        assert mock_graph.query_raw.await_args.kwargs == {"read_only": True}
+        assert mock_graph.query_raw.await_args.kwargs == {"read_only": True, "timeout": 10_000}
+
+    @pytest.mark.parametrize(
+        ("own", "expected"), [(3_000, 3_000), (None, 10_000), (60_000, 10_000), (0, 10_000)]
+    )
+    async def test_a_generated_query_runs_for_at_most_ten_seconds(self, own, expected):
+        """The connection's own timeout, capped: also when it sets none."""
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import (
+            execute_cypher_retrieval,
+        )
+
+        llm = MagicMock()
+        llm.ainvoke = AsyncMock(
+            return_value=LLMResponse(content="MATCH (n:Person) RETURN n.name AS name")
+        )
+        graph = SimpleNamespace(
+            _conn=SimpleNamespace(config=SimpleNamespace(query_timeout_ms=own)),
+            query_raw=AsyncMock(return_value=MagicMock(result_set=[])),
+        )
+        await execute_cypher_retrieval(graph, llm, "Who?")
+        assert graph.query_raw.await_args.kwargs["timeout"] == expected
+
+    async def test_max_rows_reaches_the_query(self):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import (
+            execute_cypher_retrieval,
+        )
+
+        llm = MagicMock()
+        llm.ainvoke = AsyncMock(
+            return_value=LLMResponse(content="MATCH (n:Person) RETURN n.name AS name LIMIT 900")
+        )
+        graph = MagicMock()
+        graph.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
+        await execute_cypher_retrieval(graph, llm, "Who?", max_rows=60)
+        assert graph.query_raw.await_args.args[0].endswith("LIMIT 60")
 
     async def test_a_generated_query_keeps_its_string_values(self):
         """A value that looks like Cypher is searched for as the model wrote it."""
@@ -423,9 +535,7 @@ class TestRenderSchemaBlock:
         s = Ontology(
             entities=[Entity(label="Person"), Entity(label="Department"), Entity(label="Team")],
             relations=[
-                Relation(
-                    label="HAS_ROLE", patterns=[("Person", "Department"), ("Person", "Team")]
-                ),
+                Relation(label="HAS_ROLE", patterns=[("Person", "Department"), ("Person", "Team")]),
                 Relation(label="KNOWS"),
             ],
         )
@@ -478,7 +588,9 @@ class TestRenderSchemaBlock:
             Ontology(
                 entities=[Entity(label="Person"), Entity(label="Sales Team")],
                 relations=[
-                    Relation(label="MEMBER_OF", patterns=[(" ", "Person"), ("Person", "Sales Team")]),
+                    Relation(
+                        label="MEMBER_OF", patterns=[(" ", "Person"), ("Person", "Sales Team")]
+                    ),
                     Relation(label="KNOWS", patterns=[("", "Person"), ("Person", "``")]),
                 ],
             ),

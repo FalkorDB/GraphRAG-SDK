@@ -25,6 +25,7 @@ from graphrag_sdk.retrieval.strategies.chunk_retrieval import (
     retrieve_chunks,
 )
 from graphrag_sdk.retrieval.strategies.cypher_generation import (
+    MAX_GENERATED_ROWS,
     execute_cypher_retrieval,
 )
 from graphrag_sdk.retrieval.strategies.entity_discovery import (
@@ -327,7 +328,14 @@ class MultiPathRetrieval(RetrievalStrategy):
         if self._enable_cypher:
             coros = [
                 execute_cypher_retrieval(
-                    self._graph, self._llm, query, ontology=self._ontology, ctx=ctx
+                    self._graph,
+                    self._llm,
+                    query,
+                    ontology=self._ontology,
+                    ctx=ctx,
+                    # Rows past max_cypher_out are not shown, so no more run;
+                    # a larger max_cypher_out still gets its rows.
+                    max_rows=max(MAX_GENERATED_ROWS, max_cypher_out),
                 )
             ]
             if run_relates:
