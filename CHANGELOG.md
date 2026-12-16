@@ -94,6 +94,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `content_hash`, which promises a full re-run, but the cache rebuilt its
   unchanged chunks from what was stored, gaps included, and the update then
   recorded the hash. Such a document now has every chunk extracted.
+- **Re-ingesting changed text no longer keeps the old content hash.** The
+  Document upsert merges properties, so `ingest()` of new text under an id
+  whose Document held a hash kept that hash when the run ended incomplete;
+  a later `update()` back to the old text then returned `no_op=True` over
+  the new text's partial extraction. The old hash is now removed before
+  the first write (`GraphStore.clear_content_hash`).
 - **Chunker metadata no longer overwrites a Chunk's own fields**
   ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
   chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the

@@ -4408,9 +4408,12 @@ class GraphRAG:
                 whose last write was incomplete (no ``content_hash``:
                 a chunk's extraction or relations failed, or a write came
                 up short) has every chunk extracted, as the next run of
-                such a document always is. Two semantic
+                such a document always is; a Document written before 1.1.0
+                has no hash either. Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
-                entities are NOT resurrected from unchanged chunks; (2)
+                entities are NOT resurrected from unchanged chunks, except
+                in such a document, whose every chunk is extracted again
+                and so brings them back; (2)
                 if the ontology, prompts, or model changed since ingest,
                 unchanged chunks keep their previously extracted data.
                 Leave ``False`` (the default) to force full re-extraction
@@ -5098,6 +5101,11 @@ class GraphRAG:
         string keeps the result JSON-serialisable — callers branch on
         ``entry.is_success`` or ``entry.error_type`` instead of catching
         an exception. This mirrors ``ingest()``'s batch contract.
+        A file whose writes came up short (a chunk's extraction or
+        relations failed, an edge the store dropped) is not an error: its
+        entry succeeds with ``result.metadata["incomplete_writes"]`` set,
+        and its Document holds no content hash, so passing the file again
+        re-runs it in full. Check that key to decide what to retry.
 
         Order: deletes → updates → adds — this is part of the public
         contract, not a happens-to-work choice. Today MERGE-on-id makes

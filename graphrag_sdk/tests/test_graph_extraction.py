@@ -1624,11 +1624,13 @@ class TestRelationFailureIsSeparateFromExtractionFailure:
         assert "relationship" in text
 
 
-class _ReplyByIndexLLM(MockLLM):
-    """Answers each step-2 prompt by its index in the batch, so the reply a
-    chunk gets does not depend on call order."""
+class _ReplyByChunkLLM(MockLLM):
+    """Answers each step-2 prompt by what it holds. A key of ``replies`` is
+    text found in exactly one prompt (that chunk's step-1 entity name), so a
+    reply reaches the chunk it was written for whatever the order or index
+    of the prompts in the batch."""
 
-    def __init__(self, replies: dict[int, str], default: str) -> None:
+    def __init__(self, replies: dict[str, str], default: str) -> None:
         super().__init__(responses=[default])
         self._replies = replies
         self._default = default
@@ -1636,9 +1638,16 @@ class _ReplyByIndexLLM(MockLLM):
     async def abatch_invoke(self, prompts, **kwargs):
         from graphrag_sdk.core.providers.base import LLMBatchItem
 
+        for marker in self._replies:
+            hits = sum(marker in prompt for prompt in prompts)
+            assert hits == 1, f"{marker!r} is in {hits} step-2 prompts, expected 1"
+
+        def reply(prompt: str) -> str:
+            return next((r for m, r in self._replies.items() if m in prompt), self._default)
+
         return [
-            LLMBatchItem(index=i, response=LLMResponse(content=self._replies.get(i, self._default)))
-            for i in range(len(prompts))
+            LLMBatchItem(index=i, response=LLMResponse(content=reply(prompt)))
+            for i, prompt in enumerate(prompts)
         ]
 
 
@@ -1664,7 +1673,7 @@ class TestUnusableStep2ReplyIsARelationFailure:
     async def test_cut_off_reply_is_reported_and_keeps_entities(self, ctx):
         cut_off = self._WITH_REL[: len(self._WITH_REL) // 2]
         strategy = GraphExtraction(
-            llm=_ReplyByIndexLLM({0: cut_off}, default=self._WITH_REL),
+            llm=_ReplyByChunkLLM({"Echunk-0": cut_off}, default=self._WITH_REL),
             entity_extractor=self._Entities(),
         )
         result = await strategy.extract(_make_chunks("a.", "b."), Ontology(), ctx)
@@ -1678,7 +1687,7 @@ class TestUnusableStep2ReplyIsARelationFailure:
 
     async def test_non_object_reply_is_reported(self, ctx):
         strategy = GraphExtraction(
-            llm=_ReplyByIndexLLM({}, default=json.dumps([{"name": "x"}])),
+            llm=_ReplyByChunkLLM({}, default=json.dumps([{"name": "x"}])),
             entity_extractor=self._Entities(),
         )
         result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
@@ -1700,7 +1709,7 @@ class TestUnusableStep2ReplyIsARelationFailure:
         import logging
 
         strategy = GraphExtraction(
-            llm=_ReplyByIndexLLM({}, default=json.dumps(reply)),
+            llm=_ReplyByChunkLLM({}, default=json.dumps(reply)),
             entity_extractor=self._Entities(),
         )
         with caplog.at_level(logging.WARNING):
@@ -1713,7 +1722,7 @@ class TestUnusableStep2ReplyIsARelationFailure:
 
     async def test_a_missing_field_is_not_a_failure(self, ctx):
         strategy = GraphExtraction(
-            llm=_ReplyByIndexLLM({}, default=json.dumps({"entities": []})),
+            llm=_ReplyByChunkLLM({}, default=json.dumps({"entities": []})),
             entity_extractor=self._Entities(),
         )
         result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
@@ -1727,7 +1736,7 @@ class TestUnusableStep2ReplyIsARelationFailure:
 
     async def test_valid_empty_reply_is_not_a_failure(self, ctx):
         strategy = GraphExtraction(
-            llm=_ReplyByIndexLLM({}, default=_STEP2_EMPTY_JSON),
+            llm=_ReplyByChunkLLM({}, default=_STEP2_EMPTY_JSON),
             entity_extractor=self._Entities(),
         )
         result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
@@ -1737,7 +1746,7 @@ class TestUnusableStep2ReplyIsARelationFailure:
         import logging
 
         strategy = GraphExtraction(
-            llm=_ReplyByIndexLLM({}, default='{"entities": ['),
+            llm=_ReplyByChunkLLM({}, default='{"entities": ['),
             entity_extractor=self._Entities(),
         )
         with caplog.at_level(logging.WARNING):

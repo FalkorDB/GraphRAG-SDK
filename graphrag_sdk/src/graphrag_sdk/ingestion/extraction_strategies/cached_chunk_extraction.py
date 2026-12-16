@@ -44,7 +44,9 @@ Semantics to be aware of (documented on ``GraphRAG.update()``):
 - The cache mirrors the live graph. If entities were manually deleted from
   the graph, an update with caching enabled will NOT resurrect them from
   unchanged chunks (full re-extraction would). Pass
-  ``cache_unchanged_chunks=False`` to force a full rebuild.
+  ``cache_unchanged_chunks=False`` to force a full rebuild. A Document with
+  no ``content_hash`` (its last write was incomplete) never reaches this
+  cache: ``update()`` extracts every chunk, so such entities come back.
 - If the ontology, prompts, or model changed since ingest, unchanged chunks
   keep their previously extracted data. Disable the cache to re-extract
   under the new configuration.
