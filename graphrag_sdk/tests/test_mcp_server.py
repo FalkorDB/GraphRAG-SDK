@@ -18,8 +18,11 @@ from graphrag_sdk.core.exceptions import (
     DatabaseError,
     DatabaseUnavailableError,
     EmbeddingError,
+    EmbeddingTimeoutError,
+    IngestionError,
     LatencyBudgetExceededError,
     LLMError,
+    ModelLoadError,
     RetrieverError,
 )
 from graphrag_sdk.mcp import GUIDE, GraphRAGMCPServer, fit_json
@@ -28,6 +31,7 @@ from graphrag_sdk.mcp.server import (
     bearer_token_guard,
     check_sse_binding,
     check_sse_tls,
+    describe_error,
     redact,
 )
 from graphrag_sdk.tools import TOOL_NAMES, ToolError
@@ -150,6 +154,7 @@ class TestCallTool:
         [
             (LatencyBudgetExceededError("over"), "ran out of time"),
             (TimeoutError(), "ran out of time"),
+            (EmbeddingTimeoutError("slow"), "ran out of time"),
             (LLMError("Incorrect API key provided: sk-abcdef123456"), "model provider"),
             (EmbeddingError("401"), "model provider"),
             (DatabaseUnavailableError("down"), "could not be reached"),
@@ -507,6 +512,107 @@ class TestCallTool:
             assert await request() is second
         assert first is not second and server.toolkit not in (first, second)
         assert server._session_toolkit(Session()) is server.toolkit
+
+
+class TestWrappedErrors:
+    """An error raised from another (``raise ... from err``) gets the advice
+    for what it was raised from, when that says what went wrong."""
+
+    @staticmethod
+    def _provider_error(message: str = "Incorrect API key provided: sk-fake-1234567890"):
+        ProviderError = type(
+            "AuthenticationError", (Exception,), {"__module__": "litellm.exceptions"}
+        )
+        return ProviderError(message)
+
+    @staticmethod
+    def _raised_from(outer: Exception, cause: BaseException) -> Exception:
+        try:
+            raise outer from cause
+        except Exception as exc:
+            return exc
+
+    async def test_a_retrieval_that_failed_on_a_bad_key_points_at_the_key(self):
+        """What ``RetrievalStrategy.search`` raises when the embedder's key is
+        wrong: a ``RetrieverError`` with the provider's error as its cause."""
+        from graphrag_sdk.retrieval.strategies.base import RetrievalStrategy
+
+        provider_error = self._provider_error()
+
+        class FailingStrategy(RetrievalStrategy):
+            async def _execute(self, query: str, ctx: Any, **kwargs: Any) -> Any:
+                raise provider_error
+
+        with pytest.raises(RetrieverError) as info:
+            await FailingStrategy().search("Where does Alice work?")
+        assert info.value.__cause__ is provider_error
+
+        text = describe_error("retrieve", info.value)
+        assert text.startswith(
+            "retrieve failed: the model provider returned an error (AuthenticationError)."
+        )
+        assert "API key" in text and "fewer paths" not in text
+        assert "sk-fake" not in text and "Incorrect API key" not in text
+
+    @pytest.mark.parametrize(
+        "outer, cause, expected",
+        [
+            (RetrieverError("x"), TimeoutError(), "ran out of time (TimeoutError)"),
+            (
+                RetrieverError("x"),
+                EmbeddingTimeoutError("slow"),
+                "ran out of time (EmbeddingTimeoutError)",
+            ),
+            (RetrieverError("x"), EmbeddingError("401"), "model provider returned an error"),
+            (RetrieverError("x"), DatabaseUnavailableError("down"), "could not be reached"),
+            (RetrieverError("x"), DatabaseError("bad"), "rejected a query (DatabaseError)"),
+            (
+                IngestionError("Pipeline failed"),
+                ModelLoadError("detail", hint="Install it with: pip install protobuf"),
+                "pip install protobuf",
+            ),
+            (ConfigError("x"), KeyError("x"), "misconfigured (ConfigError)"),
+            (RetrieverError("x"), ValueError("x"), "during retrieval (RetrieverError)"),
+            (RuntimeError("x"), KeyError("x"), "internal error (RuntimeError)"),
+        ],
+    )
+    def test_the_cause_decides_when_it_says_what_went_wrong(self, outer, cause, expected):
+        assert expected in describe_error("retrieve", self._raised_from(outer, cause))
+
+    def test_a_cause_two_wraps_deep_is_found(self):
+        middle = self._raised_from(LLMError("x"), self._provider_error())
+        outer = self._raised_from(RetrieverError("x"), self._raised_from(ValueError("x"), middle))
+        assert "model provider returned an error (LLMError)" in describe_error("retrieve", outer)
+
+    def test_an_error_raised_while_handling_another_is_not_blamed_on_it(self):
+        """A bug in an ``except`` block is not the provider's error: only an
+        explicit ``from`` makes one error the cause of another."""
+        try:
+            try:
+                raise self._provider_error()
+            except Exception:
+                {}["missing"]
+        except KeyError as exc:
+            assert exc.__context__ is not None and exc.__cause__ is None
+            text = describe_error("retrieve", exc)
+        assert "internal error (KeyError)" in text
+
+    def test_a_cause_cycle_ends(self):
+        first, second = RetrieverError("a"), RetrieverError("b")
+        first.__cause__, second.__cause__ = second, first
+        assert "during retrieval" in describe_error("retrieve", first)
+
+    async def test_the_tool_reply_uses_the_cause(self):
+        rag = FakeRAG()
+        cause = self._provider_error()
+
+        async def fail(**kwargs: Any) -> Any:
+            raise IngestionError(f"Pipeline failed: {cause}") from cause
+
+        rag.ingest = fail  # type: ignore[method-assign]
+        text, is_error = await GraphRAGMCPServer(rag).call_tool("ingest", {"text": "x"})
+        assert is_error and "model provider returned an error (AuthenticationError)" in text
+        assert "sk-fake" not in text and "Pipeline failed" not in text
 
 
 class TestLimits:
