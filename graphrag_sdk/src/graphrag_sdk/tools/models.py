@@ -610,7 +610,11 @@ class IncompleteWrites(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     extraction_failed: int = Field(
-        default=0, description="Chunks whose entity extraction failed: they added no entities."
+        default=0,
+        description=(
+            "Chunks whose entity-extraction step failed. The relation step may still "
+            "have found entities and relations in them."
+        ),
     )
     relations_failed: int = Field(
         default=0,
