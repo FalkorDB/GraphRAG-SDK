@@ -64,6 +64,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the same text. `PdfLoader(isolated=True)` does the same for `rag.ingest()`
   (default `False`). The limits are `pdf_loader.PDF_PARSE_SECONDS`,
   `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES`.
+- **The SSE server bounds message POSTs before MCP reads them.**
+  `max_concurrent_calls` counts a tool call only once MCP has parsed its
+  message, so a client holding the token could keep any number of large or
+  slow message bodies in memory first; only `mcp` 2.1+ caps a body (at 4 MiB),
+  and `mcp>=2` allows 2.0. An SDK middleware in front of `/messages/`, after
+  the token check, now reads at most 64 message POSTs at once
+  (`max_pending_messages`, else `503` with `Retry-After`), at most 4 MiB of
+  body each (`max_message_bytes`, else `413`, from `Content-Length` or as the
+  body arrives), and each body whole within 30 s (`MESSAGE_READ_SECONDS`,
+  else `408`). Both limits are `GraphRAGMCPServer` arguments and
+  `--max-message-bytes` / `--max-pending-messages` flags (with
+  `GRAPHRAG_MCP_MAX_MESSAGE_BYTES` / `GRAPHRAG_MCP_MAX_PENDING_MESSAGES`);
+  `None` or `0` lifts one.
 
 ## [1.8.0] - 2026-12-16
 

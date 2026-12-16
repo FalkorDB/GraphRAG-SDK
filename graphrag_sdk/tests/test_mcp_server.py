@@ -512,14 +512,23 @@ class TestCallTool:
 class TestLimits:
     """Server-wide limits on tool calls running at once and SSE connections."""
 
-    @pytest.mark.parametrize("name", ["max_connections", "max_concurrent_calls"])
+    @pytest.mark.parametrize(
+        "name",
+        ["max_connections", "max_concurrent_calls", "max_message_bytes", "max_pending_messages"],
+    )
     @pytest.mark.parametrize("value", [0, -1, True, 2.0, "3"])
     def test_a_limit_is_a_positive_whole_number(self, name, value):
         with pytest.raises(ValueError, match=f"{name} must be a positive whole number"):
             GraphRAGMCPServer(FakeRAG(), **{name: value})
 
     def test_none_lifts_a_limit(self):
-        GraphRAGMCPServer(FakeRAG(), max_connections=None, max_concurrent_calls=None)
+        GraphRAGMCPServer(
+            FakeRAG(),
+            max_connections=None,
+            max_concurrent_calls=None,
+            max_message_bytes=None,
+            max_pending_messages=None,
+        )
 
     async def test_a_call_past_the_limit_is_refused_until_one_ends(self, caplog):
         server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=2)
@@ -981,6 +990,12 @@ class TestCLI:
                 ["--max-concurrent-calls", "3"],
                 {"max_concurrent_calls": 3},
             ),
+            (
+                {"GRAPHRAG_MCP_MAX_PENDING_MESSAGES": "9"},
+                ["--max-message-bytes", "1000"],
+                {"max_message_bytes": 1000, "max_pending_messages": 9},
+            ),
+            ({}, ["--max-pending-messages", "0"], {"max_pending_messages": None}),
         ],
     )
     def test_limits_reach_the_server(self, monkeypatch, env, argv, expected):
@@ -992,7 +1007,12 @@ class TestCLI:
             def __init__(self, rag: Any, **kwargs: Any) -> None:
                 seen.update(kwargs)
 
-        for name in ("GRAPHRAG_MCP_MAX_CONNECTIONS", "GRAPHRAG_MCP_MAX_CONCURRENT_CALLS"):
+        for name in (
+            "GRAPHRAG_MCP_MAX_CONNECTIONS",
+            "GRAPHRAG_MCP_MAX_CONCURRENT_CALLS",
+            "GRAPHRAG_MCP_MAX_MESSAGE_BYTES",
+            "GRAPHRAG_MCP_MAX_PENDING_MESSAGES",
+        ):
             monkeypatch.delenv(name, raising=False)
         for name, value in env.items():
             monkeypatch.setenv(name, value)
@@ -1001,7 +1021,7 @@ class TestCLI:
         monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
         monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
         cli.main()
-        limits = {k: v for k, v in seen.items() if k.startswith("max_c")}
+        limits = {k: v for k, v in seen.items() if k.startswith(("max_c", "max_m", "max_p"))}
         assert limits == expected
 
     @pytest.mark.parametrize(
@@ -1149,6 +1169,115 @@ class TestSSEConnections:
                 writer.close()
             await open_count(0)
         assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
+
+    @staticmethod
+    async def post(
+        base: str, parts: list[bytes], *, length: int | None = None, chunked: bool = False
+    ) -> tuple[Any, Any]:
+        """Send a message POST over a raw socket, its body in ``parts``
+        (announcing ``length`` bytes when given); the reader and writer."""
+        host, port = base.removeprefix("http://").split(":")
+        reader, writer = await asyncio.open_connection(host, int(port))
+        head = f"POST /messages/ HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        if chunked:
+            head += "Transfer-Encoding: chunked\r\n"
+            body = b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in parts) + b"0\r\n\r\n"
+        else:
+            head += f"Content-Length: {sum(map(len, parts)) if length is None else length}\r\n"
+            body = b"".join(parts)
+        writer.write(head.encode() + b"\r\n" + body)
+        await writer.drain()
+        return reader, writer
+
+    @staticmethod
+    async def answer(reader: Any) -> tuple[bytes, list[bytes]]:
+        status = (await reader.readline()).split()[1]
+        headers = []
+        while (line := await reader.readline()) not in (b"\r\n", b""):
+            headers.append(line.strip().lower())
+        return status, headers
+
+    @pytest.fixture
+    def reached(self, monkeypatch) -> list[str]:
+        """The message POSTs that reached the MCP transport."""
+        from mcp.server.sse import SseServerTransport
+
+        calls: list[str] = []
+        original = SseServerTransport.handle_post_message
+
+        async def recording(transport: Any, scope: Any, receive: Any, send: Any) -> None:
+            calls.append(scope["method"])
+            await original(transport, scope, receive, send)
+
+        monkeypatch.setattr(SseServerTransport, "handle_post_message", recording)
+        return calls
+
+    async def test_an_oversized_message_is_refused_before_mcp_reads_it(self, reached, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_message_bytes=1000)
+        async with self.serve(server) as base:
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                declared, _ = await self.post(base, [b"x" * 2000])
+                assert (await self.answer(declared))[0] == b"413"
+                # No Content-Length: counted as the chunks arrive.
+                streamed, _ = await self.post(base, [b"x" * 600, b"x" * 600], chunked=True)
+                assert (await self.answer(streamed))[0] == b"413"
+            assert reached == []
+            assert "max_message_bytes=1000" in caplog.text
+            small, _ = await self.post(base, [b"{}"])  # beneath the limit: MCP answers it
+            assert (await self.answer(small))[0] == b"400"
+            assert reached == ["POST"]
+
+    async def test_a_message_body_that_arrives_too_slowly_is_408(self, reached, monkeypatch):
+        from graphrag_sdk.mcp import server as mcp_server
+
+        monkeypatch.setattr(mcp_server, "MESSAGE_READ_SECONDS", 0.5)
+        server = GraphRAGMCPServer(FakeRAG())
+        async with self.serve(server) as base:
+            start = time.monotonic()
+            reader, writer = await self.post(base, [b"{"], length=100)  # 1 of 100 bytes
+            assert (await self.answer(reader))[0] == b"408"
+            assert time.monotonic() - start < 10
+            writer.close()
+        assert reached == []
+
+    async def test_messages_past_the_pending_limit_are_503(self, reached, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_pending_messages=2)
+
+        async def pending(n: int) -> None:
+            for _ in range(200):
+                if server._message_limits.pending == n:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"{server._message_limits.pending} pending, expected {n}")
+
+        async with self.serve(server) as base:
+            # Two bodies that never finish hold both places.
+            slow = [await self.post(base, [b"{"], length=100) for _ in range(2)]
+            await pending(2)
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                third, _ = await self.post(base, [b"{}"])
+                status, headers = await self.answer(third)
+            assert status == b"503" and b"retry-after: 5" in headers
+            assert "max_pending_messages=2" in caplog.text
+            for _, writer in slow:
+                writer.close()
+            await pending(0)  # a client that leaves frees its place
+            fourth, _ = await self.post(base, [b"{}"])
+            assert (await self.answer(fourth))[0] == b"400"  # reached MCP
+        assert reached == ["POST"]
+
+    async def test_messages_within_the_limits_work(self, counted: GraphRAGMCPServer):
+        from mcp import Client
+        from mcp.client.sse import sse_client
+
+        counted._max_message_bytes = 4096
+        counted._max_pending_messages = 1
+        async with self.serve(counted) as base:
+            async with Client(sse_client(f"{base}/sse")) as client:
+                numbers = [
+                    json.loads(_text(await client.call_tool("status", {})))["n"] for _ in range(3)
+                ]
+            assert numbers == [1, 2, 3]  # each call's evidence is numbered after the last
 
     async def test_a_rejected_host_is_answered_without_a_traceback(self, server, caplog):
         async with self.serve(server) as base:

@@ -200,6 +200,16 @@ MAX_CONNECTIONS = 32
 #: Most tool calls run at once, across all clients; one more is answered at
 #: once with a "busy" error, so the client can try again.
 MAX_CONCURRENT_CALLS = 16
+#: Most bytes of one SSE message POST (a tool call's JSON: an ``ingest`` of
+#: 200,000 characters, each sent as a ``\\uXXXX`` pair, fits); a larger body
+#: is answered ``413`` before it is read whole.
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+#: Most SSE message POSTs being read or handed to their stream at once; one
+#: more is answered ``503`` before its body is read.
+MAX_PENDING_MESSAGES = 64
+#: Most seconds an SSE message POST may take to send its whole body; past
+#: it, ``408``. Read when the SSE app is built.
+MESSAGE_READ_SECONDS = 30.0
 _LONG_STRING_CHARS = 1000
 
 
@@ -460,6 +470,119 @@ async def _send_busy(send: Any) -> None:
     await send({"type": "http.response.body", "body": b"Too many connections"})
 
 
+async def _send_refusal(send: Any, status: int, text: bytes, *, retry: bool = False) -> None:
+    """Answer a request whose body was not read, and close its connection."""
+    headers = [(b"content-type", b"text/plain"), (b"connection", b"close")]
+    if retry:
+        headers.append((b"retry-after", b"5"))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": text})
+
+
+def _content_length(scope: Mapping[str, Any]) -> int | None:
+    for name, value in scope.get("headers", ()):
+        if name.lower() == b"content-length":
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+class _MessageLimits:
+    """The SSE message endpoint behind limits that apply before MCP reads a byte.
+
+    At most ``max_pending`` POSTs are read or handed to their stream at once
+    (one more is answered ``503``), a body may hold at most ``max_bytes``
+    (``413``, from its Content-Length or as it arrives) and must arrive whole
+    within ``read_seconds`` (``408``). ``max_concurrent_calls`` applies only
+    once MCP has parsed a message into a tool call, so without these a client
+    could hold any number of large or slow bodies in memory first.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_bytes: int | None,
+        max_pending: int | None,
+        read_seconds: float | None,
+    ) -> None:
+        self._app = app
+        self._max_bytes = max_bytes
+        self._max_pending = max_pending
+        self._read_seconds = read_seconds
+        self.pending = 0  # on the server's event loop: no await between check and count
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        if self._max_pending is not None and self.pending >= self._max_pending:
+            logger.warning(
+                "Refused an MCP message: already reading max_pending_messages=%d.",
+                self._max_pending,
+            )
+            await _send_refusal(send, 503, b"Too many messages in flight", retry=True)
+            return
+        self.pending += 1
+        try:
+            body = await self._read(scope, receive, send)
+            if body is None:
+                return
+            sent = False
+
+            async def replay() -> Any:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self._app(scope, replay, send)
+        finally:
+            self.pending -= 1
+
+    async def _read(self, scope: Any, receive: Any, send: Any) -> bytes | None:
+        """The whole body, or ``None`` once the request was answered or left."""
+        import anyio
+
+        limit = self._max_bytes
+        declared = _content_length(scope)
+        if limit is not None and declared is not None and declared > limit:
+            await self._too_large(send)
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        with anyio.move_on_after(self._read_seconds) as deadline:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return None
+                chunk = message.get("body", b"")
+                size += len(chunk)
+                if limit is not None and size > limit:
+                    break
+                chunks.append(chunk)
+                if not message.get("more_body", False):
+                    return b"".join(chunks)
+        if deadline.cancelled_caught:
+            logger.warning(
+                "Refused an MCP message: its body took more than %g s to arrive.",
+                self._read_seconds,
+            )
+            await _send_refusal(send, 408, b"Message body not received in time")
+        else:
+            await self._too_large(send)
+        return None
+
+    async def _too_large(self, send: Any) -> None:
+        logger.warning(
+            "Refused an MCP message: its body is over max_message_bytes=%d.", self._max_bytes
+        )
+        await _send_refusal(send, 413, b"Message body too large")
+
+
 def bearer_token_guard(app: ASGIApp, token: str) -> ASGIApp:
     """Wrap an ASGI app so every HTTP request must send ``Authorization: Bearer <token>``.
 
@@ -554,6 +677,14 @@ class GraphRAGMCPServer:
             a "busy" error, so the client can try again. It also bounds the
             database, model and file work the calls start. ``None`` lifts
             the limit.
+        max_message_bytes: For SSE: most bytes of one message POST (default
+            4 MiB); a larger one is answered ``413`` before MCP reads it.
+            ``None`` lifts the limit.
+        max_pending_messages: For SSE: most message POSTs being read or
+            handed to their stream at once (default 64); one more is answered
+            ``503``. A body must also arrive whole within
+            :data:`MESSAGE_READ_SECONDS` (30), or ``408``. ``None`` lifts
+            the limit.
     """
 
     def __init__(
@@ -571,9 +702,13 @@ class GraphRAGMCPServer:
         instructions: str | None = None,
         max_connections: int | None = MAX_CONNECTIONS,
         max_concurrent_calls: int | None = MAX_CONCURRENT_CALLS,
+        max_message_bytes: int | None = MAX_MESSAGE_BYTES,
+        max_pending_messages: int | None = MAX_PENDING_MESSAGES,
     ) -> None:
         self._max_connections = _check_limit("max_connections", max_connections)
         self._max_concurrent_calls = _check_limit("max_concurrent_calls", max_concurrent_calls)
+        self._max_message_bytes = _check_limit("max_message_bytes", max_message_bytes)
+        self._max_pending_messages = _check_limit("max_pending_messages", max_pending_messages)
         # Counted on the event loop the server runs on: no await between a
         # check and its count, so no lock is needed.
         self._open_connections = 0
@@ -843,6 +978,12 @@ class GraphRAGMCPServer:
         from starlette.routing import Mount, Route  # type: ignore
 
         sse = SseServerTransport("/messages/", **sse_security_kwargs(host, port))
+        self._message_limits = _MessageLimits(
+            sse.handle_post_message,
+            max_bytes=self._max_message_bytes,
+            max_pending=self._max_pending_messages,
+            read_seconds=MESSAGE_READ_SECONDS,
+        )
 
         async def handle_sse(scope: Any, receive: Any, send: Any) -> None:
             limit = self._max_connections
@@ -869,7 +1010,7 @@ class GraphRAGMCPServer:
                 # A plain ASGI app, not a request/response endpoint: the transport
                 # sends the whole response, so nothing may be sent after it.
                 Route("/sse", endpoint=_AsgiApp(handle_sse), methods=["GET"]),
-                Mount("/messages/", app=sse.handle_post_message),
+                Mount("/messages/", app=self._message_limits),
             ]
         )
         if self._auth_token:
