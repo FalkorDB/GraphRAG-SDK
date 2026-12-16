@@ -1007,6 +1007,11 @@ class TestLiteLLMEmbedder:
         assert result == []
         mock_litellm.embedding.assert_not_called()
 
+    @pytest.mark.parametrize("batch_size", [0, -1])
+    def test_batch_size_below_one_is_rejected(self, batch_size):
+        with pytest.raises(ValueError, match="batch_size must be >= 1"):
+            LiteLLMEmbedder(model="text-embedding-ada-002", batch_size=batch_size)
+
     @pytest.mark.asyncio
     async def test_aembed_query(self):
         vec = [0.7, 0.8, 0.9]
@@ -1191,6 +1196,13 @@ class TestOpenRouterEmbedder:
         assert len(result) == 3
         assert result == batch1_vecs + batch2_vecs
         assert mock_client.embeddings.create.call_count == 2
+
+    @pytest.mark.parametrize("batch_size", [0, -1])
+    def test_batch_size_below_one_is_rejected(self, batch_size):
+        with pytest.raises(ValueError, match="batch_size must be >= 1"):
+            OpenRouterEmbedder(
+                model="openai/text-embedding-ada-002", api_key="k", batch_size=batch_size
+            )
 
     @pytest.mark.asyncio
     async def test_aembed_query(self):
