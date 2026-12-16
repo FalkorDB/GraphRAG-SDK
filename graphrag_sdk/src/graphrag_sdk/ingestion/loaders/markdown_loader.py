@@ -155,6 +155,9 @@ class MarkdownLoader(LoaderStrategy):
             elif token.type in ("fence", "code_block"):
                 _emit("code", get_content(token))
 
+            elif token.type == "html_block":
+                _emit("html", get_content(token))
+
             i += 1
 
         return elements
