@@ -506,7 +506,7 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     if relations:
         lost.append(f"relation extraction failed for {relations} of {chunks} chunk(s)")
     if embeddings:
-        lost.append(f"{embeddings} of {chunks} chunk(s) have no embedding")
+        lost.append(f"{embeddings} of {chunks} chunk(s) were not embedded")
     again = "call ingest again with the same input, which extracts such a document again in full"
     if not lost:
         hints.append(f"Some graph writes came up short; {again}.")

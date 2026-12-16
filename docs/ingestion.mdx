@@ -339,7 +339,7 @@ result.relationships_created      # RELATES + MENTIONED_IN edges written
 result.chunks_indexed             # chunks written (0 when skipped as unchanged)
 result.metadata["extraction"]     # per-chunk extraction report
 result.metadata.get("incomplete_writes")   # present only when something came up short
-result.metadata.get("chunks_embedded")     # chunks given an embedding (absent without an embedder)
+result.metadata.get("chunks_embedded")     # chunks this run embedded (absent without an embedder)
 ```
 
 `ingest_sync()` mirrors `ingest()` for synchronous code, tables included.

@@ -542,10 +542,11 @@ class IngestionPipeline(LexicalGraphWriter):
                 },
             }
             # ``chunks_indexed`` counts the chunks written to the graph; this
-            # says how many of them got an embedding, so a caller can tell a
-            # refused embedder from a working one without parsing
-            # ``incomplete_writes``. Absent when the store reported no count
-            # (no embedder configured: nothing was attempted).
+            # says how many of them this run embedded and stored, so a caller
+            # need not parse ``incomplete_writes``. A chunk left out had its
+            # embedding call or its vector write fail; one an earlier run of
+            # the same text embedded keeps that vector. Absent when the store
+            # reported no count (no embedder configured: nothing was attempted).
             if isinstance(indexed, int) and not isinstance(indexed, bool):
                 result_metadata["chunks_embedded"] = indexed
             # The extractor reports per-chunk failures instead of raising, so

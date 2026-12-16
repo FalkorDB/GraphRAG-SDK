@@ -12,23 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The toolkit's and MCP server's `ingest` no longer report a document as
   ingested when its model calls failed.** With a key the model provider
   rejected, the local entity step still wrote entities, every LLM and
-  embedding call failed, and the pipeline withheld the content hash and
-  logged "left incomplete writes", yet `ingest` replied `"status":
-  "ingested"` with `"failed": 0`. A document stored with writes missing now
-  has the status `incomplete` (for text, and per file in `documents`) and an
-  `incomplete` field: the chunks whose entity extraction failed
-  (`extraction_failed`), whose relation extraction failed
-  (`relations_failed`) and that have no embedding (`not_embedded`), and each
-  shortfall as the pipeline reported it (`reported`). The counts say which
-  chunks lost what, not why, so the hint states them and names the likely
-  cause: a failure on every chunk points to the setup (most likely the model
-  provider refusing calls, or for embeddings the database refusing the
-  writes), a failure on some chunks to something passing. Calling `ingest`
-  again with the same input extracts the document again in full. The call still succeeds
-  rather than returning an error, since the document's other writes were
-  made. `GraphRAG.ingest()` still returns without raising; its result gains
-  `metadata["chunks_embedded"]`, the chunks given an embedding, beside
-  `chunks_indexed`, which counts the chunks written to the graph.
+  embedding call failed, and the pipeline withheld the content hash and logged
+  "left incomplete writes", yet `ingest` replied `"status": "ingested"` with
+  `"failed": 0`. A document stored with writes missing now has the status
+  `incomplete` (for text, and per file in `documents`) and an `incomplete`
+  field: the chunks whose entity extraction failed (`extraction_failed`),
+  whose relation extraction failed (`relations_failed`) and that this run did
+  not embed (`not_embedded`), and each shortfall as the pipeline reported it
+  (`reported`). The counts say which chunks lost what, not why, so the hint
+  states them and names the likely cause: a failure on every chunk points to
+  the setup (most likely the model provider refusing calls, or for embeddings
+  the database refusing the writes), a failure on some chunks to something
+  passing. Calling `ingest` again with the same input extracts the document
+  again in full. The call still succeeds rather than returning an error, since
+  the document's other writes were made. `GraphRAG.ingest()` still returns
+  without raising; its result gains `metadata["chunks_embedded"]`, the chunks
+  this run embedded, beside `chunks_indexed`, which counts the chunks written
+  to the graph.
 
 ## [1.8.0] - 2026-12-16
 

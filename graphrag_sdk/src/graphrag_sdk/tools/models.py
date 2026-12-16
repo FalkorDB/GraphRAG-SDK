@@ -619,8 +619,8 @@ class IncompleteWrites(BaseModel):
     not_embedded: int = Field(
         default=0,
         description=(
-            "Chunks stored without an embedding (its call or its write failed): "
-            "vector search misses them."
+            "Chunks this run did not embed (the call or the vector write failed). "
+            "A chunk an earlier run of the same text embedded keeps that vector."
         ),
     )
     reported: list[str] = Field(

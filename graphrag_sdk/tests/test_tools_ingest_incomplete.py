@@ -151,7 +151,7 @@ class TestEveryModelCallFails:
         assert reply["nodes_created"] == 2
         hint = reply["hint"]
         assert "Relation extraction failed for 1 of 1 chunk(s)" in hint
-        assert "1 of 1 chunk(s) have no embedding" in hint
+        assert "1 of 1 chunk(s) were not embedded" in hint
         assert "A failure on every chunk points to the setup" in hint
         assert "API key" in hint and "server log" in hint
         assert "ingest again with the same input" in hint
@@ -188,7 +188,7 @@ class TestSomeChunksFail:
         hint = reply["hint"]
         chunks = reply["chunks_indexed"]
         assert f"Relation extraction failed for 1 of {chunks} chunk(s)" in hint
-        assert f"1 of {chunks} chunk(s) have no embedding" in hint
+        assert f"1 of {chunks} chunk(s) were not embedded" in hint
         assert "A failure on some chunks is usually passing" in hint
         assert "points to the setup" not in hint and "API key" not in hint
         assert "ingest again with the same input" in hint
@@ -295,7 +295,7 @@ class TestTheHintStatesWhatIsKnown:
         # index_chunks() reports 0 when the embedder answered but every
         # vector write failed: the database is as likely as the provider.
         hint = self._hint(not_embedded=1)
-        assert "1 of 1 chunk(s) have no embedding" in hint
+        assert "1 of 1 chunk(s) were not embedded" in hint
         assert "the database refusing the vector writes" in hint
         assert "API key" not in hint
 
