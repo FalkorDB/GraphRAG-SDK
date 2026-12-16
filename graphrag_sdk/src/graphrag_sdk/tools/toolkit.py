@@ -518,7 +518,9 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     # A document of this call stored in full shows the setup works.
     complete = any(d.status in ("ingested", "reextracted", "updated") for d in out.documents)
     every_entity = 0 < chunks <= entities
-    every_relation = not every_entity and 0 < relations and chunks <= entities + relations
+    # Only the relation count: a chunk whose entity step failed still gets a
+    # relation step, which may have succeeded.
+    every_relation = 0 < chunks <= relations
     every_embedding = 0 < chunks <= embeddings
     if not complete and (every_entity or every_embedding):
         causes = []

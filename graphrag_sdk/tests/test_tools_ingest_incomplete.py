@@ -279,14 +279,14 @@ class TestTheHintStatesWhatIsKnown:
     """The counts say which chunks lost what, not that a provider refused."""
 
     @staticmethod
-    def _hint(**counts: int) -> str:
+    def _hint(chunks: int = 1, **counts: int) -> str:
         from graphrag_sdk.tools.models import IncompleteWrites, IngestResult
         from graphrag_sdk.tools.toolkit import _incomplete_hint
 
         out = IngestResult(
             document_id="d1",
             status="incomplete",
-            chunks_indexed=1,
+            chunks_indexed=chunks,
             incomplete=IncompleteWrites(**counts, reported=["..."]),
         )
         return _incomplete_hint(out) or ""
@@ -309,6 +309,14 @@ class TestTheHintStatesWhatIsKnown:
         assert "with an LLM extractor the model answered the entity step" in hint
         assert "if it fails the same way, tell the user" in hint
         assert "embedding" not in hint
+
+    def test_mixed_failures_are_not_called_every_chunk(self):
+        # One chunk lost its entity step, another its relation step: the
+        # first chunk's relation step still ran and may have succeeded.
+        hint = self._hint(chunks=2, extraction_failed=1, relations_failed=1)
+        assert "relation extraction failed for 1 of 2 chunk(s)" in hint
+        assert "on every chunk" not in hint
+        assert "A failure on some chunks is usually passing" in hint
 
     def test_an_entity_step_failing_on_every_chunk_points_to_the_setup(self):
         hint = self._hint(extraction_failed=1)
