@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import logging
+import os
+import signal
+import sys
+import textwrap
+import time
 import zlib
 
 import pytest
 
 from graphrag_sdk.core.exceptions import LoaderError
-from graphrag_sdk.ingestion.loaders.pdf_loader import PdfLoader, read_pdf_pages
+from graphrag_sdk.ingestion.loaders.pdf_loader import (
+    PdfLoader,
+    read_pdf_isolated,
+    read_pdf_pages,
+)
 from graphrag_sdk.ingestion.loaders.text_loader import TextLoader
 
 
@@ -224,18 +233,23 @@ class TestPdfLoader:
         with pytest.raises(ImportError, match=r"graphrag-sdk\[pdf"):
             await pdf_mod.PdfLoader().load(str(file), ctx)
 
+    @pytest.mark.parametrize("isolated", [False, True])
     async def test_a_small_pdf_that_expands_is_stopped_at_the_limits(
-        self, ctx, tmp_path, pdf_available
+        self, ctx, tmp_path, pdf_available, isolated
     ):
         path = tmp_path / "expands.pdf"
         size = _shared_stream_pdf(path, pages=50, lines=200)
-        doc = await PdfLoader().load(str(path), ctx)
+        doc = await PdfLoader(isolated=isolated).load(str(path), ctx)
         assert len(doc.text) > 50 * size  # within the default limits
         assert doc.document_info.metadata["page_count"] == 50
+        if isolated:  # the same document as an in-process read
+            same = await PdfLoader().load(str(path), ctx)
+            assert doc.text == same.text
+            assert doc.document_info.metadata == same.document_info.metadata
         with pytest.raises(LoaderError, match=r"more than max_chars=100,000 .* of 50\)\.$"):
-            await PdfLoader(max_chars=100_000).load(str(path), ctx)
+            await PdfLoader(max_chars=100_000, isolated=isolated).load(str(path), ctx)
         with pytest.raises(LoaderError, match=r"has 50 pages, over max_pages=49\.$"):
-            await PdfLoader(max_pages=49).load(str(path), ctx)
+            await PdfLoader(max_pages=49, isolated=isolated).load(str(path), ctx)
 
 
 class TestPdfLimits:
@@ -269,6 +283,155 @@ class TestPdfLimits:
                 PdfLoader(max_chars=bad)
         loader = PdfLoader(max_pages=None, max_chars=None)
         assert loader.max_pages is None and loader.max_chars is None
+
+
+class TestIsolatedPdf:
+    """``read_pdf_isolated`` reads a PDF in a child process that is stopped
+    when it runs too long or uses too much memory: a page's text is read
+    whole, so a small PDF can make a parser take any amount of both."""
+
+    _PAGES = """
+        class _Page:
+            def __init__(self, i):
+                self.i = i
+
+            def get_text(self, sort=False):
+                print("noise from the library")
+                return TEXT(self.i)
+
+        class _Doc:
+            def __len__(self):
+                return COUNT
+
+            def __getitem__(self, i):
+                return _Page(i)
+
+        def open(*args, **kwargs):
+            print("noise from open")
+            return _Doc()
+    """
+
+    def fake_pages(self, fake_pdf_library, count, text):
+        fake_pdf_library(fitz=f"COUNT = {count}\nTEXT = {text}\n" + textwrap.dedent(self._PAGES))
+
+    def test_a_reader_that_runs_too_long_is_stopped(self, tmp_path, fake_pdf_library):
+        pid_file = tmp_path / "pid"
+        fake_pdf_library(
+            fitz=f"""
+            import builtins, os, time
+
+            def open(*args, **kwargs):
+                with builtins.open({str(pid_file)!r}, "w") as fh:
+                    fh.write(str(os.getpid()))
+                time.sleep(120)
+            """
+        )
+        start = time.monotonic()
+        with pytest.raises(
+            LoaderError,
+            match=r"^PDF 'slow.pdf' took more than 2 s to read; its reader was stopped\.$",
+        ):
+            read_pdf_isolated(b"%PDF-1.4", name="slow.pdf", seconds=2)
+        assert time.monotonic() - start < 30
+        if os.name == "posix":  # the reader is gone, not left running
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pid_file.read_text()), 0)
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="RLIMIT_AS is enforced on Linux only")
+    def test_a_reader_over_the_memory_limit_is_stopped(self, fake_pdf_library):
+        fake_pdf_library(
+            fitz="""
+            def open(*args, **kwargs):
+                return bytearray(1 << 30)
+            """
+        )
+        with pytest.raises(LoaderError, match=r"^PDF 'big.pdf' needs more than 256 MiB of memory"):
+            read_pdf_isolated(b"%PDF-1.4", name="big.pdf", memory_bytes=256 * 2**20)
+        # MuPDF reports a failed allocation as a RuntimeError, not a MemoryError.
+        fake_pdf_library(
+            fitz="""
+            def open(*args, **kwargs):
+                raise RuntimeError("code=2: calloc (4104 x 1 bytes) failed")
+            """
+        )
+        with pytest.raises(LoaderError, match=r"^PDF 'big.pdf' needs more than 256 MiB of memory"):
+            read_pdf_isolated(b"%PDF-1.4", name="big.pdf", memory_bytes=256 * 2**20)
+
+    @pytest.mark.skipif(os.name != "posix", reason="signals are POSIX")
+    def test_a_reader_that_dies_is_reported(self, fake_pdf_library):
+        fake_pdf_library(
+            fitz="""
+            import os, signal
+
+            def open(*args, **kwargs):
+                os.kill(os.getpid(), signal.SIGTERM)
+            """
+        )
+        with pytest.raises(
+            LoaderError,
+            match=r"^PDF 'dies.pdf' could not be read: its reader stopped on SIGTERM\.$",
+        ):
+            read_pdf_isolated(b"%PDF-1.4", name="dies.pdf")
+
+    @pytest.mark.skipif(os.name != "posix", reason="signals are POSIX")
+    def test_why_a_reader_stopped(self):
+        from graphrag_sdk.ingestion.loaders.pdf_loader import _stopped
+
+        assert _stopped(-signal.SIGXCPU, 5) == (
+            "its reader used more than 5 s of CPU time and was stopped"
+        )
+        assert "out of memory" in _stopped(-signal.SIGKILL, 5)
+        assert _stopped(3, 5) == "its reader exited with code 3"
+
+    def test_pages_come_back_whatever_the_library_prints(self, fake_pdf_library):
+        self.fake_pages(fake_pdf_library, 3, "lambda i: f'page {i} \\u00e9\\udcff'")
+        texts, count, backend = read_pdf_isolated(b"%PDF", name="a.pdf")
+        assert (count, backend) == (3, "pymupdf")
+        assert texts == [f"page {i} \u00e9\udcff" for i in range(3)]  # any text survives
+
+    def test_a_sample_reads_middle_pages_until_it_is_full(self, fake_pdf_library):
+        self.fake_pages(fake_pdf_library, 100, "lambda i: f'{i:03d}' + 'x' * 397")
+        texts, count, _ = read_pdf_isolated(b"%PDF", name="r.pdf", max_chars=500, sample_pages=3)
+        assert [t[:3] for t in texts] == ["050", "051"] and count == 100
+
+    def test_the_limits_are_those_of_an_in_process_read(self, fake_pdf_library):
+        self.fake_pages(fake_pdf_library, 5, "lambda i: 'x' * 10")
+        with pytest.raises(LoaderError, match=r"^PDF 'a.pdf' has 5 pages, over max_pages=4\.$"):
+            read_pdf_isolated(b"%PDF", name="a.pdf", max_pages=4)
+        with pytest.raises(
+            LoaderError,
+            match=r"^PDF 'a.pdf' has more than max_chars=25 characters of text "
+            r"\(passed on page 3 of 5\)\.$",
+        ):
+            read_pdf_isolated(b"%PDF", name="a.pdf", max_chars=25)
+        assert len(read_pdf_isolated(b"%PDF", name="a.pdf", max_pages=None, max_chars=None)[0]) == 5
+
+    def test_a_parser_error_is_a_loader_error(self, fake_pdf_library):
+        fake_pdf_library(
+            fitz="""
+            def open(*args, **kwargs):
+                raise RuntimeError("cannot open broken document")
+            """
+        )
+        with pytest.raises(
+            LoaderError, match=r"^Failed to read PDF 'bad.pdf': cannot open broken document$"
+        ):
+            read_pdf_isolated(b"not a pdf", name="bad.pdf")
+
+    def test_no_pdf_library_is_an_import_error(self, fake_pdf_library):
+        fake_pdf_library(fitz="raise ImportError('no fitz')", pypdf="raise ImportError('no pypdf')")
+        with pytest.raises(ImportError, match="A PDF library is required"):
+            read_pdf_isolated(b"%PDF", name="a.pdf")
+
+    def test_a_real_pdf_reads_the_same_as_in_process(self, tmp_path):
+        pytest.importorskip("pypdf")
+        path = tmp_path / "expands.pdf"
+        _shared_stream_pdf(path, pages=3, lines=20)
+        texts, count, backend = read_pdf_isolated(path.read_bytes(), name="expands.pdf")
+        assert count == 3 and backend in ("pymupdf", "pypdf")
+        assert "quick brown fox" in texts[0]
+        with pytest.raises(LoaderError, match=r"^Failed to read PDF 'bad.pdf': "):
+            read_pdf_isolated(b"not a pdf", name="bad.pdf")
 
 
 class TestMarkdownLoader:

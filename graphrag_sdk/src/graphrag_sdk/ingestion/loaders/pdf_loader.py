@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
+import signal
+import subprocess
+import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -23,6 +28,34 @@ MAX_PDF_PAGES = 10_000
 #: up. It bounds the text kept, not the memory to extract one page: a page's
 #: text is read whole before it is counted.
 MAX_PDF_CHARS = 50_000_000
+#: Most seconds of wall time, and of CPU time where the OS limits it, that
+#: :func:`read_pdf_isolated` gives a whole PDF before it stops the reader.
+#: Read when called, so it may be changed at run time.
+PDF_PARSE_SECONDS = 600
+#: The same for a preview sample, which reads a few middle pages.
+PDF_SAMPLE_SECONDS = 60
+#: Most bytes of address space the reader process may use (Linux only:
+#: macOS does not enforce the limit and Windows has none).
+PDF_PARSE_MEMORY_BYTES = 2 * 1024**3
+
+_WORKER = Path(__file__).with_name("_pdf_worker.py")
+
+_NO_BACKEND = (
+    "A PDF library is required for PDF loading. Install one of:\n"
+    "  pip install graphrag-sdk[pdf]       # pypdf (default)\n"
+    "  pip install graphrag-sdk[pdf-fast]  # PyMuPDF, AGPL-3.0"
+)
+
+
+def _too_many_pages(name: str, count: int, max_pages: int) -> LoaderError:
+    return LoaderError(f"PDF {name!r} has {count:,} pages, over max_pages={max_pages:,}.")
+
+
+def _too_much_text(name: str, max_chars: int, page: int, count: int) -> LoaderError:
+    return LoaderError(
+        f"PDF {name!r} has more than max_chars={max_chars:,} characters of text "
+        f"(passed on page {page:,} of {count:,})."
+    )
 
 
 def read_pdf_pages(
@@ -45,19 +78,146 @@ def read_pdf_pages(
         LoaderError: the PDF is over a limit.
     """
     if max_pages is not None and count > max_pages:
-        raise LoaderError(f"PDF {name!r} has {count:,} pages, over max_pages={max_pages:,}.")
+        raise _too_many_pages(name, count, max_pages)
     texts: list[str] = []
     total = 0
     for page in pages:
         text = page_text(page) or ""
         total += len(text)
         if max_chars is not None and total > max_chars:
-            raise LoaderError(
-                f"PDF {name!r} has more than max_chars={max_chars:,} characters of text "
-                f"(passed on page {len(texts) + 1:,} of {count:,})."
-            )
+            raise _too_much_text(name, max_chars, len(texts) + 1, count)
         texts.append(text)
     return texts
+
+
+def join_pdf_pages(texts: list[str], backend: str) -> str:
+    """A PDF's text from its pages' text, leaving out pages with none (for
+    PyMuPDF, also pages of only whitespace), as :class:`PdfLoader` does."""
+    if backend == "pymupdf":
+        return "\n\n".join(t for t in texts if t.strip())
+    return "\n\n".join(t for t in texts if t)
+
+
+def read_pdf_isolated(
+    data: bytes,
+    *,
+    name: str,
+    max_pages: int | None = MAX_PDF_PAGES,
+    max_chars: int | None = MAX_PDF_CHARS,
+    sample_pages: int | None = None,
+    seconds: float | None = None,
+    memory_bytes: int | None = None,
+) -> tuple[list[str], int, str]:
+    """``(page texts, page count, backend)`` of the PDF ``data``, read in a
+    child process that is stopped if it runs too long or uses too much.
+
+    A PDF's text is read a whole page at a time, so a small page can make a
+    parser use any amount of memory and time before :func:`read_pdf_pages`
+    counts its text. The child sets its own CPU-time limit (POSIX) and
+    address-space limit (Linux only), and is killed after ``seconds`` of wall
+    time on every platform; the parent's memory holds only the result.
+    ``seconds`` defaults to :data:`PDF_PARSE_SECONDS` (:data:`PDF_SAMPLE_SECONDS`
+    for a sample) and ``memory_bytes`` to :data:`PDF_PARSE_MEMORY_BYTES`.
+
+    With ``sample_pages``, only that many middle pages are read, stopping once
+    they hold ``max_chars`` characters; ``max_pages`` does not apply.
+    Otherwise every page is read within ``max_pages`` and ``max_chars``, as
+    :func:`read_pdf_pages` does, with the same errors.
+    The child prefers PyMuPDF and falls back to pypdf, as :class:`PdfLoader` does.
+    Blocking: call it from a worker thread in async code.
+
+    Raises:
+        LoaderError: the PDF is over a limit, the parser failed, or the
+            child process was stopped.
+        ImportError: neither PyMuPDF nor pypdf is installed.
+    """
+    if seconds is None:
+        seconds = PDF_PARSE_SECONDS if sample_pages is None else PDF_SAMPLE_SECONDS
+    if memory_bytes is None:
+        memory_bytes = PDF_PARSE_MEMORY_BYTES
+    opts = {
+        "mode": "all" if sample_pages is None else "sample",
+        "sample_pages": sample_pages,
+        "max_pages": max_pages,
+        "max_chars": max_chars,
+        "seconds": max(1, int(seconds)),
+        "memory_bytes": memory_bytes,
+        "path": [p for p in sys.path if isinstance(p, str)],
+    }
+    exe, env = _python()
+    extra: dict[str, Any] = {}
+    if sys.platform == "win32":
+        extra["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        proc = subprocess.Popen(
+            [exe, "-I", str(_WORKER)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            **extra,
+        )
+    except OSError as exc:
+        raise LoaderError(f"Could not start the process that reads PDF {name!r}: {exc}") from exc
+    try:
+        out, _ = proc.communicate(json.dumps(opts).encode() + b"\n" + data, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        raise LoaderError(
+            f"PDF {name!r} took more than {seconds:g} s to read; its reader was stopped."
+        ) from None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    try:
+        result = json.loads(out.decode("utf-8", "surrogatepass")) if out else None
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        raise LoaderError(f"PDF {name!r} could not be read: {_stopped(proc.returncode, seconds)}.")
+    error = result.get("error")
+    if error is None:
+        return list(result["texts"]), int(result["count"]), str(result["backend"])
+    if error == "no_backend":
+        raise ImportError(_NO_BACKEND)
+    if error == "too_many_pages" and max_pages is not None:
+        raise _too_many_pages(name, int(result["count"]), max_pages)
+    if error == "too_much_text" and max_chars is not None:
+        raise _too_much_text(name, max_chars, int(result["page"]), int(result["count"]))
+    if error == "memory":
+        raise LoaderError(
+            f"PDF {name!r} needs more than {memory_bytes / 2**20:,.0f} MiB of memory "
+            "to read; its reader was stopped."
+        )
+    raise LoaderError(f"Failed to read PDF {name!r}: {result.get('message', error)}")
+
+
+def _python() -> tuple[str, dict[str, str] | None]:
+    """The interpreter to run the reader with, and its environment."""
+    exe = sys.executable
+    if not exe:
+        raise LoaderError("No Python executable to read a PDF with (sys.executable is empty).")
+    base = getattr(sys, "_base_executable", None)
+    if sys.platform == "win32" and base and os.path.normcase(base) != os.path.normcase(exe):
+        # A Windows venv's python.exe starts the real interpreter as its own
+        # child, which a kill would miss: run that one, as multiprocessing does.
+        return base, {**os.environ, "__PYVENV_LAUNCHER__": exe}
+    return exe, None
+
+
+def _stopped(returncode: int | None, seconds: float) -> str:
+    """Why the reader process ended without a result."""
+    if returncode is not None and returncode < 0:
+        try:
+            sig = signal.Signals(-returncode)
+        except ValueError:
+            return f"its reader was stopped by signal {-returncode}"
+        if sig.name == "SIGXCPU":
+            return f"its reader used more than {seconds:g} s of CPU time and was stopped"
+        if sig.name == "SIGKILL":
+            return "its reader was killed (out of memory?)"
+        return f"its reader stopped on {sig.name}"
+    return f"its reader exited with code {returncode}"
 
 
 def _check_limit(name: str, value: int | None) -> int | None:
@@ -87,16 +247,27 @@ class PdfLoader(LoaderStrategy):
             more cannot pile up. One page's text is read whole before it is
             counted, so this bounds the text kept, not the memory to extract
             one page. ``None`` lifts either limit.
+        isolated: Read the PDF in a child process with time and memory
+            limits (:func:`read_pdf_isolated`), so one whose pages expand
+            without end is stopped instead of exhausting this process. Use it
+            for PDFs you did not write; ``GraphRAGToolkit`` always does.
+            Default ``False``: read in this process.
     """
 
     max_pages: int | None = MAX_PDF_PAGES
     max_chars: int | None = MAX_PDF_CHARS
+    isolated: bool = False
 
     def __init__(
-        self, *, max_pages: int | None = MAX_PDF_PAGES, max_chars: int | None = MAX_PDF_CHARS
+        self,
+        *,
+        max_pages: int | None = MAX_PDF_PAGES,
+        max_chars: int | None = MAX_PDF_CHARS,
+        isolated: bool = False,
     ) -> None:
         self.max_pages = _check_limit("max_pages", max_pages)
         self.max_chars = _check_limit("max_chars", max_chars)
+        self.isolated = bool(isolated)
 
     def _read_pages(
         self, path: Path, pages: Iterable[Any], count: int, page_text: Callable[[Any], str | None]
@@ -118,6 +289,8 @@ class PdfLoader(LoaderStrategy):
         path = Path(source)
         if not path.exists():
             raise LoaderError(f"PDF file not found: {source}")
+        if self.isolated:
+            return self._load_isolated(path)
 
         # Try PyMuPDF first (better table/layout support)
         try:
@@ -129,11 +302,31 @@ class PdfLoader(LoaderStrategy):
         try:
             return self._load_with_pypdf(path)
         except ImportError:
-            raise ImportError(
-                "A PDF library is required for PDF loading. Install one of:\n"
-                "  pip install graphrag-sdk[pdf]       # pypdf (default)\n"
-                "  pip install graphrag-sdk[pdf-fast]  # PyMuPDF, AGPL-3.0"
-            )
+            raise ImportError(_NO_BACKEND)
+
+    def _load_isolated(self, path: Path) -> DocumentOutput:
+        """Read the PDF in a child process (:func:`read_pdf_isolated`)."""
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            raise LoaderError(f"Failed to read PDF {path}: {exc}") from exc
+        texts, page_count, backend = read_pdf_isolated(
+            data, name=str(path), max_pages=self.max_pages, max_chars=self.max_chars
+        )
+        full_text = join_pdf_pages(texts, backend)
+        logger.info(
+            "PDF loaded with %s in a child process: %d pages, %d chars",
+            backend,
+            page_count,
+            len(full_text),
+        )
+        return DocumentOutput(
+            text=full_text,
+            document_info=DocumentInfo(
+                path=str(path),
+                metadata={"page_count": page_count, "loader": "pdf", "pdf_backend": backend},
+            ),
+        )
 
     def _load_with_pymupdf(self, path: Path) -> DocumentOutput:
         """Extract text using PyMuPDF with sort=True for table-aware layout."""

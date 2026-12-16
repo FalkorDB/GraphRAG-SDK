@@ -50,6 +50,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the breadcrumbs below it: the structural chunker starts every element's
   text with them, so six 16 KiB headings over 1,600 short paragraphs made
   150 MiB of chunk text from a 100 KiB file.
+- **PDFs from the files root are read in a child process with limits.**
+  A PDF's text is read a whole page at a time, so a small page could make the
+  parser use any amount of memory and time before the character limit
+  counted it: a 1,715-byte PDF of nested forms kept PyMuPDF busy for over
+  five minutes in the toolkit's own process. `preview_files` and
+  `ingest(files=...)` now read every PDF through `read_pdf_isolated()`, a
+  child process that is stopped after 10 minutes of wall time (1 minute for a
+  preview sample), after as much CPU time where the OS limits it, and, on
+  Linux, past 2 GiB of address space: that PDF now fails in 10 s with "needs
+  more than 2,048 MiB of memory" while the server stays under 90 MiB. Page
+  and character limits and their errors are unchanged, and a normal PDF reads
+  to the same text. `PdfLoader(isolated=True)` does the same for `rag.ingest()`
+  (default `False`). The limits are `pdf_loader.PDF_PARSE_SECONDS`,
+  `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES`.
 
 ## [1.8.0] - 2026-12-16
 

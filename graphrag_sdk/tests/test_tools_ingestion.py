@@ -879,15 +879,56 @@ class TestBoundedPreview:
         assert f.sample.startswith("page4") and "page0" not in f.sample
         assert "page8" not in f.sample  # stopped after a few pages
 
-    def test_middle_pages_stop_once_the_sample_is_full(self):
-        read: list[int] = []
+    def test_a_sample_estimates_the_chars_of_all_pages(self):
+        # Two middle pages of 100 read (the reader stops once they fill the sample).
+        _, chars, estimated = fs._pages_sample(["x" * 400, "x" * 400], 100, 500)
+        assert estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
+        assert fs._pages_sample(["ab", "cd"], 2, 500) == ("ab cd", 6, False)
 
-        def page(i):
-            read.append(i)
-            return "x" * 400
+    async def test_preview_and_ingest_read_pdfs_in_a_child_process(self, tmp_path, monkeypatch):
+        """Both read a PDF through ``read_pdf_isolated``, never in this process."""
+        pytest.importorskip("pypdf")
+        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_isolated
 
-        _, chars, estimated = fs._middle_pages(100, page, 500)
-        assert read == [50, 51] and estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
+        calls = []
+
+        def recording(data, **kwargs):
+            calls.append(kwargs)
+            return read_pdf_isolated(data, **kwargs)
+
+        monkeypatch.setattr(fs, "read_pdf_isolated", recording)
+        root = tmp_path / "pdfs"
+        root.mkdir()
+        _text_pdf(root / "r.pdf", 9)
+        result = await toolkit(FakeRAG(), root).preview_files()
+        assert result.files[0].sample.startswith("page4")
+        assert calls == [{"name": "r.pdf", "max_chars": 1000, "sample_pages": 3}]  # the default
+        calls.clear()
+        doc = fs.document_from_bytes("r.pdf", (root / "r.pdf").read_bytes())
+        assert "page8" in doc.text and calls == [{"name": "r.pdf"}]
+
+    async def test_a_pdf_whose_reader_hangs_is_an_error_not_a_hang(
+        self, tmp_path, monkeypatch, fake_pdf_library
+    ):
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        fake_pdf_library(
+            fitz="""
+            import time
+
+            def open(*args, **kwargs):
+                time.sleep(120)
+            """
+        )
+        monkeypatch.setattr(pdf_loader, "PDF_SAMPLE_SECONDS", 1)
+        monkeypatch.setattr(pdf_loader, "PDF_PARSE_SECONDS", 1)
+        root = tmp_path / "pdfs"
+        root.mkdir()
+        (root / "slow.pdf").write_bytes(b"%PDF-1.4 slow")
+        result = await toolkit(FakeRAG(), root).preview_files()
+        assert "took more than 1 s to read" in (result.files[0].error or "")
+        with pytest.raises(LoaderError, match="took more than 1 s to read"):
+            fs.document_from_bytes("slow.pdf", b"%PDF-1.4 slow")
 
 
 class TestFileSizeCap:
@@ -1845,16 +1886,16 @@ class TestDocumentFromBytes:
         pytest.importorskip("pypdf")
         from functools import partial
 
-        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
+        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_isolated
 
         _text_pdf(tmp_path / "r.pdf", 3)
         data = (tmp_path / "r.pdf").read_bytes()
         assert "page2" in fs.document_from_bytes("r.pdf", data).text
-        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_pages=2))
+        monkeypatch.setattr(fs, "read_pdf_isolated", partial(read_pdf_isolated, max_pages=2))
         # Refused as over the limit, not reported as a PDF that failed to parse.
         with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has 3 pages, over max_pages=2\.$"):
             fs.document_from_bytes("r.pdf", data)
-        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_chars=20))
+        monkeypatch.setattr(fs, "read_pdf_isolated", partial(read_pdf_isolated, max_chars=20))
         with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has more than max_chars=20 "):
             fs.document_from_bytes("r.pdf", data)
 

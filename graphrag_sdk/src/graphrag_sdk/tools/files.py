@@ -8,18 +8,17 @@
 from __future__ import annotations
 
 import errno
-import io
 import os
 import stat
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.ingestion_planner import match_path
-from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
+from graphrag_sdk.ingestion.loaders.pdf_loader import join_pdf_pages, read_pdf_isolated
 from graphrag_sdk.tools.errors import ToolError
 
 #: File types the ingestion tools read (tables have their own path).
@@ -586,36 +585,11 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
 
 def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
     """``data`` parsed as a PDF, within :class:`PdfLoader`'s default page and
-    text limits (:func:`read_pdf_pages`)."""
-    try:
-        import fitz  # PyMuPDF
-    except ImportError:
-        fitz = None
-    try:
-        if fitz is not None:
-            with fitz.open(stream=data, filetype="pdf") as doc:
-                count, backend = len(doc), "pymupdf"
-                pages = read_pdf_pages(doc, count, lambda p: p.get_text(sort=True), name=rel)
-            pages = [t for t in pages if t.strip()]
-        else:
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                raise ImportError(
-                    "A PDF library is required for PDF loading. Install one of:\n"
-                    "  pip install graphrag-sdk[pdf]       # pypdf (default)\n"
-                    "  pip install graphrag-sdk[pdf-fast]  # PyMuPDF, AGPL-3.0"
-                ) from None
-            reader = PdfReader(io.BytesIO(data))
-            count, backend = len(reader.pages), "pypdf"
-            texts = read_pdf_pages(reader.pages, count, lambda p: p.extract_text(), name=rel)
-            pages = [t for t in texts if t]
-    except (ImportError, LoaderError):
-        raise
-    except Exception as exc:
-        raise LoaderError(f"Failed to read PDF {rel!r}: {exc}") from exc
+    text limits, in a child process with time and memory limits
+    (:func:`read_pdf_isolated`)."""
+    texts, count, backend = read_pdf_isolated(data, name=rel)
     return DocumentOutput(
-        text="\n\n".join(pages),
+        text=join_pdf_pages(texts, backend),
         document_info=DocumentInfo(
             path=rel,
             metadata={"page_count": count, "loader": "pdf", "pdf_backend": backend},
@@ -647,16 +621,17 @@ def sample_file(path: Path, max_chars: int) -> tuple[str, int, bool]:
 
     Text files are read only in a window around their middle (about
     ``4 * max_chars`` bytes), so a huge one costs no more than a small one.
-    PDFs are sampled from a few middle pages, but PyMuPDF loads the whole
-    file into memory (pypdf reads only the pages asked for). This function
-    sets no size cap; :func:`sample_confined`, which the tools use, refuses a
-    PDF above ``max_file_bytes`` first, so its memory is unbounded only when
-    that cap is ``None``. ``chars`` is the text
+    PDFs are sampled from a few middle pages, read in a child process with
+    time and memory limits (:func:`read_pdf_isolated`), which is sent the
+    whole file. This function sets no size cap; :func:`sample_confined`,
+    which the tools use, refuses a PDF above ``max_file_bytes`` first.
+    ``chars`` is the text
     length, estimated from the part read when ``estimated`` is True.
     Blocking: call it from a worker thread in async code.
     """
     with path.open("rb") as fh:
-        return _sample_open(fh, path.suffix.lower() == ".pdf", path.stat().st_size, max_chars)
+        pdf = path.suffix.lower() == ".pdf"
+        return _sample_open(fh, pdf, path.stat().st_size, max_chars, rel=path.name)
 
 
 def _sample_open(
@@ -689,29 +664,19 @@ def _sample_open(
 def _pdf_sample(
     fh: BinaryIO, max_chars: int, *, rel: str = "", max_bytes: int | None = None
 ) -> tuple[str, int, bool]:
-    try:
-        import fitz  # PyMuPDF
-    except ImportError:
-        fitz = None
-    if fitz is not None:
-        with fitz.open(stream=_read_capped(fh, rel, max_bytes), filetype="pdf") as doc:
-            return _middle_pages(len(doc), lambda i: doc[i].get_text(sort=True), max_chars)
-    from pypdf import PdfReader
-
-    # A file object: pypdf reads only the pages asked for.
-    reader = PdfReader(fh)
-    return _middle_pages(len(reader.pages), lambda i: reader.pages[i].extract_text(), max_chars)
+    """A few middle pages of the PDF in ``fh``, read in a child process."""
+    texts, count, _ = read_pdf_isolated(
+        _read_capped(fh, rel, max_bytes),
+        name=rel,
+        max_chars=max_chars,
+        sample_pages=_PDF_SAMPLE_PAGES,
+    )
+    return _pages_sample(texts, count, max_chars)
 
 
-def _middle_pages(
-    count: int, page_text: Callable[[int], str | None], max_chars: int
-) -> tuple[str, int, bool]:
-    texts: list[str] = []
-    first = count // 2
-    for i in range(first, min(first + _PDF_SAMPLE_PAGES, count)):
-        texts.append(page_text(i) or "")
-        if sum(len(t) for t in texts) >= max_chars:
-            break
+def _pages_sample(texts: list[str], count: int, max_chars: int) -> tuple[str, int, bool]:
+    """``(sample, chars, estimated)`` from the text of some of a PDF's
+    ``count`` pages: ``chars`` is estimated from them when pages were left out."""
     text = "\n\n".join(texts)
     estimated = len(texts) < count
     chars = round(len(text) / len(texts) * count) if texts and estimated else len(text)
