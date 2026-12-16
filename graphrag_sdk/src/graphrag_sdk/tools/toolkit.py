@@ -61,6 +61,7 @@ from graphrag_sdk.tools.models import (
     EvidenceRef,
     Fact,
     FinalizeReport,
+    IncompleteWrites,
     IngestedDocument,
     IngestResult,
     OntologyResult,
@@ -450,18 +451,112 @@ def _failed(rel: str, exc: BaseException) -> IngestedDocument:
     )
 
 
+def _incomplete(res: Any) -> IncompleteWrites | None:
+    """What an ingest or update result reports missing; ``None`` if nothing.
+
+    The pipeline does not raise when a model call fails or a write comes up
+    short: it keeps what it wrote, lists the shortfall in
+    ``metadata["incomplete_writes"]`` and withholds the content hash.
+    """
+    return IncompleteWrites.from_metadata(getattr(res, "metadata", None), res.chunks_indexed)
+
+
 def _ingested(path: str, res: Any, status: str, plan: dict[str, Any] | None) -> IngestedDocument:
     meta = getattr(res, "metadata", None) or {}
+    incomplete = _incomplete(res)
     return IngestedDocument(
         path=path,
         document_id=res.document_info.uid,
-        status=status,
+        status="incomplete" if incomplete is not None else status,
         chunks_indexed=res.chunks_indexed,
         nodes_created=res.nodes_created,
         relationships_created=res.relationships_created,
         plan=plan,
         pruned=PrunedTypes.from_report(meta.get("pruned")),
+        incomplete=incomplete,
     )
+
+
+def _incomplete_hint(out: IngestResult) -> str | None:
+    """Advice for documents stored with writes missing; ``None`` if there are none.
+
+    The counts say which chunks lost what, not why: entity extraction may run
+    on a local model, relation extraction may fail after an LLM answered the
+    entity step, and a chunk has no embedding whether the embedding call or
+    the vector write failed. So the hint states the counts and names the
+    likely causes: an entity step or an embedding failing on every chunk
+    points to the setup (the model provider refusing calls, or the database
+    refusing writes), a failure on some chunks to something passing (a rate
+    limit, an unusable answer). Relation extraction failing on every chunk is
+    not enough on its own: with an LLM extractor the same model answered the
+    entity step. The cause itself is in the server log.
+    """
+    stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
+    if out.incomplete is not None:
+        stored.append((out.incomplete, out.chunks_indexed))
+    if not stored:
+        return None
+    what = "The document was" if out.document_id is not None else f"{len(stored)} file(s) were"
+    hints = [f"{what} stored incompletely (see incomplete)."]
+    chunks = sum(n for _, n in stored)
+    entities = sum(i.extraction_failed for i, _ in stored)
+    relations = sum(i.relations_failed for i, _ in stored)
+    embeddings = sum(i.not_embedded for i, _ in stored)
+    lost = []
+    if entities:
+        lost.append(f"entity extraction failed for {entities} of {chunks} chunk(s)")
+    if relations:
+        lost.append(f"relation extraction failed for {relations} of {chunks} chunk(s)")
+    if embeddings:
+        lost.append(f"{embeddings} of {chunks} chunk(s) were not embedded")
+    again = "call ingest again with the same input, which extracts such a document again in full"
+    if not lost:
+        hints.append(f"Some graph writes came up short; {again}.")
+        return " ".join(hints)
+    summary = "; ".join(lost)
+    hints.append(f"{summary[0].upper()}{summary[1:]}.")
+    # A document of this call stored in full shows the setup works, if it had
+    # chunks: an empty one made no model calls.
+    complete = any(
+        d.status in ("ingested", "reextracted", "updated") and d.chunks_indexed > 0
+        for d in out.documents
+    )
+    every_entity = 0 < chunks <= entities
+    # Only the relation count: a chunk whose entity step failed still gets a
+    # relation step, which may have succeeded.
+    every_relation = 0 < chunks <= relations
+    every_embedding = 0 < chunks <= embeddings
+    if not complete and (every_entity or every_embedding):
+        causes = []
+        if every_entity or every_relation:
+            causes.append("the model provider refusing calls (API key, model, quota)")
+        if every_embedding:
+            causes.append(
+                "the database refusing the vector writes"
+                if causes
+                else "the embedding provider refusing calls or the database refusing the "
+                "vector writes"
+            )
+        hints.append(
+            "A failure on every chunk points to the setup rather than a passing problem: "
+            f"most likely {', or '.join(causes)}; the server log has the cause. Tell the "
+            f"user; once it is fixed, {again}."
+        )
+    elif not complete and every_relation:
+        hints.append(
+            "Relation extraction failed on every chunk. With entities from a local model "
+            "(the default) that can be the model provider refusing calls (API key, model, "
+            "quota); with an LLM extractor the model answered the entity step and is "
+            "rejecting these requests instead. The server log has the cause. To complete "
+            f"it, {again}; if it fails the same way, tell the user."
+        )
+    else:
+        hints.append(
+            "A failure on some chunks is usually passing (a rate limit, an unusable answer; "
+            f"the server log has the cause). To complete it, {again}; tell the user if it "
+            "keeps failing."
+        )
+    return " ".join(hints)
 
 
 class GraphRAGToolkit:
@@ -1364,13 +1459,15 @@ class GraphRAGToolkit:
                     )
                 unchanged = (result.metadata or {}).get("skipped_unchanged")
                 status = "unchanged" if unchanged else "ingested"
+            incomplete = _incomplete(result)
             out = IngestResult(
                 document_id=result.document_info.uid,
-                status=status,
+                status="incomplete" if incomplete is not None else status,
                 chunks_indexed=result.chunks_indexed,
                 nodes_created=result.nodes_created,
                 relationships_created=result.relationships_created,
                 pruned=PrunedTypes.from_report(result.metadata.get("pruned")),
+                incomplete=incomplete,
             )
         else:
             out, failed_after_write = await self._ingest_files(
@@ -1379,7 +1476,7 @@ class GraphRAGToolkit:
         # Only a document written needs a finalize: an unchanged one or a file
         # refused before writing does not, but a file that failed later may
         # have left nodes behind.
-        written = ("ingested", "reextracted", "updated")
+        written = ("ingested", "reextracted", "updated", "incomplete")
         wrote = out.status in written or any(d.status in written for d in out.documents)
         wrote = wrote or failed_after_write
         finalize_error = None
@@ -1651,6 +1748,9 @@ class GraphRAGToolkit:
 
     def _ingest_hint(self, out: IngestResult) -> str | None:
         hints: list[str] = []
+        incomplete = _incomplete_hint(out)
+        if incomplete:
+            hints.append(incomplete)
         if out.failed:
             hints.append(f"{out.failed} file(s) failed; see each document's error.")
         if out.pruned is not None and out.pruned.missing_types:
