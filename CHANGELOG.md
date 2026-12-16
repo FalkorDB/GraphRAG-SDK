@@ -7,8 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Text-to-Cypher runs the generated query read-only.** With
+  `enable_cypher=True`, a question could steer the model into a write that
+  passed validation: a comment between a keyword and what follows it
+  (`SET/**/n.name`), or `//` inside a string, hid the write from the text
+  check, and the query ran as an ordinary write, changing or deleting every
+  node it matched. The query now runs with `GRAPH.RO_QUERY`, so FalkorDB
+  refuses any write. The validator also reads strings and comments as
+  FalkorDB does, so it rejects these forms and the model is asked again.
+- **A PDF is limited to 10,000 pages and 50,000,000 characters of text**, in
+  `PdfLoader` and in the toolkit's `ingest(files=...)`. A small PDF whose
+  pages all draw one shared content stream extracts to hundreds of times its
+  size (a 79 KB file to 30 million characters), all of it held in memory
+  before any limit applied; `max_file_bytes` bounds only the file. A PDF over
+  a limit now raises `LoaderError`: the page count is checked before any page
+  is read, and reading stops at the page that passes the text limit.
+  `PdfLoader(max_pages=..., max_chars=...)` sets the limits, and `None` lifts
+  one. **Breaking:** a PDF over either limit, which loaded before, is now
+  refused.
+- **The MCP server can serve HTTPS, and warns when it serves plain HTTP off
+  localhost.** Off localhost the bearer token is the only credential, and
+  the SSE server only spoke plain HTTP, so anyone on the network path could
+  read the token and replay it, with every tool served (the write tools
+  unless `--read-only`). `--ssl-certfile` / `--ssl-keyfile` (or
+  `GRAPHRAG_MCP_SSL_CERTFILE` / `GRAPHRAG_MCP_SSL_KEYFILE`, or `ssl_certfile=`
+  / `ssl_keyfile=` to `run("sse", ...)`) now serve HTTPS. Serving plain HTTP
+  off localhost still works, for a TLS-terminating proxy in front, but logs
+  a warning. A key file without a certificate, or a path that is not a
+  file, stops the server before it starts.
+- **On Windows, a file reached through a junction swapped in while it was
+  opened is refused.** Without `dir_fd`, the toolkit checks a file's path is
+  under `files_root` and then opens it by name, which follows a symlink or
+  junction swapped in between, so a file outside the root could be
+  previewed or ingested, or a hidden one inside it. The open file's own
+  path, from `GetFinalPathNameByHandleW`, must now be the path that was
+  validated, so a file reached through any link is refused. POSIX already
+  opened each folder without following links and is unchanged.
+
+- **The MCP server limits the tool calls it runs at once and its SSE
+  connections.** Every connection and call ran as soon as it came, so one
+  client holding the token, or any local one, could keep the database, the
+  model provider (and its bill) and the server busy for everyone. At most 16
+  tool calls now run at once across all clients; a call past that comes back
+  at once as a "busy" error the agent can retry; a cancelled call keeps its
+  place until the file work it started in worker threads ends, as a thread
+  cannot be stopped. At most 32 SSE connections
+  are served at once; one more is answered `503` with `Retry-After`. Set
+  them with `GraphRAGMCPServer(max_concurrent_calls=..., max_connections=...)`
+  (`None` lifts one), `--max-concurrent-calls` / `--max-connections` or
+  `GRAPHRAG_MCP_MAX_CONCURRENT_CALLS` / `GRAPHRAG_MCP_MAX_CONNECTIONS` (`0`
+  lifts one). A client that ran more calls at once than that now gets busy
+  errors for the extra ones.
+
 ### Fixed
 
+- **Text-to-Cypher keeps a generated query's string values and `path`
+  properties.** The fixes applied before a generated query runs also
+  rewrote text inside strings: `'shortestPath(x)'` was searched for as
+  `'(x)'`, and `'path = joy'` as `'joy'`. A property named `path` lost its
+  name (`d.path = 'a.md'` became `d.'a.md'`, which fails), and a `LIMIT` in
+  a string or comment kept the default `LIMIT 25` from being added. Strings,
+  backticked names and comments are now kept as written. A query ending in
+  `;` and a comment (`RETURN n; // done`) got `LIMIT 25` after the `;`, a
+  second statement that fails; the `;` is now dropped first.
 - **`update()` no longer drops entities or relationships when two chunks of a
   document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
   The chunk cache rebuilt both from one of them, so what only the other had
