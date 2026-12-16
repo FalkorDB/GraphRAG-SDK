@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -72,7 +73,11 @@ class Tracer:
     def __init__(self, service_name: str = "graphrag-sdk") -> None:
         self.service_name = service_name
         self._spans: list[Span] = []
-        self._active_span: Span | None = None
+        # The span stack belongs to the caller's context: threads and tasks that
+        # share one tracer must not become each other's parents.
+        self._active_span: ContextVar[Span | None] = ContextVar(
+            f"graphrag_sdk_active_span_{id(self)}", default=None
+        )
 
     @contextmanager
     def span(self, name: str, **metadata: Any) -> Generator[Span, None, None]:
@@ -87,17 +92,17 @@ class Tracer:
         """
         s = Span(name=name, metadata=metadata)
 
-        parent = self._active_span
+        parent = self._active_span.get()
         if parent is not None:
             parent.children.append(s)
 
-        self._active_span = s
+        token = self._active_span.set(s)
 
         try:
             yield s
         finally:
             s.end()
-            self._active_span = parent
+            self._active_span.reset(token)
 
             if parent is None:
                 self._spans.append(s)
@@ -135,4 +140,4 @@ class Tracer:
     def reset(self) -> None:
         """Clear all recorded spans."""
         self._spans.clear()
-        self._active_span = None
+        self._active_span.set(None)
