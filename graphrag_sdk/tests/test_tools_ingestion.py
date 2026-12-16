@@ -243,17 +243,62 @@ class TestFiles:
 
     def test_too_many_files_stops_at_the_first_one_over(self, corpus, monkeypatch):
         root = fs.resolve_root(corpus)
-        globs = []
-        list_files = fs.list_files
+        globs = set()
+        match_path = fs.match_path
 
-        def counting(root, pattern, *args, **kw):
-            globs.append(pattern)
-            return list_files(root, pattern, *args, **kw)
+        def counting(pattern, path):
+            globs.add(pattern)
+            return match_path(pattern, path)
 
-        monkeypatch.setattr(fs, "list_files", counting)
+        monkeypatch.setattr(fs, "match_path", counting)
         with pytest.raises(ToolError, match="at most 2"):
             fs.resolve_files(root, ["**/*", "notes/*"], max_files=2)
-        assert globs == ["**/*"]  # the second glob is never walked
+        assert globs == {"**/*"}  # the second glob is never matched
+
+    def test_the_root_is_walked_once_per_call(self, corpus, monkeypatch):
+        """200 copies of one glob, or many different globs, walk the files
+        root once, not once per glob."""
+        root = fs.resolve_root(corpus)
+        walks = []
+        real_walk = fs.os.walk
+
+        def counting(*args, **kwargs):
+            walks.append(args[0])
+            return real_walk(*args, **kwargs)
+
+        monkeypatch.setattr(fs.os, "walk", counting)
+        once = fs.resolve_files(root, ["**/*.md"])
+        assert len(walks) == 1
+        walks.clear()
+        assert fs.resolve_files(root, ["**/*.md"] * 200) == once
+        assert len(walks) == 1
+        walks.clear()
+        fs.resolve_files(root, ["**/*.md", "notes/*", "*.TXT", "**/*.MD"], max_files=50)
+        assert len(walks) == 1
+
+    def test_a_repeated_entry_is_read_once(self, corpus, monkeypatch):
+        root = fs.resolve_root(corpus)
+        calls = []
+        match_path = fs.match_path
+
+        def counting(pattern, path):
+            calls.append(pattern)
+            return match_path(pattern, path)
+
+        monkeypatch.setattr(fs, "match_path", counting)
+        fs.resolve_files(root, ["**/*.md"])
+        one = len(calls)
+        calls.clear()
+        fs.resolve_files(root, ["**/*.md", "**/*.MD", " **/*.md "] * 60)
+        assert len(calls) == one
+
+    def test_too_many_globs_over_a_big_root_are_refused(self, corpus, monkeypatch):
+        root = fs.resolve_root(corpus)
+        files = len(fs.list_files(root))
+        monkeypatch.setattr(fs, "MAX_GLOB_CHECKS", files * 2)
+        fs.resolve_files(root, ["**/*.md", "notes/*"], max_files=50)
+        with pytest.raises(ToolError, match="3 globs over the .* too many"):
+            fs.resolve_files(root, ["**/*.md", "notes/*", "*.txt"], max_files=50)
 
     @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
     def test_links_to_hidden_or_unsupported_files_are_not_listed(self, corpus):

@@ -28,6 +28,10 @@ SUPPORTED_SUFFIXES: tuple[str, ...] = (".txt", ".md", ".markdown", ".rst", ".pdf
 MAX_FILES_PER_CALL = 50
 #: Most folder entries one listing walks; a bigger tree needs a narrower pattern.
 MAX_WALK_ENTRIES = 100_000
+#: Most glob-to-file comparisons one ``resolve_files`` call makes: its
+#: different globs times the files under the root (20 globs over 100,000
+#: files, about two seconds).
+MAX_GLOB_CHECKS = 2_000_000
 #: Default largest file ``ingest(files=...)`` reads (50 MiB).
 MAX_FILE_BYTES = 50 * 1024 * 1024
 #: A text sample reads this many bytes per sample character, from the middle.
@@ -149,6 +153,50 @@ def _supported(name: str) -> bool:
     return name.lower().endswith(SUPPORTED_SUFFIXES)
 
 
+def _walk(root: Path, max_entries: int = MAX_WALK_ENTRIES) -> list[str]:
+    """Relative paths of the supported, not hidden names under ``root``.
+
+    Hidden folders are skipped and folder symlinks are not followed; a name
+    is not yet checked to be a file (see :func:`_checked`). Raises a
+    ToolError after ``max_entries`` entries.
+    """
+    found: list[str] = []
+    seen = 0
+    for folder, dirs, names in os.walk(root, followlinks=False):
+        seen += len(dirs) + len(names)
+        if seen > max_entries:
+            raise ToolError(
+                f"The files root holds more than {max_entries} entries.",
+                hint="Point files_root at the folder that holds the documents.",
+            )
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        base = Path(folder)
+        for name in names:
+            if not name.startswith(".") and _supported(name):
+                found.append((base / name).relative_to(root).as_posix())
+    return found
+
+
+def _checked(root: Path, rels: Sequence[str], listings: dict[Path, set[str]]) -> list[str]:
+    """The ``rels`` that are files whose canonical path is inside ``root``,
+    not hidden and supported: a file symlink pointing outside the root, or at
+    a hidden or unsupported file, is left out."""
+    kept: list[str] = []
+    for rel in rels:
+        path = root / rel
+        if not path.is_file():
+            continue
+        real = _canonical(root, path, listings)
+        if (
+            real is None
+            or any(p.startswith(".") for p in PurePosixPath(real).parts)
+            or not _supported(real)
+        ):
+            continue
+        kept.append(rel)
+    return kept
+
+
 def list_files(
     root: Path, pattern: str = "**/*", *, max_entries: int = MAX_WALK_ENTRIES
 ) -> list[str]:
@@ -162,34 +210,8 @@ def list_files(
     Blocking: call it from a worker thread in async code.
     """
     pattern = _check_relative(pattern)
-    found: list[str] = []
-    listings: dict[Path, set[str]] = {}
-    seen = 0
-    for folder, dirs, names in os.walk(root, followlinks=False):
-        seen += len(dirs) + len(names)
-        if seen > max_entries:
-            raise ToolError(
-                f"The files root holds more than {max_entries} entries.",
-                hint="Point files_root at the folder that holds the documents.",
-            )
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        base = Path(folder)
-        for name in names:
-            if name.startswith(".") or not _supported(name):
-                continue
-            path = base / name
-            rel = path.relative_to(root).as_posix()
-            if not (match_path(pattern, rel) and path.is_file()):
-                continue
-            real = _canonical(root, path, listings)
-            if (
-                real is None
-                or any(p.startswith(".") for p in PurePosixPath(real).parts)
-                or not _supported(real)
-            ):
-                continue
-            found.append(rel)
-    return sorted(found)
+    names = [rel for rel in _walk(root, max_entries) if match_path(pattern, rel)]
+    return sorted(_checked(root, names, {}))
 
 
 def resolve_files(
@@ -200,16 +222,39 @@ def resolve_files(
     Order follows ``entries`` (a glob's matches sorted), without repeats.
     Each path is the file's canonical one (symlinks resolved, names spelled
     as on disk), and two names of one file (a hard link) count once.
+
+    The root is walked at most once, whatever the number of globs; an entry
+    given twice is read once; and the globs, times the files under the root,
+    may make at most :data:`MAX_GLOB_CHECKS` comparisons.
     """
     out: list[str] = []
     seen: set[str | tuple[int, int]] = set()
     listings: dict[Path, set[str]] = {}
+    requested: set[str] = set()
+    walked: list[str] | None = None
+    globs = 0
     for entry in entries:
         text = _check_relative(entry)
         # A file whose name has '[' or '*' in it is that file, not a glob.
         literal = (root / text).is_file() and _inside(root, root / text)
-        if _GLOB_CHARS & set(text) and not literal:
-            matches = list_files(root, text)
+        is_glob = bool(_GLOB_CHARS & set(text)) and not literal
+        # Globs match case-insensitively, so *.MD repeats *.md.
+        key = f"glob:{text.lower()}" if is_glob else f"path:{text}"
+        if key in requested:
+            continue
+        requested.add(key)
+        if is_glob:
+            if walked is None:
+                walked = _walk(root)
+            globs += 1
+            if globs * len(walked) > MAX_GLOB_CHECKS:
+                raise ToolError(
+                    f"{globs} globs over the {len(walked):,} files under the files root "
+                    "are too many to match in one call.",
+                    hint="Use fewer, broader globs (such as docs/**/*.md), or split the call.",
+                )
+            names = sorted(rel for rel in walked if match_path(text, rel))
+            matches = sorted(_checked(root, names, listings))
             if not matches:
                 raise ToolError(
                     f"No supported file matches {entry!r}.",

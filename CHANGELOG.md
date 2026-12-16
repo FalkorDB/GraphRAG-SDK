@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer or `None`. New constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
   `MAX_GENERATED_QUERY_MS`; `generate_cypher()` and
   `execute_cypher_retrieval()` take `max_rows=`.
+- **An ingest call walks the files root once, however many globs it has.**
+  `ingest(files=[...])` takes up to 200 paths or globs, and each glob walked the
+  whole files root (up to 100,000 entries) before duplicates were dropped:
+  200 copies of one glob over 20,000 files took 80 s; now 0.4 s. A repeated
+  entry is read once (globs compare case-insensitively), and one call's globs
+  times the files under the root may make at most 2,000,000 comparisons
+  (`MAX_GLOB_CHECKS`, 20 globs over 100,000 files), or the call is refused.
 
 ## [1.8.0] - 2026-12-16
 
