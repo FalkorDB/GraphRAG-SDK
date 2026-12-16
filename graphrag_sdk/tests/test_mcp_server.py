@@ -18,6 +18,7 @@ from graphrag_sdk.core.exceptions import (
     DatabaseError,
     DatabaseUnavailableError,
     EmbeddingError,
+    EmbeddingTimeoutError,
     IngestionError,
     LatencyBudgetExceededError,
     LLMError,
@@ -153,6 +154,7 @@ class TestCallTool:
         [
             (LatencyBudgetExceededError("over"), "ran out of time"),
             (TimeoutError(), "ran out of time"),
+            (EmbeddingTimeoutError("slow"), "ran out of time"),
             (LLMError("Incorrect API key provided: sk-abcdef123456"), "model provider"),
             (EmbeddingError("401"), "model provider"),
             (DatabaseUnavailableError("down"), "could not be reached"),
@@ -556,6 +558,11 @@ class TestWrappedErrors:
         "outer, cause, expected",
         [
             (RetrieverError("x"), TimeoutError(), "ran out of time (TimeoutError)"),
+            (
+                RetrieverError("x"),
+                EmbeddingTimeoutError("slow"),
+                "ran out of time (EmbeddingTimeoutError)",
+            ),
             (RetrieverError("x"), EmbeddingError("401"), "model provider returned an error"),
             (RetrieverError("x"), DatabaseUnavailableError("down"), "could not be reached"),
             (RetrieverError("x"), DatabaseError("bad"), "rejected a query (DatabaseError)"),

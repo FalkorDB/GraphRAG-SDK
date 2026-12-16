@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was raised from (`raise ... from err`), so that failure points at the
   server's LLM or embedding setup, and an `ingest` that fails because the
   extraction model can't load gets the install hint instead of "internal
-  error".
+  error". An embedding call that times out (`EmbeddingTimeoutError`) gets the
+  timeout hint, as an LLM call that times out already did, not the API-key one.
 
 ## [1.8.0] - 2026-12-16
 

@@ -26,6 +26,7 @@ from graphrag_sdk.core.exceptions import (
     DatabaseError,
     DatabaseUnavailableError,
     EmbeddingError,
+    EmbeddingTimeoutError,
     LatencyBudgetExceededError,
     LLMError,
     LLMTimeoutError,
@@ -410,8 +411,17 @@ def _cause_advice(name: str, exc: BaseException) -> tuple[str, str] | None:
     time, the model provider, the database or the extraction model."""
     kind = type(exc).__name__
     root = (type(exc).__module__ or "").split(".")[0]
+    # Before the provider family: EmbeddingTimeoutError is an EmbeddingError,
+    # and a timeout's fix is a smaller call, not the API key.
     if isinstance(
-        exc, (LatencyBudgetExceededError, LLMTimeoutError, TimeoutError, asyncio.TimeoutError)
+        exc,
+        (
+            LatencyBudgetExceededError,
+            LLMTimeoutError,
+            EmbeddingTimeoutError,
+            TimeoutError,
+            asyncio.TimeoutError,
+        ),
     ):
         return (
             f"{name} ran out of time ({kind}).",
