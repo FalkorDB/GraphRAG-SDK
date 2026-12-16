@@ -5101,11 +5101,17 @@ class GraphRAG:
         string keeps the result JSON-serialisable — callers branch on
         ``entry.is_success`` or ``entry.error_type`` instead of catching
         an exception. This mirrors ``ingest()``'s batch contract.
-        A file whose writes came up short (a chunk's extraction or
-        relations failed, an edge the store dropped) is not an error: its
-        entry succeeds with ``result.metadata["incomplete_writes"]`` set,
-        and its Document holds no content hash, so passing the file again
-        re-runs it in full. Check that key to decide what to retry.
+        Partial work shows up in two ways. An ``added`` file, or a
+        ``modified`` one the graph never held (it falls through to
+        ``ingest()``), whose chunk failed extraction or relations, or whose
+        writes came up short, succeeds with
+        ``result.metadata["incomplete_writes"]`` set and no content hash, so
+        passing it again re-runs it in full. A ``modified`` file whose
+        Document exists goes through ``update()``: a failed or skipped chunk
+        is an ``ExtractionError`` entry and the previous version stays live,
+        while a write that came up short (an edge the store dropped) still
+        succeeds with ``incomplete_writes``. Retry on a failed entry and on
+        a successful one that carries that key.
 
         Order: deletes → updates → adds — this is part of the public
         contract, not a happens-to-work choice. Today MERGE-on-id makes
