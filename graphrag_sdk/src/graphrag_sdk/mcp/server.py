@@ -387,42 +387,83 @@ def redact(text: str) -> str:
     return text
 
 
-def describe_error(name: str, exc: BaseException) -> str:
-    """A tool-error message with a next step for an unexpected exception.
+#: How many ``raise ... from err`` links describe_error follows.
+_MAX_CAUSES = 5
 
-    Known families (timeouts, model provider, database, retrieval,
-    configuration) get their own advice. The exception's own message is
-    never included (a provider's error can quote an API key); the server
-    log has it.
+
+def _raised_from(exc: BaseException) -> Iterator[BaseException]:
+    """``exc``, then what it was raised from (``raise ... from err``), and so on.
+
+    Only explicit causes: an error raised *while handling* another (its
+    ``__context__``) may be a bug of its own, not that error's consequence.
     """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(seen) <= _MAX_CAUSES:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__
+
+
+def _cause_advice(name: str, exc: BaseException) -> tuple[str, str] | None:
+    """The message and hint for an error whose family says what went wrong:
+    time, the model provider, the database or the extraction model."""
     kind = type(exc).__name__
     root = (type(exc).__module__ or "").split(".")[0]
     if isinstance(
         exc, (LatencyBudgetExceededError, LLMTimeoutError, TimeoutError, asyncio.TimeoutError)
     ):
-        message = f"{name} ran out of time ({kind})."
-        hint = "Narrow the call (smaller top_k, fewer paths) and retry."
-    elif isinstance(exc, (LLMError, EmbeddingError)) or root in _PROVIDER_MODULES:
-        message = f"{name} failed: the model provider returned an error ({kind})."
-        hint = (
+        return (
+            f"{name} ran out of time ({kind}).",
+            "Narrow the call (smaller top_k, fewer paths) and retry.",
+        )
+    if isinstance(exc, (LLMError, EmbeddingError)) or root in _PROVIDER_MODULES:
+        return (
+            f"{name} failed: the model provider returned an error ({kind}).",
             "The server's LLM or embedding setup needs attention (API key, model, quota; "
             "details are in the server log). status and get_ontology need no "
-            "model and still work."
+            "model and still work.",
         )
-    elif isinstance(exc, (DatabaseUnavailableError, ConnectionError)) or root in _DATABASE_MODULES:
-        message = f"{name} failed: the graph database could not be reached ({kind})."
-        hint = "Check that FalkorDB is running and the server can reach it, then retry."
-    elif isinstance(exc, DatabaseError):
-        message = f"{name} failed: the graph database rejected a query ({kind})."
-        hint = "Retry once; if it fails again, use another tool (details are in the server log)."
-    elif isinstance(exc, RetrieverError):
-        message = f"{name} failed during retrieval ({kind})."
-        hint = "Retry with fewer paths."
-    elif isinstance(exc, ModelLoadError):
+    if isinstance(exc, (DatabaseUnavailableError, ConnectionError)) or root in _DATABASE_MODULES:
+        return (
+            f"{name} failed: the graph database could not be reached ({kind}).",
+            "Check that FalkorDB is running and the server can reach it, then retry.",
+        )
+    if isinstance(exc, DatabaseError):
+        return (
+            f"{name} failed: the graph database rejected a query ({kind}).",
+            "Retry once; if it fails again, use another tool (details are in the server log).",
+        )
+    if isinstance(exc, ModelLoadError):
         # ``hint`` is SDK-written (the model, what to install), not the
         # underlying error's text.
-        message = f"{name} failed: the entity-extraction model could not load ({kind})."
-        hint = redact(exc.hint)
+        return (
+            f"{name} failed: the entity-extraction model could not load ({kind}).",
+            redact(exc.hint),
+        )
+    return None
+
+
+def describe_error(name: str, exc: BaseException) -> str:
+    """A tool-error message with a next step for an unexpected exception.
+
+    Known families (timeouts, model provider, database, extraction model)
+    get their own advice, found on the exception or on what it was raised
+    from: a retrieval that failed because the API key is wrong arrives as a
+    ``RetrieverError`` raised from the provider's ``AuthenticationError``,
+    and its advice is about the key. Retrieval and configuration errors with
+    no such cause get theirs. The exception's own message is never included
+    (a provider's error can quote an API key); the server log has it.
+    """
+    for link in _raised_from(exc):
+        advice = _cause_advice(name, link)
+        if advice is not None:
+            message, hint = advice
+            return f"{message} Hint: {hint}"
+    kind = type(exc).__name__
+    if isinstance(exc, RetrieverError):
+        message = f"{name} failed during retrieval ({kind})."
+        hint = "Retry with fewer paths."
     elif isinstance(exc, (ConfigError, SchemaValidationError)):
         message = f"{name} failed: the server is misconfigured ({kind})."
         hint = (
