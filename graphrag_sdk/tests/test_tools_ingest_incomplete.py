@@ -301,8 +301,16 @@ class TestTheHintStatesWhatIsKnown:
 
     def test_relations_lost_after_the_entity_step_answered(self):
         # With extractor="llm" the entity call can succeed and the relation
-        # call fail: no claim that every LLM call failed.
+        # call fail on every chunk: not taken as a setup problem on its own.
         hint = self._hint(relations_failed=1)
         assert "Relation extraction failed for 1 of 1 chunk(s)" in hint
         assert "every LLM call" not in hint.lower()
+        assert "points to the setup" not in hint
+        assert "with an LLM extractor the model answered the entity step" in hint
+        assert "if it fails the same way, tell the user" in hint
         assert "embedding" not in hint
+
+    def test_an_entity_step_failing_on_every_chunk_points_to_the_setup(self):
+        hint = self._hint(extraction_failed=1)
+        assert "Entity extraction failed for 1 of 1 chunk(s)" in hint
+        assert "points to the setup" in hint and "API key" in hint

@@ -484,10 +484,12 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     on a local model, relation extraction may fail after an LLM answered the
     entity step, and a chunk has no embedding whether the embedding call or
     the vector write failed. So the hint states the counts and names the
-    likely causes: a failure on every chunk points to the setup (the model
-    provider refusing calls, or the database refusing writes), a failure on
-    some chunks to something passing (a rate limit, an unusable answer). The
-    cause itself is in the server log.
+    likely causes: an entity step or an embedding failing on every chunk
+    points to the setup (the model provider refusing calls, or the database
+    refusing writes), a failure on some chunks to something passing (a rate
+    limit, an unusable answer). Relation extraction failing on every chunk is
+    not enough on its own: with an LLM extractor the same model answered the
+    entity step. The cause itself is in the server log.
     """
     stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
     if out.incomplete is not None:
@@ -515,22 +517,32 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     hints.append(f"{summary[0].upper()}{summary[1:]}.")
     # A document of this call stored in full shows the setup works.
     complete = any(d.status in ("ingested", "reextracted", "updated") for d in out.documents)
-    every_extraction = 0 < chunks <= entities + relations
+    every_entity = 0 < chunks <= entities
+    every_relation = not every_entity and 0 < relations and chunks <= entities + relations
     every_embedding = 0 < chunks <= embeddings
-    if not complete and (every_extraction or every_embedding):
-        if every_extraction:
-            # The same provider usually serves the embeddings too.
-            cause = "the model provider refusing calls (API key, model, quota)"
-            if every_embedding:
-                cause += ", or the database refusing the vector writes"
-        else:
-            cause = (
-                "the embedding provider refusing calls or the database refusing the vector writes"
+    if not complete and (every_entity or every_embedding):
+        causes = []
+        if every_entity or every_relation:
+            causes.append("the model provider refusing calls (API key, model, quota)")
+        if every_embedding:
+            causes.append(
+                "the database refusing the vector writes"
+                if causes
+                else "the embedding provider refusing calls or the database refusing the "
+                "vector writes"
             )
         hints.append(
             "A failure on every chunk points to the setup rather than a passing problem: "
-            f"most likely {cause}; the server log has the cause. Tell the user; once it is "
-            f"fixed, {again}."
+            f"most likely {', or '.join(causes)}; the server log has the cause. Tell the "
+            f"user; once it is fixed, {again}."
+        )
+    elif not complete and every_relation:
+        hints.append(
+            "Relation extraction failed on every chunk. With entities from a local model "
+            "(the default) that can be the model provider refusing calls (API key, model, "
+            "quota); with an LLM extractor the model answered the entity step and is "
+            "rejecting these requests instead. The server log has the cause. To complete "
+            f"it, {again}; if it fails the same way, tell the user."
         )
     else:
         hints.append(

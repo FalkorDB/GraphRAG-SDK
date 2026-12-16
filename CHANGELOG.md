@@ -20,15 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose relation extraction failed (`relations_failed`) and that this run did
   not embed (`not_embedded`), and each shortfall as the pipeline reported it
   (`reported`). The counts say which chunks lost what, not why, so the hint
-  states them and names the likely cause: a failure on every chunk points to
-  the setup (most likely the model provider refusing calls, or for embeddings
-  the database refusing the writes), a failure on some chunks to something
-  passing. Calling `ingest` again with the same input extracts the document
-  again in full. The call still succeeds rather than returning an error, since
-  the document's other writes were made. `GraphRAG.ingest()` still returns
-  without raising; its result gains `metadata["chunks_embedded"]`, the chunks
-  this run embedded, beside `chunks_indexed`, which counts the chunks written
-  to the graph.
+  states them and names the likely cause: an entity step or an embedding
+  failing on every chunk points to the setup (most likely the model provider
+  refusing calls, or for embeddings the database refusing the writes), a
+  failure on some chunks to something passing. Relation extraction failing on
+  every chunk is not taken as a setup problem on its own, since with an LLM
+  extractor the same model answered the entity step. Calling `ingest` again
+  with the same input extracts the document again in full. The call still
+  succeeds rather than returning an error, since the document's other writes
+  were made. `GraphRAG.ingest()` still returns without raising; its result
+  gains `metadata["chunks_embedded"]`, the chunks this run embedded, beside
+  `chunks_indexed`, which counts the chunks written to the graph.
 
 ## [1.8.0] - 2026-12-16
 
