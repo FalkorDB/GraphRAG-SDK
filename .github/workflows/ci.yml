@@ -6,8 +6,18 @@ on:
   pull_request:
     branches: [main, staging]
   schedule:
-    # Weekly, so a new FalkorDB release is tested even when no PR is open.
-    - cron: "0 6 * * 1"
+    # Nightly, at the drivers' slot: the newest FalkorDB releases and the
+    # unreleased `edge` build, so a FalkorDB change that breaks the SDK shows
+    # up the next morning, not after it ships.
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      falkordb_image_tag:
+        description: >-
+          FalkorDB image tag for the integration job (edge, latest, v4.22.6,
+          6.2.1, ...). Empty: the pinned versions, as on a push.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -16,6 +26,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     defaults:
       run:
         working-directory: graphrag_sdk
@@ -32,6 +43,9 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    # A run takes 3 to 5 minutes. Without a limit a hung suite holds the
+    # runner for the 6-hour default, and the nightly alert waits as long.
+    timeout-minutes: 20
     strategy:
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
@@ -53,29 +67,148 @@ jobs:
   falkordb-versions:
     name: Resolve FalkorDB versions
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.resolve.outputs.matrix }}
+      # The pinned C version, whatever the event: Auryn records coverage on
+      # the engine and version pull requests are tested on.
+      pinned_c: ${{ steps.pinned.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Test the version resolver
+        # Standard library only, so nothing to install. A nightly matrix that
+        # lost its edge entry would pass without testing edge.
+        run: python3 -m unittest discover -s .github/scripts -v
       - name: C (4.x) and Rust (6.x) engine versions
         id: resolve
         # Pushes and pull requests test the pinned versions, so a FalkorDB
-        # release cannot turn CI red for code that did not change. The weekly
-        # run tests the newest releases instead, as an early warning.
+        # release cannot turn CI red for code that did not change. The nightly
+        # run tests the newest releases and `edge` instead, as an early
+        # warning; a manual run tests the tag it is given.
         env:
           EVENT: ${{ github.event_name }}
+          TAG: ${{ inputs.falkordb_image_tag }}
         run: |
-          if [ "$EVENT" = "schedule" ]; then
-            python3 .github/scripts/falkordb_versions.py --newest >> "$GITHUB_OUTPUT"
+          if [ -n "$TAG" ]; then
+            python3 .github/scripts/falkordb_versions.py --tag "$TAG" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT" = "schedule" ]; then
+            python3 .github/scripts/falkordb_versions.py --newest --edge >> "$GITHUB_OUTPUT"
           else
             python3 .github/scripts/falkordb_versions.py >> "$GITHUB_OUTPUT"
           fi
+      - name: Pinned C version (Auryn's coverage)
+        id: pinned
+        run: |
+          python3 .github/scripts/falkordb_versions.py | sed -n 's/^matrix=//p' \
+            | jq -r '"version=" + (.[] | select(.engine == "C") | .version)' >> "$GITHUB_OUTPUT"
+
+  # Test-impact analysis with Auryn (FalkorDB/auryn-test-impact): a pull request's
+  # integration jobs run only the tests that execute the code it changes.
+  # Auryn keeps a code graph of the SDK and each test's coverage in the Actions
+  # cache (an embedded FalkorDB; no server, no secrets). `record-coverage`
+  # refreshes them on every push to main; `select-tests` reads them on a pull
+  # request. Pushes, the nightly run and manual runs still run the whole suite.
+  select-tests:
+    name: Select tests (Auryn)
+    # Coverage is recorded on main: a pull request into staging runs the
+    # whole suite.
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    runs-on: ubuntu-latest
+    # Reads the graph and the diff; runs no test, so needs no server and no
+    # install of the SDK.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write   # to delete the PR's older graph cache entries
+    outputs:
+      run-all: ${{ steps.list.outputs.run-all }}
+      tests: ${{ steps.list.outputs.tests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2   # the merge commit and the base branch's tip, to diff
+      - id: auryn
+        uses: FalkorDB/auryn-test-impact@324fb945328415acfc994d9a1d0a545cb78a53b8 # v1.0.3
+        # A failure here runs the whole suite (`run-all` below), never fewer tests.
+        continue-on-error: true
+        with:
+          auryn-version: 1.3.0
+      - id: list
+        # The ids as a JSON array, a parametrized test once by its function
+        # (pytest then runs all its cases): some cases' ids are kilobytes long.
+        # A list still over 64 KB runs the whole suite instead: the integration
+        # job gets it through an environment variable (Linux: 128 KiB at most).
+        # A change to CI (the workflows, the pinned FalkorDB versions) or to
+        # docker-compose.yml changes how every test runs: the whole suite.
+        env:
+          OK: ${{ steps.auryn.outcome == 'success' }}
+          ALL: ${{ steps.auryn.outputs.run-all }}
+          FILE: ${{ steps.auryn.outputs.tests-file }}
+        run: |
+          if git diff --name-only HEAD^1 HEAD | grep -qE '^(\.github/|docker-compose\.yml$)'; then ALL=true; fi
+          tests=[]
+          if [ "$OK" = true ] && [ "$ALL" != true ]; then
+            tests=$(sed 's/\[.*$//' "$FILE" | sort -u | jq -R . | jq -s -c .)
+          fi
+          if [ "$OK" != true ] || [ "$ALL" = true ] || [ "${#tests}" -gt 65536 ]; then
+            echo "run-all=true" >> "$GITHUB_OUTPUT"; echo "tests=[]" >> "$GITHUB_OUTPUT"
+          else
+            echo "run-all=false" >> "$GITHUB_OUTPUT"; echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          fi
+
+  record-coverage:
+    name: Record coverage (Auryn)
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: falkordb-versions
+    runs-on: ubuntu-latest
+    # The whole suite under coverage, integration tests included: ~7 minutes.
+    timeout-minutes: 45
+    # One recording at a time, in push order: an older run finishing last
+    # would replace the newer graph in the cache.
+    concurrency:
+      group: auryn-record-coverage
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write   # to replace the graph's cache entry, not pile them up
+    services:
+      falkordb:
+        image: falkordb/falkordb:${{ needs.falkordb-versions.outputs.pinned_c }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      RUN_INTEGRATION: "1"
+      FALKOR_HOST: localhost
+      FALKOR_PORT: "6379"
+      FALKOR_TEST_ALLOW_6379: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+        working-directory: graphrag_sdk
+      # Runs the suite (found from graphrag_sdk/pyproject.toml) with this
+      # Python, recording what each test executes. A push re-records only the
+      # tests it affects; the nightly run re-records every test.
+      - uses: FalkorDB/auryn-test-impact@324fb945328415acfc994d9a1d0a545cb78a53b8 # v1.0.3
+        with:
+          auryn-version: 1.3.0
 
   integration:
     # Named by engine only: a name with the version in it changes with every
-    # bump, so it could never be a required check.
+    # bump, so it could never be a required check. `edge`, and a manual run's
+    # tag that is not a release, are named by the tag.
     name: Integration (FalkorDB ${{ matrix.engine }})
-    needs: falkordb-versions
+    needs: [falkordb-versions, select-tests]
+    # select-tests runs on pull requests only; skipped or failed, the whole
+    # suite runs.
+    if: ${{ !cancelled() && needs.falkordb-versions.result == 'success' }}
     runs-on: ubuntu-latest
     # A full run takes a few minutes; a hung server must not hold a runner
     # for the 6-hour default.
@@ -129,16 +262,22 @@ jobs:
           exit 1
       - name: Check the server is the engine under test
         # A matrix entry that silently ran against another image would report
-        # the wrong engine as passing.
+        # the wrong engine as passing. Only a release tag names a version to
+        # compare with: `edge` reports 999999, and `latest` moves.
         env:
           EXPECTED: ${{ matrix.version }}
         run: |
           python - <<'PY'
           import os, re, redis
-          major, minor, patch = map(int, re.match(r"v?(\d+)\.(\d+)\.(\d+)", os.environ["EXPECTED"]).groups())
           modules = redis.Redis(host="localhost", port=6379).module_list()
           graph = next(m for m in modules if m[b"name"] == b"graph")
           running = int(graph[b"ver"])
+          tag = os.environ["EXPECTED"]
+          release = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", tag)
+          if release is None:
+              print(f"FalkorDB graph module {running} (image tag {tag!r}, not a release: not compared)")
+              raise SystemExit(0)
+          major, minor, patch = map(int, release.groups())
           expected = major * 10000 + minor * 100 + patch
           print(f"FalkorDB graph module {running}, expected {expected}")
           assert running == expected, f"running {running}, expected {expected}"
@@ -148,4 +287,43 @@ jobs:
         # (the structured-ingestion, backfill, cached-extraction and
         # ontology-evolution suites) runs here against the live service. The
         # unit job skips them, so this is the only place they run at all.
-        run: python -m pytest tests/ -q
+        # On a pull request, both engines run the same tests: the ones Auryn
+        # selected (select-tests), or the whole suite when it could not tell,
+        # or when it failed.
+        env:
+          RUN_ALL: ${{ github.event_name != 'pull_request' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
+          SELECTED: ${{ needs.select-tests.outputs.tests }}
+        run: |
+          if [ "$RUN_ALL" = true ]; then
+            python -m pytest tests/ -q
+          else
+            # ids are relative to the repository root; this job runs in graphrag_sdk/
+            jq -r '.[]' <<<"$SELECTED" | sed 's#^graphrag_sdk/##' > "$RUNNER_TEMP/selected.txt"
+            if [ -s "$RUNNER_TEMP/selected.txt" ]; then
+              echo "Running the $(wc -l < "$RUNNER_TEMP/selected.txt") tests Auryn selected."
+              xargs -r -d '\n' -a "$RUNNER_TEMP/selected.txt" python -m pytest -q
+            else
+              echo "No tests selected: no test runs the code this pull request changes."
+            fi
+          fi
+
+  # A cron job has nobody watching it: GitHub only emails whoever last touched
+  # the cron line, so a red nightly would otherwise go unnoticed. The reporter
+  # is shared with the FalkorDB clients; it posts to the drivers' Google Chat,
+  # or opens a tracking issue when the webhook secret is missing.
+  report-scheduled-failure:
+    name: Report scheduled failure
+    needs: [lint, test, falkordb-versions, record-coverage, integration]
+    # `cancelled` as well as `failure`: a job stopped by its timeout reports
+    # `cancelled`, and a hung nightly is exactly what this alert is for.
+    if: ${{ always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    # Here, not only in the called workflow: a called workflow can only
+    # narrow the caller's token.
+    permissions:
+      issues: write
+    # Pinned, and only the one secret it declares is passed: a moving ref plus
+    # `secrets: inherit` would let a later upstream change run with this repo's
+    # secrets. Dependabot (github-actions) keeps the pin current.
+    uses: FalkorDB/.github/.github/workflows/report-scheduled-failure.yml@5bc03e48c5138ab972571e25eeb34e05c5c7a304 # 2026-10-19
+    secrets:
+      DRIVERS_GOOGLE_CHAT_WEBHOOK_URL: ${{ secrets.DRIVERS_GOOGLE_CHAT_WEBHOOK_URL }}

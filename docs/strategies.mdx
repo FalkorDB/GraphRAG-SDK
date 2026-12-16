@@ -462,7 +462,7 @@ await rag.ingest("doc.txt", extractor=MyExtraction())
 
 ### Built-in: CachedChunkExtraction
 
-A decorator around another `ExtractionStrategy`, behind `update(..., cache_unchanged_chunks=True)`. Chunks whose text is byte-identical to an existing chunk of the same document are rebuilt from the live graph instead of being sent to the LLM; only new or changed chunks are extracted. It fails open: a chunk the cache cannot rebuild is extracted normally. You rarely construct it yourself:
+A decorator around another `ExtractionStrategy`, behind `update(..., cache_unchanged_chunks=True)`. Chunks whose text is byte-identical to an existing chunk of the same document are rebuilt from the live graph instead of being sent to the LLM; only new or changed chunks are extracted. It fails open: a chunk the cache cannot rebuild is extracted normally, and so is text that more than one stored chunk of the document holds, since their extractions can differ. You rarely construct it yourself:
 
 ```python
 from graphrag_sdk import CachedChunkExtraction
