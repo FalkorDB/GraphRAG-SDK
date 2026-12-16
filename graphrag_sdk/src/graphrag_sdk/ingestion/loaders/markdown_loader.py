@@ -5,13 +5,87 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+from typing import Any
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentElement, DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.loaders.base import LoaderStrategy
+from graphrag_sdk.ingestion.loaders.pdf_loader import _check_limit
 
 logger = logging.getLogger(__name__)
+
+#: Most lines a Markdown file is parsed for its structure; checked before
+#: parsing. A longer file is read as plain text.
+MAX_MARKDOWN_LINES = 1_000_000
+#: Most parser tokens a Markdown file may make (a few hundred bytes each):
+#: past this, parsing stops and the file is read as plain text. Counted at
+#: each block, with a table's cells counted before the table is parsed.
+MAX_MARKDOWN_TOKENS = 200_000
+#: Most characters of a heading kept in the breadcrumbs of the elements under
+#: it (the heading's own element keeps all of it). The structural chunker
+#: puts the breadcrumbs before every element, so a long heading would
+#: otherwise be copied into the text once per paragraph below it.
+MAX_BREADCRUMB_CHARS = 200
+
+
+def _is_delimiter_row(line: str) -> bool:
+    """Whether ``line`` could be a table's delimiter row (``|---|:--:|``).
+
+    Looser than the table rule (any mix of ``|``, ``-``, ``:`` and spaces
+    with a ``-``), so a table is never missed, and linear in the line's length.
+    """
+    stripped = line.strip()
+    return "-" in stripped and not stripped.strip("|-: \t")
+
+
+def _crumb(title: str) -> str:
+    """``title`` as a breadcrumb: at most :data:`MAX_BREADCRUMB_CHARS` characters."""
+    if len(title) <= MAX_BREADCRUMB_CHARS:
+        return title
+    return title[: MAX_BREADCRUMB_CHARS - 1] + "…"
+
+
+class _OverBudget(Exception):
+    """The Markdown would make more parser tokens than allowed."""
+
+
+def _token_budget(max_tokens: int) -> Any:
+    """A block rule that matches nothing and stops the parse once the tokens
+    made so far, plus those of a table starting here, pass ``max_tokens``.
+
+    It runs first at every block, nested ones included. A table is the one
+    block that makes many tokens with no block inside it (three per cell and
+    two per row, and every row gets a cell per column), so its size is
+    counted, from its delimiter row and its row count, before the table rule
+    parses it.
+    """
+
+    def line_text(state: Any, line: int) -> str:
+        return state.src[state.bMarks[line] + state.tShift[line] : state.eMarks[line]]
+
+    def rule(state: Any, start_line: int, end_line: int, silent: bool) -> bool:
+        tokens = len(state.tokens)
+        if (
+            start_line + 1 < end_line
+            and "|" in line_text(state, start_line)
+            and _is_delimiter_row(line_text(state, start_line + 1))
+        ):
+            columns = line_text(state, start_line + 1).strip().strip("|").count("|") + 1
+            per_row = 3 * columns + 2
+            line, rows = start_line + 2, 1  # the header row; the delimiter makes none
+            while (
+                line < end_line
+                and not state.isEmpty(line)
+                and tokens + per_row * rows <= max_tokens
+            ):
+                line, rows = line + 1, rows + 1
+            tokens += per_row * rows + 6  # table, thead and tbody open and close
+        if tokens > max_tokens:
+            raise _OverBudget
+        return False
+
+    return rule
 
 
 class MarkdownLoader(LoaderStrategy):
@@ -20,10 +94,24 @@ class MarkdownLoader(LoaderStrategy):
     Parses the markdown structure (headers and paragraphs) to build
     a flat list of ``DocumentElement``s. Each element contains ``breadcrumbs``
     representing its header hierarchy, enabling precise structural chunking.
+
+    A file of more than ``max_lines`` lines, or one whose parse would make
+    more than ``max_tokens`` parser tokens, is read as plain text (no
+    elements): a few kilobytes of nested lists or table rows can make millions
+    of tokens, and so gigabytes of memory, before any later limit runs.
+    ``None`` lifts a limit.
     """
 
-    def __init__(self, encoding: str = "utf-8") -> None:
+    def __init__(
+        self,
+        encoding: str = "utf-8",
+        *,
+        max_lines: int | None = MAX_MARKDOWN_LINES,
+        max_tokens: int | None = MAX_MARKDOWN_TOKENS,
+    ) -> None:
         self.encoding = encoding
+        self.max_lines = _check_limit("max_lines", max_lines)
+        self.max_tokens = _check_limit("max_tokens", max_tokens)
 
     async def load(self, source: str, ctx: Context) -> DocumentOutput:
         ctx.log(f"Loading markdown file: {source}")
@@ -55,7 +143,12 @@ class MarkdownLoader(LoaderStrategy):
         )
 
     def _parse_markdown(self, text: str) -> list[DocumentElement]:
-        """Parse raw markdown text into structural DocumentElements."""
+        """Parse raw markdown text into structural DocumentElements.
+
+        Returns no elements (the file is then read as plain text) when it has
+        more than ``max_lines`` lines or would make more than ``max_tokens``
+        parser tokens.
+        """
         try:
             from markdown_it import MarkdownIt
         except ImportError:
@@ -64,8 +157,31 @@ class MarkdownLoader(LoaderStrategy):
                 "\n  pip install graphrag-sdk[markdown]"
             )
 
-        md = MarkdownIt("commonmark").enable("table")
-        tokens = md.parse(text)
+        lines = text.count("\n") + (not text.endswith("\n"))
+        if self.max_lines is not None and lines > self.max_lines:
+            logger.warning(
+                "Markdown has more than %d lines: read as plain text, without its structure.",
+                self.max_lines,
+            )
+            return []
+        # Only block structure is read: an inline token's raw ``content``,
+        # never the emphasis/link tokens the inline pass would add (it can
+        # make three tokens of every four characters).
+        md = MarkdownIt("commonmark").enable("table").disable("inline")
+        if self.max_tokens is not None:
+            md.block.ruler.before("table", "graphrag_token_budget", _token_budget(self.max_tokens))
+        try:
+            tokens = md.parse(text)
+            # The rule checks before each block; the last one may pass it.
+            if self.max_tokens is not None and len(tokens) > self.max_tokens:
+                raise _OverBudget
+        except _OverBudget:
+            logger.warning(
+                "Markdown would make more than %d parser tokens: read as plain "
+                "text, without its structure.",
+                self.max_tokens,
+            )
+            return []
         lines = text.split("\n")
 
         elements: list[DocumentElement] = []
@@ -123,7 +239,7 @@ class MarkdownLoader(LoaderStrategy):
                 while current_breadcrumbs and current_breadcrumbs[-1][0] >= level:
                     current_breadcrumbs.pop()
 
-                current_breadcrumbs.append((level, title))
+                current_breadcrumbs.append((level, _crumb(title)))
 
                 elements.append(
                     DocumentElement(

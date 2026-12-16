@@ -36,6 +36,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry is read once (globs compare case-insensitively), and one call's globs
   times the files under the root may make at most 2,000,000 comparisons
   (`MAX_GLOB_CHECKS`, 20 globs over 100,000 files), or the call is refused.
+- **Markdown is parsed for its structure only within a budget.** The
+  Markdown parser made about 600 MiB of state per MiB of headings or short
+  paragraphs (gigabytes for one file under the 50 MiB file limit), and a
+  table's rows multiply by its columns (1 MiB of wide tables ran for over
+  nine minutes). `MarkdownLoader` (and `ingest(files=...)`) now reads a file
+  of over 1,000,000 lines, or one that would make over 200,000 parser tokens,
+  as plain text, without its structure; a table is counted before it is
+  parsed. The largest of 420,882 real Markdown files measured makes 164,119
+  tokens. Each limit is a `MarkdownLoader(max_lines=, max_tokens=)` argument
+  (`None` lifts it). The parser's inline pass is off (only the block
+  structure was read), and a heading over 200 characters is cut to 200 in
+  the breadcrumbs below it: the structural chunker starts every element's
+  text with them, so six 16 KiB headings over 1,600 short paragraphs made
+  150 MiB of chunk text from a 100 KiB file.
 
 ## [1.8.0] - 2026-12-16
 

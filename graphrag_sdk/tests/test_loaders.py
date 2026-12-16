@@ -403,3 +403,110 @@ class TestMarkdownLoader:
         # Verify code block
         assert elements[5].type == "code"
         assert "def foo():" in elements[5].content
+
+
+class TestMarkdownLimits:
+    """A Markdown file is parsed for its structure only within line and
+    parser-token budgets; past them it is read as plain text (no elements)."""
+
+    @staticmethod
+    def parse(text, **limits):
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        return MarkdownLoader(**limits)._parse_markdown(text)
+
+    def test_many_headings_are_read_as_plain_text(self, caplog):
+        # 300,000 tokens' worth of headings: 600+ MiB of parser state before.
+        with caplog.at_level(logging.WARNING):
+            assert self.parse("# x\n" * 100_000) == []
+        assert "parser tokens" in caplog.text
+        assert len(self.parse("# x\n" * 100)) == 100
+
+    def test_a_wide_table_is_refused_before_it_is_parsed(self):
+        # 400 columns x 200 rows: a few KiB that makes 240,000 tokens.
+        table = "|" + "a|" * 400 + "\n|" + "-|" * 400 + "\n" + "x\n" * 200
+        assert self.parse(table) == []
+        small = "| a | b |\n|---|:-:|\n| 1 | 2 |\n"
+        assert [e.type for e in self.parse(small)] == ["table"]
+
+    def test_the_token_budget_counts_blocks_and_tables(self):
+        from markdown_it import MarkdownIt
+
+        text = "# t\n\n" + "para\n\n" * 20 + "| a | b |\n|---|---|\n" + "| 1 | 2 |\n" * 10
+        made = len(MarkdownIt("commonmark").enable("table").disable("inline").parse(text))
+        assert made == 63 + 94  # 21 blocks of 3 tokens, then the table
+        assert len(self.parse(text, max_tokens=None)) == 22
+        assert len(self.parse(text, max_tokens=made + 2)) == 22
+        assert self.parse(text, max_tokens=made - 1) == []
+        assert self.parse(text, max_tokens=60) == []  # stopped before the table
+        # The table is counted before it is parsed: 63 tokens so far is under
+        # 100, but the table would take them past it.
+        assert self.parse(text, max_tokens=100) == []
+
+    def test_too_many_lines_are_read_as_plain_text(self, caplog):
+        text = "# t\n" + "line\n" * 9
+        assert len(self.parse(text, max_lines=10)) == 2
+        assert len(self.parse(text.rstrip("\n"), max_lines=10)) == 2
+        with caplog.at_level(logging.WARNING):
+            assert self.parse(text + "one more\n", max_lines=10) == []
+        assert "more than 10 lines" in caplog.text
+
+    def test_a_long_heading_is_cut_in_the_breadcrumbs(self):
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MAX_BREADCRUMB_CHARS
+
+        title = "T" * 5_000
+        head, para = self.parse(f"# {title}\n\nbody\n")
+        assert head.content == title  # the heading keeps all of it
+        (crumb,) = para.breadcrumbs
+        assert len(crumb) == MAX_BREADCRUMB_CHARS and crumb.endswith("\u2026")
+        assert self.parse("# Short\n\nbody\n")[1].breadcrumbs == ["Short"]
+
+    async def test_long_headings_do_not_multiply_the_chunk_text(self, ctx):
+        """Every element's text starts with its breadcrumbs, so six long
+        headings over many short paragraphs made chunk text of the headings'
+        size times the paragraph count (150 MiB from a 100 KiB file)."""
+        from graphrag_sdk.ingestion.chunking_strategies import StructuralChunking
+        from graphrag_sdk.tools.files import document_from_bytes
+
+        text = "".join(f"{'#' * (i + 1)} {'T' * 16_384}\n\n" for i in range(6)) + "x\n\n" * 200
+        doc = document_from_bytes("a.md", text.encode())
+        chunks = await StructuralChunking().chunk_document(doc, ctx)
+        # About 0.33 MiB: each paragraph's text starts with ~1.2 KB of cut
+        # breadcrumbs. It was 19 MiB, and grows with the headings' length.
+        assert sum(len(c.text) for c in chunks.chunks) < 2**19
+
+    def test_delimiter_rows(self):
+        from graphrag_sdk.ingestion.loaders.markdown_loader import _is_delimiter_row
+
+        for row in ("|---|:--:|", "--- | ---", " :-: ", "|-|"):
+            assert _is_delimiter_row(row), row
+        for row in ("| a |", "|||", "", "-|" + " " * 100_000 + "x"):
+            assert not _is_delimiter_row(row), row[:20]
+
+    def test_normal_markdown_is_unchanged(self):
+        text = (
+            "# Title\n\nIntro with *emphasis* and a [link](http://x).\n\n"
+            "## Part\n\n- one\n- two\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+            "> quote\n\n```py\ncode\n```\n"
+        )
+        got = [(e.type, e.content, e.breadcrumbs) for e in self.parse(text)]
+        assert got == [
+            ("header", "Title", ["Title"]),
+            ("paragraph", "Intro with *emphasis* and a [link](http://x).", ["Title"]),
+            ("header", "Part", ["Title", "Part"]),
+            ("list", "- one\n- two", ["Title", "Part"]),
+            ("table", "| a | b |\n|---|---|\n| 1 | 2 |", ["Title", "Part"]),
+            ("blockquote", "> quote", ["Title", "Part"]),
+            ("code", "```py\ncode\n```", ["Title", "Part"]),
+        ]
+
+    def test_limits_must_be_positive_whole_numbers(self):
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        for bad in (0, -1, 1.5, True):
+            with pytest.raises(ValueError, match="max_lines"):
+                MarkdownLoader(max_lines=bad)
+            with pytest.raises(ValueError, match="max_tokens"):
+                MarkdownLoader(max_tokens=bad)
+        loader = MarkdownLoader(max_lines=None, max_tokens=None)
+        assert loader.max_lines is None and loader.max_tokens is None
