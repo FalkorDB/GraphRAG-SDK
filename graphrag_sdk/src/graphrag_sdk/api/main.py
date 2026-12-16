@@ -432,6 +432,9 @@ class GraphRAG:
         # Serialises the ontology writers; see _ontology_lock().
         self._ontology_write_lock: asyncio.Lock | None = None
         self._ontology_write_loop: asyncio.AbstractEventLoop | None = None
+        # Serialises ingest()'s hand-offs to update(); see _replace_lock().
+        self._replace_write_lock: asyncio.Lock | None = None
+        self._replace_write_loop: asyncio.AbstractEventLoop | None = None
         # The task running _initialize_ontology(); see _ensure_ontology_initialized().
         self._ontology_init_task: asyncio.Task[Any] | None = None
 
@@ -585,6 +588,20 @@ class GraphRAG:
             self._ontology_write_lock = asyncio.Lock()
             self._ontology_write_loop = loop
         return self._ontology_write_lock
+
+    def _replace_lock(self) -> asyncio.Lock:
+        """The lock ``ingest()`` holds while it hands a document to ``update()``.
+
+        A batch ingests in parallel, but updates run one at a time unless the
+        caller has checked that they share no entity (see ``apply_changes``'
+        ``update_concurrency``). Bound to the running loop, like
+        :meth:`_ontology_lock`.
+        """
+        loop = asyncio.get_running_loop()
+        if self._replace_write_lock is None or self._replace_write_loop is not loop:
+            self._replace_write_lock = asyncio.Lock()
+            self._replace_write_loop = loop
+        return self._replace_write_lock
 
     async def _initialize_ontology(self) -> None:
         """The body of :meth:`_ensure_ontology_initialized`; the caller holds the lock."""
@@ -2233,6 +2250,15 @@ class GraphRAG:
         unchanged content under a new ontology, chunker or extractor use
         ``update(..., force=True)``.
 
+        A Document already in the graph without a ``content_hash`` (an
+        earlier run ended incomplete, or it predates 1.1.0) is replaced,
+        not written onto: the call hands it to ``update()``, so whatever
+        that run wrote and this one does not is removed, and the result
+        is an ``UpdateResult`` with ``replaced_existing=True``. As with
+        ``update()``, a chunk that fails extraction again raises
+        ``ExtractionError`` and leaves the stored Document as it was;
+        ``auto`` and ``planner`` do not apply on that route.
+
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
             cross-document deduplication, entity/relationship embeddings,
@@ -3529,6 +3555,39 @@ class GraphRAG:
                     f"the existing document."
                 )
 
+        # A Document with no content_hash holds what an earlier run left
+        # incomplete (or predates 1.1.0). Writing onto it in place would add
+        # what was missing, keep whatever that run wrote and this one does
+        # not, and then certify the mix with the hash. update() writes the
+        # text under a pending id and swaps it in, so the old contribution is
+        # replaced; a table takes that route for any existing Document. The
+        # result is an UpdateResult, an IngestionResult with
+        # replaced_existing=True. auto/planner do not apply on this route.
+        if existing is not None and not existing.content_hash:
+            ctx.log(
+                f"ingest: '{resolved_id}' is in the graph without a content_hash "
+                "(an earlier write was incomplete); replacing it through update()"
+            )
+            async with self._replace_lock():
+                if text is not None and source == resolved_id:
+                    return await self.update(
+                        text=text,
+                        document_id=resolved_id,
+                        chunker=chunker,
+                        extractor=extractor,
+                        resolver=resolver,
+                        ctx=ctx,
+                    )
+                return await self.update(
+                    source,
+                    document_id=resolved_id,
+                    loader=loader,
+                    chunker=chunker,
+                    extractor=extractor,
+                    resolver=resolver,
+                    ctx=ctx,
+                )
+
         doc_info = DocumentInfo(uid=resolved_id, path=path_for_node)
 
         # Load the persisted ontology and register self.ontology before the
@@ -4404,9 +4463,17 @@ class GraphRAG:
                 extracted again, as is text that more than one stored
                 chunk of this document holds. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
-                (``cached_chunks`` / ``extracted_chunks``). Two semantic
+                (``cached_chunks`` / ``extracted_chunks``). A document
+                whose last write was incomplete (no ``content_hash``:
+                a chunk's extraction or relations failed, or a write came
+                up short) has every chunk extracted, as the next run of
+                such a document always is; a Document written before 1.1.0
+                has no hash either. Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
-                entities are NOT resurrected from unchanged chunks; (2)
+                entities are NOT resurrected from unchanged chunks, except
+                in such a document, whose every chunk is extracted again
+                and so brings them back (and may reword the summaries of
+                the entities it keeps); (2)
                 if the ontology, prompts, or model changed since ingest,
                 unchanged chunks keep their previously extracted data.
                 Leave ``False`` (the default) to force full re-extraction
@@ -4729,7 +4796,18 @@ class GraphRAG:
 
         active_extractor = extractor or self._default_extractor()
         cache_wrapper: CachedChunkExtraction | None = None
-        if cache_unchanged_chunks:
+        # No content_hash: the last ingest or update of this document left
+        # incomplete writes (a chunk whose extraction or relations failed, a
+        # dropped edge) and promised a full re-run. The cache rebuilds
+        # unchanged chunks from what is stored, so it would carry the gap
+        # forward and this update would record the hash over it.
+        cache_bypassed = cache_unchanged_chunks and not existing.content_hash
+        if cache_bypassed:
+            ctx.log(
+                f"update: '{resolved_id}' has no content_hash (its last write was "
+                "incomplete); extracting every chunk instead of using the cache"
+            )
+        elif cache_unchanged_chunks:
             cache_wrapper = CachedChunkExtraction(
                 inner=active_extractor,
                 graph_store=self._graph_store,
@@ -4772,6 +4850,11 @@ class GraphRAG:
             result_metadata["cache_stats"] = {
                 "cached_chunks": cache_wrapper.cached_chunk_count,
                 "extracted_chunks": cache_wrapper.extracted_chunk_count,
+            }
+        elif cache_bypassed:
+            result_metadata["cache_stats"] = {
+                "cached_chunks": 0,
+                "extracted_chunks": pipeline_result.chunks_indexed,
             }
         given = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
         defaulted = [name for name, value in given.items() if value is None]
@@ -5078,6 +5161,17 @@ class GraphRAG:
         string keeps the result JSON-serialisable — callers branch on
         ``entry.is_success`` or ``entry.error_type`` instead of catching
         an exception. This mirrors ``ingest()``'s batch contract.
+        Partial work shows up in two ways. An ``added`` file, or a
+        ``modified`` one the graph never held (it falls through to
+        ``ingest()``), whose chunk failed extraction or relations, or whose
+        writes came up short, succeeds with
+        ``result.metadata["incomplete_writes"]`` set and no content hash, so
+        passing it again re-runs it in full. A ``modified`` file whose
+        Document exists goes through ``update()``: a failed or skipped chunk
+        is an ``ExtractionError`` entry and the previous version stays live,
+        while a write that came up short (an edge the store dropped) still
+        succeeds with ``incomplete_writes``. Retry on a failed entry and on
+        a successful one that carries that key.
 
         Order: deletes → updates → adds — this is part of the public
         contract, not a happens-to-work choice. Today MERGE-on-id makes

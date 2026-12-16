@@ -1316,6 +1316,51 @@ class TestContentHashRequiresCompleteWrites:
         assert not self._hash_written(mock_graph_store)
         assert result.metadata["incomplete_writes"] == ["mentions 2/3"]
 
+    async def test_changed_text_retires_the_stored_hash_before_the_first_write(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """The Document upsert merges properties, so a hash certifying older
+        text would survive a run that ends incomplete. It goes first."""
+        from graphrag_sdk.core.models import DocumentRecord
+
+        pipeline = self._pipeline(mock_graph_store, mock_vector_store)
+        mock_graph_store.get_document_record = AsyncMock(
+            return_value=DocumentRecord(path="r.txt", content_hash="hash-of-older-text")
+        )
+        order: list[str] = []
+        mock_graph_store.clear_content_hash = AsyncMock(
+            side_effect=lambda uid: order.append(f"clear {uid}")
+        )
+        mock_graph_store.upsert_nodes = AsyncMock(
+            side_effect=lambda nodes: order.append("write") or len(nodes)
+        )
+        # Ends incomplete: the new hash is withheld.
+        mock_graph_store.upsert_relationships = AsyncMock(
+            side_effect=lambda rels: max(len(rels) - 1, 0)
+        )
+
+        result = await pipeline.run("r.txt", ctx)
+
+        assert result.metadata["incomplete_writes"]
+        assert not self._hash_written(mock_graph_store)
+        assert order[0] == f"clear {result.document_info.uid}"
+        mock_graph_store.clear_content_hash.assert_awaited_once()
+
+    @pytest.mark.parametrize("stored", ["no document", "no hash"])
+    async def test_a_document_without_a_stored_hash_is_not_touched(
+        self, ctx, mock_graph_store, mock_vector_store, stored
+    ):
+        from graphrag_sdk.core.models import DocumentRecord
+
+        pipeline = self._pipeline(mock_graph_store, mock_vector_store)
+        record = None if stored == "no document" else DocumentRecord(path="r.txt")
+        mock_graph_store.get_document_record = AsyncMock(return_value=record)
+
+        await pipeline.run("r.txt", ctx)
+
+        mock_graph_store.get_document_record.assert_awaited_once()
+        mock_graph_store.clear_content_hash.assert_not_awaited()
+
     @pytest.mark.parametrize(
         "dropped",
         [

@@ -95,6 +95,34 @@ counts tokens with its base chunker's tokenizer.
   failed or skipped chunk used to be reported while the update still cut over,
   deleting facts only the old chunks held. It now raises `ExtractionError`
   before writing any entity or relationship.
+- **A step-2 extraction reply that does not parse is reported as lost.** A
+  malformed reply, or one cut off at the output limit, was read as "this chunk
+  has no relations". The chunk kept its step-1 entities but was not listed, so
+  the missing relations went unnoticed. Such a chunk is now in
+  `relation_failed_chunks`, and the warning names the reason, so `update()`
+  keeps the previous version instead of cutting over without those relations.
+  A reply whose `entities` or `relationships` is not an array (`null`
+  included) counts the same way; it used to raise `TypeError` out of
+  extraction.
+- **`update(cache_unchanged_chunks=True)` no longer carries an incomplete
+  ingest forward.** A document whose last write was incomplete has no
+  `content_hash`, which promises a full re-run, but the cache rebuilt its
+  unchanged chunks from what was stored, gaps included, and the update then
+  recorded the hash. Such a document now has every chunk extracted.
+- **Re-ingesting changed text no longer keeps the old content hash.** The
+  Document upsert merges properties, so `ingest()` of new text under an id
+  whose Document held a hash kept that hash when the run ended incomplete;
+  a later `update()` back to the old text then returned `no_op=True` over
+  the new text's partial extraction. The old hash is now removed before
+  the first write (`GraphStore.clear_content_hash`).
+- **Retrying an incomplete `ingest()` replaces what the failed run wrote.**
+  A chunk whose relation step failed keeps its first-pass entities. A
+  retried `ingest()` of the same document wrote onto it, so an entity the
+  retry did not confirm stayed, and the retry's hash certified it. A
+  Document in the graph without a hash is now handed to `update()`, which
+  writes the text under a pending id and swaps it in; the call returns an
+  `UpdateResult` and, like `update()`, raises `ExtractionError` if a chunk
+  fails again. Tables already took this route.
 - **Chunker metadata no longer overwrites a Chunk's own fields**
   ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
   chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the

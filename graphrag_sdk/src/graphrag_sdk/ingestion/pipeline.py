@@ -368,6 +368,7 @@ class IngestionPipeline(LexicalGraphWriter):
             # failing every ingest with ``AttributeError``.
             doc_uid = document.document_info.uid
             get_record = getattr(self.graph_store, "get_document_record", None)
+            existing = None
             if doc_uid and get_record is not None:
                 existing = await get_record(doc_uid)
                 if existing is not None and existing.content_hash == content_hash:
@@ -404,6 +405,16 @@ class IngestionPipeline(LexicalGraphWriter):
             prepared = getattr(self.extractor, "prepare", lambda: None)()
             if inspect.isawaitable(prepared):
                 await prepared
+
+            # Changed text under an id that holds a hash: that hash certifies
+            # the old text, and the Document upsert (``SET n += ...``) would
+            # keep it. Retire it before the first write, so a run that ends
+            # incomplete leaves the document unhashed (re-run in full next
+            # time) instead of certified for text it no longer holds. A
+            # duck-typed store without the method keeps the old behaviour.
+            clear_hash = getattr(self.graph_store, "clear_content_hash", None)
+            if existing is not None and existing.content_hash and clear_hash is not None:
+                await clear_hash(doc_uid)
 
             # Step 3: Build lexical graph (MANDATORY — not a strategy).
             ctx.log("Step 3/9: Building lexical graph (provenance chain)")

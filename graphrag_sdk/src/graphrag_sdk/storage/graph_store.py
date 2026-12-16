@@ -1807,6 +1807,19 @@ class GraphStore:
     # Used by GraphRAG.update() / delete_document() / apply_changes().
     # Cypher stays here per the repository pattern — facade calls these.
 
+    async def clear_content_hash(self, document_id: str) -> None:
+        """Remove a Document's ``content_hash``; a missing Document is a no-op.
+
+        ``ingest()`` calls this before it writes changed text under an id
+        whose Document already holds a hash: upserts merge properties, so the
+        old hash would otherwise survive a run that ends incomplete and certify
+        text the graph no longer holds.
+        """
+        await self._conn.query(
+            "MATCH (d:Document {id: $id}) REMOVE d.content_hash",
+            {"id": document_id},
+        )
+
     async def get_document_record(self, document_id: str) -> DocumentRecord | None:
         """Return persisted Document state (``path``, ``content_hash``, ``kind``,
         ``table``, ``loader``) as a typed ``DocumentRecord``, or ``None`` if no
