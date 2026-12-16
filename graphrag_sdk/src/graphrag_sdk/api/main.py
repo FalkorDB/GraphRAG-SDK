@@ -4413,7 +4413,8 @@ class GraphRAG:
                 caveats: (1) the graph is the cache, so manually deleted
                 entities are NOT resurrected from unchanged chunks, except
                 in such a document, whose every chunk is extracted again
-                and so brings them back; (2)
+                and so brings them back (and may reword the summaries of
+                the entities it keeps); (2)
                 if the ontology, prompts, or model changed since ingest,
                 unchanged chunks keep their previously extracted data.
                 Leave ``False`` (the default) to force full re-extraction
