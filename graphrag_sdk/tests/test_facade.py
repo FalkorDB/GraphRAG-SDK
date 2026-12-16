@@ -1951,6 +1951,24 @@ class TestGraphRAGIngestValidation:
 # ── v1.1.0: Path-as-id, update, delete_document, apply_changes ──
 
 
+def _written_beyond_lexical_layer(store) -> list[str]:
+    """Labels and relationship types written to a mocked graph store, other than
+    the Document and Chunk provenance layer that update() drops on failure."""
+    labels = [
+        n.label
+        for call in store.upsert_nodes.await_args_list
+        for n in call.args[0]
+        if n.label not in {"Document", "Chunk"}
+    ]
+    types = [
+        r.type
+        for call in store.upsert_relationships.await_args_list
+        for r in call.args[0]
+        if r.type not in {"PART_OF", "NEXT_CHUNK"}
+    ]
+    return labels + types
+
+
 def _stub_graph_store_for_update(
     g: GraphRAG,
     *,
@@ -2273,6 +2291,88 @@ class TestGraphRAGUpdate:
         # The cutover still happens — crash-safety is untouched — but uncertified.
         graphrag._graph_store.rollforward_cutover.assert_awaited_once()
         assert graphrag._graph_store.rollforward_cutover.await_args.kwargs["content_hash"] is None
+
+    async def test_malformed_extraction_field_keeps_the_live_document(self, graphrag):
+        """galshubeli on #489: a model that answers ``"relationships": null`` is
+        not a successful extraction with no relationships. ``update()`` must not
+        cut over, or the old document's relationship facts are deleted and the
+        new content hash is stamped, so retrying the same text does nothing."""
+        import hashlib
+        import json
+
+        from graphrag_sdk.core.exceptions import ExtractionError
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
+            GraphExtraction,
+        )
+
+        ner = json.dumps([{"name": "Alice", "type": "Person"}, {"name": "Bob", "type": "Person"}])
+        entities = [{"name": "Alice", "type": "Person"}, {"name": "Bob", "type": "Person"}]
+        broken = json.dumps({"entities": entities, "relationships": None})
+        fine = json.dumps(
+            {
+                "entities": entities,
+                "relationships": [{"source": "Alice", "target": "Bob", "type": "KNOWS"}],
+            }
+        )
+        # The first update gets the broken reply, the retry gets the good one.
+        extractor = GraphExtraction(
+            llm=MockLLM(responses=[broken, fine]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[ner])),
+        )
+        text = "Alice knows Bob."
+        _stub_graph_store_for_update(
+            graphrag, existing_record={"path": "my-doc", "content_hash": "old-hash"}
+        )
+        store = graphrag._graph_store
+
+        with pytest.raises(ExtractionError, match="extraction was incomplete"):
+            await graphrag.update(text=text, document_id="my-doc", extractor=extractor)
+
+        # No entity or RELATES edge was written, and nothing of the live document
+        # was touched: no cutover, no stale-fact or orphan cleanup. The
+        # uncommitted pending copy was dropped.
+        assert _written_beyond_lexical_layer(store) == []
+        store.rollforward_cutover.assert_not_awaited()
+        store.mark_pending_committed.assert_not_awaited()
+        store.delete_stale_relationships.assert_not_awaited()
+        store.delete_orphan_entities.assert_not_awaited()
+        store.cleanup_pending_documents.assert_awaited_with("my-doc")
+
+        # The same input can be retried, and the complete extraction is certified.
+        result = await graphrag.update(text=text, document_id="my-doc", extractor=extractor)
+        assert result.replaced_existing is True
+        assert "incomplete_writes" not in result.metadata
+        store.rollforward_cutover.assert_awaited_once()
+        kwargs = store.rollforward_cutover.await_args.kwargs
+        assert kwargs["content_hash"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    async def test_null_entities_in_step_one_keeps_the_live_document(self, graphrag):
+        """The step-1 NER parser has the same distinction: ``{"entities": null}``
+        reports the chunk, it is not an empty extraction."""
+        import json
+
+        from graphrag_sdk.core.exceptions import ExtractionError
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
+            GraphExtraction,
+        )
+
+        extractor = GraphExtraction(
+            llm=MockLLM(responses=[json.dumps({"entities": [], "relationships": []})]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})])),
+        )
+        _stub_graph_store_for_update(
+            graphrag, existing_record={"path": "my-doc", "content_hash": "old-hash"}
+        )
+
+        with pytest.raises(ExtractionError):
+            await graphrag.update(
+                text="Alice knows Bob.", document_id="my-doc", extractor=extractor
+            )
+
+        assert _written_beyond_lexical_layer(graphrag._graph_store) == []
+        graphrag._graph_store.rollforward_cutover.assert_not_awaited()
 
     async def test_phase0_rolls_forward_committed_pending_without_hash(self, graphrag):
         """A COMMITTED pending with a path but no ``content_hash`` is what an

@@ -4330,6 +4330,14 @@ class GraphRAG:
         the document is promoted without one, so the next ``ingest()`` or
         ``update()`` re-runs and repairs it instead of skipping.
 
+        If extraction itself came back incomplete (a chunk's entity or
+        relationship step failed, or a model response had a malformed
+        ``entities`` / ``relationships`` field), ``update()`` raises
+        ``ExtractionError`` before anything but the pending Document and Chunk
+        nodes is written: the pending copy is dropped and the live document
+        keeps its chunks and relationship facts, so the same text can be
+        updated again.
+
         State-machine cutover (crash-safe). Columns:
         ``pend`` = pending Document exists;
         ``r2c`` = ``ready_to_commit`` marker on the pending;
@@ -4756,9 +4764,14 @@ class GraphRAG:
                 text=loaded_text if text is not None else None,
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
+                reject_incomplete_extraction=True,
             )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
+            # An incomplete extraction lands here too: the pipeline raises it
+            # right after extraction, before any entity or relationship is
+            # written, so dropping the pending Document and Chunk nodes leaves
+            # the graph as it was and the live document intact.
             # cleanup_pending_documents only removes pendings WITHOUT the
             # commit marker, so this is safe even under racing retries.
             try:
@@ -4768,6 +4781,7 @@ class GraphRAG:
             raise
 
         result_metadata = dict(pipeline_result.metadata)
+
         if cache_wrapper is not None:
             result_metadata["cache_stats"] = {
                 "cached_chunks": cache_wrapper.cached_chunk_count,

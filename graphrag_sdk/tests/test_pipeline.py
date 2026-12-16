@@ -477,6 +477,47 @@ class TestExtractionReportReachesCaller:
         assert len(set(report["failed_chunks"])) == 3
         assert report["extraction_failed"] is True
 
+    async def test_reject_incomplete_extraction_writes_no_graph_data(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """Failed chunks reject the run right after extraction, so no entity or
+        RELATES edge reaches the graph and the caller only has the lexical
+        layer to drop."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        pipeline = self._pipeline(self._ReportingExtractor(), mock_graph_store, mock_vector_store)
+        with pytest.raises(ExtractionError, match="1 chunk\\(s\\) \\(entities\\)"):
+            await pipeline.run("doc.txt", ctx, reject_incomplete_extraction=True)
+        written_labels = {
+            n.label for call in mock_graph_store.upsert_nodes.await_args_list for n in call.args[0]
+        }
+        written_types = {
+            r.type
+            for call in mock_graph_store.upsert_relationships.await_args_list
+            for r in call.args[0]
+        }
+        assert written_labels <= {"Document", "Chunk"}
+        assert written_types <= {"PART_OF", "NEXT_CHUNK"}
+        mock_vector_store.index_chunks.assert_not_awaited()
+
+    async def test_reject_incomplete_extraction_passes_a_complete_run(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        class _Clean(ExtractionStrategy):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[GraphNode(id="e1", label="Entity", properties={"name": "Test"})],
+                    chunks_attempted=len(chunks.chunks),
+                )
+
+        pipeline = self._pipeline(_Clean(), mock_graph_store, mock_vector_store)
+        result = await pipeline.run("doc.txt", ctx, reject_incomplete_extraction=True)
+        assert result.nodes_created == 1
+        written_labels = {
+            n.label for call in mock_graph_store.upsert_nodes.await_args_list for n in call.args[0]
+        }
+        assert "Entity" in written_labels
+
     async def test_run_clean_extraction_reports_no_failures(
         self, ctx, mock_graph_store, mock_vector_store
     ):
