@@ -601,10 +601,11 @@ class PrunedTypes(BaseModel):
 class IncompleteWrites(BaseModel):
     """What a stored document is missing: writes the pipeline reported short.
 
-    The counts are chunks. A model call that failed (a rejected key, a
-    rate limit, an unusable answer) shows up here rather than as an error:
-    the document's other writes were made. Its content hash is withheld, so
-    the next ingest of the same input extracts it again in full.
+    The counts are chunks, and say what each lost, not why: a model call
+    that failed (a rejected key, a rate limit, an unusable answer), a local
+    model, or a database write. They show up here rather than as an error,
+    as the document's other writes were made. Its content hash is withheld,
+    so the next ingest of the same input extracts it again in full.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -616,7 +617,11 @@ class IncompleteWrites(BaseModel):
         description="Chunks whose relation extraction failed: entities kept, relations lost.",
     )
     not_embedded: int = Field(
-        default=0, description="Chunks stored without an embedding: vector search misses them."
+        default=0,
+        description=(
+            "Chunks stored without an embedding (its call or its write failed): "
+            "vector search misses them."
+        ),
     )
     reported: list[str] = Field(
         default_factory=list, description="Each shortfall as the ingestion pipeline reported it."

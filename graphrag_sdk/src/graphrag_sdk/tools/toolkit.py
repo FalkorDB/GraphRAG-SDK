@@ -480,12 +480,14 @@ def _ingested(path: str, res: Any, status: str, plan: dict[str, Any] | None) -> 
 def _incomplete_hint(out: IngestResult) -> str | None:
     """Advice for documents stored with writes missing; ``None`` if there are none.
 
-    Whether every model call failed decides the advice: then the model setup
-    (a rejected key, a wrong model name, no quota) is the likely cause and the
-    user has to fix it; when only some failed, a retry usually completes the
-    document. The cause itself is not known here: the extractor and the
-    vector store keep only which chunks failed, and the provider's error is
-    in the server log.
+    The counts say which chunks lost what, not why: entity extraction may run
+    on a local model, relation extraction may fail after an LLM answered the
+    entity step, and a chunk has no embedding whether the embedding call or
+    the vector write failed. So the hint states the counts and names the
+    likely causes: a failure on every chunk points to the setup (the model
+    provider refusing calls, or the database refusing writes), a failure on
+    some chunks to something passing (a rate limit, an unusable answer). The
+    cause itself is in the server log.
     """
     stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
     if out.incomplete is not None:
@@ -494,37 +496,48 @@ def _incomplete_hint(out: IngestResult) -> str | None:
         return None
     what = "The document was" if out.document_id is not None else f"{len(stored)} file(s) were"
     hints = [f"{what} stored incompletely (see incomplete)."]
-    # A document of this call stored in full had its model calls answered.
-    complete = any(d.status in ("ingested", "reextracted", "updated") for d in out.documents)
-    llm = [(i, n) for i, n in stored if i.extraction_failed or i.relations_failed]
-    embed = [(i, n) for i, n in stored if i.not_embedded]
-    llm_all = bool(llm) and not complete and len(llm) == len(stored)
-    llm_all = llm_all and all(i.extraction_failed + i.relations_failed >= n for i, n in llm)
-    embed_all = bool(embed) and not complete and len(embed) == len(stored)
-    embed_all = embed_all and all(i.not_embedded >= n for i, n in embed)
-    calls = []
-    if llm:
-        calls.append("every LLM call" if llm_all else "some LLM calls")
-    if embed:
-        calls.append("every embedding call" if embed_all else "some embedding calls")
+    chunks = sum(n for _, n in stored)
+    entities = sum(i.extraction_failed for i, _ in stored)
+    relations = sum(i.relations_failed for i, _ in stored)
+    embeddings = sum(i.not_embedded for i, _ in stored)
+    lost = []
+    if entities:
+        lost.append(f"entity extraction failed for {entities} of {chunks} chunk(s)")
+    if relations:
+        lost.append(f"relation extraction failed for {relations} of {chunks} chunk(s)")
+    if embeddings:
+        lost.append(f"{embeddings} of {chunks} chunk(s) have no embedding")
     again = "call ingest again with the same input, which extracts such a document again in full"
-    if not calls:
+    if not lost:
         hints.append(f"Some graph writes came up short; {again}.")
-    else:
-        failed = " and ".join(calls) + " failed"
-        failed = failed[0].upper() + failed[1:]
-        if llm_all or embed_all:
-            hints.append(
-                f"{failed}: the server's model setup needs attention (API key, model, "
-                "quota; details are in the server log). Tell the user; once it is fixed, "
-                f"{again}."
-            )
+        return " ".join(hints)
+    summary = "; ".join(lost)
+    hints.append(f"{summary[0].upper()}{summary[1:]}.")
+    # A document of this call stored in full shows the setup works.
+    complete = any(d.status in ("ingested", "reextracted", "updated") for d in out.documents)
+    every_extraction = 0 < chunks <= entities + relations
+    every_embedding = 0 < chunks <= embeddings
+    if not complete and (every_extraction or every_embedding):
+        if every_extraction:
+            # The same provider usually serves the embeddings too.
+            cause = "the model provider refusing calls (API key, model, quota)"
+            if every_embedding:
+                cause += ", or the database refusing the vector writes"
         else:
-            hints.append(
-                f"{failed} (a rate limit, an unusable answer or the model setup; details "
-                f"are in the server log). To complete it, {again}; tell the user if it "
-                "keeps failing."
+            cause = (
+                "the embedding provider refusing calls or the database refusing the vector writes"
             )
+        hints.append(
+            "A failure on every chunk points to the setup rather than a passing problem: "
+            f"most likely {cause}; the server log has the cause. Tell the user; once it is "
+            f"fixed, {again}."
+        )
+    else:
+        hints.append(
+            "A failure on some chunks is usually passing (a rate limit, an unusable answer; "
+            f"the server log has the cause). To complete it, {again}; tell the user if it "
+            "keeps failing."
+        )
     return " ".join(hints)
 
 

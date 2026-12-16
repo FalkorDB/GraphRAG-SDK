@@ -19,10 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `incomplete` field: the chunks whose entity extraction failed
   (`extraction_failed`), whose relation extraction failed
   (`relations_failed`) and that have no embedding (`not_embedded`), and each
-  shortfall as the pipeline reported it (`reported`). The hint says whether
-  every LLM or embedding call failed, which points at the model setup (API
-  key, model, quota), or only some, and that calling `ingest` again with the
-  same input extracts the document again in full. The call still succeeds
+  shortfall as the pipeline reported it (`reported`). The counts say which
+  chunks lost what, not why, so the hint states them and names the likely
+  cause: a failure on every chunk points to the setup (most likely the model
+  provider refusing calls, or for embeddings the database refusing the
+  writes), a failure on some chunks to something passing. Calling `ingest`
+  again with the same input extracts the document again in full. The call still succeeds
   rather than returning an error, since the document's other writes were
   made. `GraphRAG.ingest()` still returns without raising; its result gains
   `metadata["chunks_embedded"]`, the chunks given an embedding, beside

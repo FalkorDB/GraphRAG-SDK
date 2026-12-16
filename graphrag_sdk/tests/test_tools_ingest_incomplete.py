@@ -150,7 +150,9 @@ class TestEveryModelCallFails:
         # their counts so the agent knows what is in the graph.
         assert reply["nodes_created"] == 2
         hint = reply["hint"]
-        assert "Every LLM call and every embedding call failed" in hint
+        assert "Relation extraction failed for 1 of 1 chunk(s)" in hint
+        assert "1 of 1 chunk(s) have no embedding" in hint
+        assert "A failure on every chunk points to the setup" in hint
         assert "API key" in hint and "server log" in hint
         assert "ingest again with the same input" in hint
         # Reported, not raised: the writes happened and the reply says what
@@ -184,8 +186,11 @@ class TestSomeChunksFail:
         assert reply["incomplete"]["extraction_failed"] == 0
         assert reply["incomplete"]["not_embedded"] == 1
         hint = reply["hint"]
-        assert "Some LLM calls and some embedding calls failed" in hint
-        assert "Every" not in hint
+        chunks = reply["chunks_indexed"]
+        assert f"Relation extraction failed for 1 of {chunks} chunk(s)" in hint
+        assert f"1 of {chunks} chunk(s) have no embedding" in hint
+        assert "A failure on some chunks is usually passing" in hint
+        assert "points to the setup" not in hint and "API key" not in hint
         assert "ingest again with the same input" in hint
         assert SECRET not in raw
 
@@ -268,3 +273,36 @@ class TestIncompleteIsAWrite:
 
         res = IngestionResult(document_info=DocumentInfo(uid="d1"), chunks_indexed=2)
         assert IncompleteWrites.from_metadata(res.metadata, res.chunks_indexed) is None
+
+
+class TestTheHintStatesWhatIsKnown:
+    """The counts say which chunks lost what, not that a provider refused."""
+
+    @staticmethod
+    def _hint(**counts: int) -> str:
+        from graphrag_sdk.tools.models import IncompleteWrites, IngestResult
+        from graphrag_sdk.tools.toolkit import _incomplete_hint
+
+        out = IngestResult(
+            document_id="d1",
+            status="incomplete",
+            chunks_indexed=1,
+            incomplete=IncompleteWrites(**counts, reported=["..."]),
+        )
+        return _incomplete_hint(out) or ""
+
+    def test_lost_vector_writes_are_not_blamed_on_the_key(self):
+        # index_chunks() reports 0 when the embedder answered but every
+        # vector write failed: the database is as likely as the provider.
+        hint = self._hint(not_embedded=1)
+        assert "1 of 1 chunk(s) have no embedding" in hint
+        assert "the database refusing the vector writes" in hint
+        assert "API key" not in hint
+
+    def test_relations_lost_after_the_entity_step_answered(self):
+        # With extractor="llm" the entity call can succeed and the relation
+        # call fail: no claim that every LLM call failed.
+        hint = self._hint(relations_failed=1)
+        assert "Relation extraction failed for 1 of 1 chunk(s)" in hint
+        assert "every LLM call" not in hint.lower()
+        assert "embedding" not in hint
