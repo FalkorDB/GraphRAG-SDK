@@ -515,8 +515,12 @@ def _incomplete_hint(out: IngestResult) -> str | None:
         return " ".join(hints)
     summary = "; ".join(lost)
     hints.append(f"{summary[0].upper()}{summary[1:]}.")
-    # A document of this call stored in full shows the setup works.
-    complete = any(d.status in ("ingested", "reextracted", "updated") for d in out.documents)
+    # A document of this call stored in full shows the setup works, if it had
+    # chunks: an empty one made no model calls.
+    complete = any(
+        d.status in ("ingested", "reextracted", "updated") and d.chunks_indexed > 0
+        for d in out.documents
+    )
     every_entity = 0 < chunks <= entities
     # Only the relation count: a chunk whose entity step failed still gets a
     # relation step, which may have succeeded.

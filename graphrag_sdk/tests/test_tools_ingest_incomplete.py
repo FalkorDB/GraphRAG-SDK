@@ -318,6 +318,25 @@ class TestTheHintStatesWhatIsKnown:
         assert "on every chunk" not in hint
         assert "A failure on some chunks is usually passing" in hint
 
+    def test_an_empty_file_does_not_vouch_for_the_setup(self):
+        from graphrag_sdk.tools.models import IncompleteWrites, IngestedDocument, IngestResult
+        from graphrag_sdk.tools.toolkit import _incomplete_hint
+
+        refused = IncompleteWrites(relations_failed=1, not_embedded=1, reported=["..."])
+        docs = [
+            # An empty file is stored in full without a single model call.
+            IngestedDocument(path="empty.txt", status="ingested", chunks_indexed=0),
+            IngestedDocument(
+                path="z.txt", status="incomplete", chunks_indexed=1, incomplete=refused
+            ),
+        ]
+        hint = _incomplete_hint(IngestResult(documents=docs)) or ""
+        assert "points to the setup" in hint and "API key" in hint
+
+        docs[0] = IngestedDocument(path="a.txt", status="ingested", chunks_indexed=1)
+        hint = _incomplete_hint(IngestResult(documents=docs)) or ""
+        assert "points to the setup" not in hint
+
     def test_an_entity_step_failing_on_every_chunk_points_to_the_setup(self):
         hint = self._hint(extraction_failed=1)
         assert "Entity extraction failed for 1 of 1 chunk(s)" in hint
