@@ -524,10 +524,10 @@ class TestWrappedErrors:
         return ProviderError(message)
 
     @staticmethod
-    def _raised_from(outer: BaseException, cause: BaseException) -> BaseException:
+    def _raised_from(outer: Exception, cause: BaseException) -> Exception:
         try:
             raise outer from cause
-        except BaseException as exc:  # noqa: BLE001 - the test builds the chain
+        except Exception as exc:
             return exc
 
     async def test_a_retrieval_that_failed_on_a_bad_key_points_at_the_key(self):
