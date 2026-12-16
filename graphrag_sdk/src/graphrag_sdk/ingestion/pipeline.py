@@ -544,8 +544,10 @@ class IngestionPipeline(LexicalGraphWriter):
             # ``chunks_indexed`` counts the chunks written to the graph; this
             # says how many of them this run embedded and stored, so a caller
             # need not parse ``incomplete_writes``. A chunk left out had its
-            # embedding call or its vector write fail; one an earlier run of
-            # the same text embedded keeps that vector. Absent when the store
+            # embedding call or its vector write fail. An ingest rewriting a
+            # chunk in place keeps the vector an earlier ingest stored for it;
+            # ``GraphRAG.update()`` writes new chunks under its pending id and
+            # deletes the old ones, vectors included. Absent when the store
             # reported no count (no embedder configured: nothing was attempted).
             if isinstance(indexed, int) and not isinstance(indexed, bool):
                 result_metadata["chunks_embedded"] = indexed

@@ -624,7 +624,9 @@ class IncompleteWrites(BaseModel):
         default=0,
         description=(
             "Chunks this run did not embed (the call or the vector write failed). "
-            "A chunk an earlier run of the same text embedded keeps that vector."
+            "An ingest that rewrites a chunk in place keeps the vector an earlier "
+            "ingest stored for it; an update or a reextract replaces the chunks, "
+            "vectors included."
         ),
     )
     reported: list[str] = Field(
