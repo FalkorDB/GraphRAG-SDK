@@ -1346,10 +1346,19 @@ class TestContentHashRequiresCompleteWrites:
         assert order[0] == f"clear {result.document_info.uid}"
         mock_graph_store.clear_content_hash.assert_awaited_once()
 
+    @pytest.mark.parametrize("stored", ["no document", "no hash"])
     async def test_a_document_without_a_stored_hash_is_not_touched(
-        self, ctx, mock_graph_store, mock_vector_store
+        self, ctx, mock_graph_store, mock_vector_store, stored
     ):
-        await self._pipeline(mock_graph_store, mock_vector_store).run("r.txt", ctx)
+        from graphrag_sdk.core.models import DocumentRecord
+
+        pipeline = self._pipeline(mock_graph_store, mock_vector_store)
+        record = None if stored == "no document" else DocumentRecord(path="r.txt")
+        mock_graph_store.get_document_record = AsyncMock(return_value=record)
+
+        await pipeline.run("r.txt", ctx)
+
+        mock_graph_store.get_document_record.assert_awaited_once()
         mock_graph_store.clear_content_hash.assert_not_awaited()
 
     @pytest.mark.parametrize(
