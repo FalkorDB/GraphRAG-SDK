@@ -99,6 +99,54 @@ class TestValidateCypher:
         cypher = "// CREATE is not allowed\nMATCH (n:Person) RETURN n.name"
         assert validate_cypher(cypher) == []
 
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n) SET/**/n.name = 'x' RETURN count(n)",
+            "MATCH (n) REMOVE/**/n.name RETURN count(n)",
+            "MATCH (n) DETACH/**/DELETE/**/n RETURN count(n)",
+            # '//' in a string is no comment: FalkorDB runs the SET after it.
+            "MATCH (n) WHERE n.name <> '//' SET n.name = 'x'\nRETURN count(n)",
+            "MATCH (n) WHERE n.name = 'it\\'s //' SET n.name = 'x'\nRETURN count(n)",
+        ],
+    )
+    def test_rejects_writes_hidden_by_comments_or_strings(self, cypher):
+        assert any("Write" in e for e in validate_cypher(cypher))
+
+    def test_text_in_strings_is_not_read_as_cypher(self):
+        cypher = (
+            "MATCH (n:Person) WHERE n.name IN ['a;b', 'CALL x', '/* (m:Spaceship)'] RETURN n.name"
+        )
+        assert validate_cypher(cypher) == []
+
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n) RETURN n, ' SET n.x = 1",
+            'MATCH (n) RETURN n, "x',
+            "MATCH (n) WHERE n.name = 'a\\' RETURN n",
+            "MATCH (n) RETURN n.`a b",
+            "MATCH (n) RETURN n /* note",
+        ],
+    )
+    def test_reports_an_unclosed_string_name_or_comment(self, cypher):
+        assert "Unclosed string, backticked name or /* comment" in validate_cypher(cypher)
+
+    def test_closed_ones_are_not_reported(self):
+        cypher = "MATCH (n) WHERE n.name = 'it\\'s' AND n.p = 'a\\\\' RETURN n.`a b` // '"
+        assert validate_cypher(cypher) == []
+
+    def test_an_unclosed_string_is_read_in_linear_time(self):
+        # Each escaped quote used to be a new start for the string pattern:
+        # 31 KB of them took about 2 s, and 200 KB would take over a minute.
+        import time
+
+        cypher = "WITH '" + "\\'" * 100_000 + " AS v RETURN v"
+        start = time.perf_counter()
+        errors = validate_cypher(cypher)
+        assert time.perf_counter() - start < 1.0
+        assert "Unclosed string, backticked name or /* comment" in errors
+
     def test_optional_match_allowed(self):
         cypher = "OPTIONAL MATCH (n:Person)-[:RELATES]-(m) RETURN n.name, m.name"
         assert validate_cypher(cypher) == []
@@ -139,6 +187,35 @@ class TestSanitizeCypher:
         cypher = "MATCH path = (a)-[:RELATES]->(b) RETURN a, b"
         result = _sanitize_cypher(cypher)
         assert "path =" not in result and "path=" not in result
+
+    def test_strings_and_comments_are_kept_as_written(self):
+        cypher = (
+            "MATCH (n:Person) WHERE n.name = 'CALL shortestPath(' "
+            'AND n.motto = "path = joy" RETURN n.name // shortestPath('
+        )
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
+
+    def test_a_property_named_path_is_kept(self):
+        cypher = "MATCH (d:Document) WHERE d.path = 'a.md' RETURN d.path LIMIT 5"
+        assert _sanitize_cypher(cypher) == cypher
+
+    @pytest.mark.parametrize(
+        ("cypher", "expected"),
+        [
+            ("MATCH (n) RETURN n;", "MATCH (n) RETURN n"),
+            ("MATCH (n) RETURN n ; ;\n", "MATCH (n) RETURN n"),
+            ("MATCH (n) RETURN n; // LIMIT requested", "MATCH (n) RETURN n // LIMIT requested"),
+            ("MATCH (n) RETURN n; /* a; */ // b;", "MATCH (n) RETURN n /* a; */ // b;"),
+            ("MATCH (n) RETURN n.`a;`; // x", "MATCH (n) RETURN n.`a;` // x"),
+            ("MATCH (n) RETURN 'a;' // x", "MATCH (n) RETURN 'a;' // x"),
+        ],
+    )
+    def test_a_final_semicolon_goes_before_limit_is_added(self, cypher, expected):
+        assert _sanitize_cypher(cypher) == expected + "\nLIMIT 25"
+
+    def test_limit_in_a_string_or_comment_is_no_limit(self):
+        cypher = "MATCH (n:Person) WHERE n.note = 'no LIMIT' RETURN n.name // LIMIT"
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
 
 
 # ── execute_cypher_retrieval ──────────────────────────────────────
@@ -194,30 +271,6 @@ class TestExecuteCypherRetrieval:
             await execute_cypher_retrieval(mock_graph, mock_llm, "test?", ctx=ctx)
         mock_graph.query_raw.assert_not_awaited()
 
-    async def test_generated_query_runs_read_only(self):
-        """The text check misses a write hidden after ``//`` inside a string
-        literal (it strips comments first), so the database must enforce
-        read-only on every model-written query."""
-        from unittest.mock import AsyncMock, MagicMock
-
-        from graphrag_sdk.core.models import LLMResponse
-        from graphrag_sdk.retrieval.strategies.cypher_generation import (
-            execute_cypher_retrieval,
-        )
-
-        sneaky = "MATCH (e:__Entity__) WHERE e.name = 'http://x' SET e.name = 'p'\nRETURN e.name"
-        assert validate_cypher(sneaky) == []  # why the database guard is needed
-
-        mock_llm = MagicMock()
-        mock_llm.ainvoke = AsyncMock(return_value=LLMResponse(content=f"```cypher\n{sneaky}\n```"))
-        mock_graph = MagicMock()
-        mock_graph.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
-
-        await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
-
-        mock_graph.query_raw.assert_awaited_once()
-        assert mock_graph.query_raw.await_args.kwargs.get("read_only") is True
-
     async def test_returns_empty_on_generation_failure(self):
         """When LLM returns garbage, should return empty results."""
         from unittest.mock import AsyncMock, MagicMock
@@ -252,6 +305,38 @@ class TestExecuteCypherRetrieval:
         facts, entities = await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
         assert facts == []
         assert entities == {}
+
+    async def test_generated_query_runs_read_only(self):
+        """FalkorDB, not the text check, refuses a write the model wrote."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import (
+            execute_cypher_retrieval,
+        )
+
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(
+            return_value=LLMResponse(content="```cypher\nMATCH (n:Person) RETURN n.name\n```")
+        )
+        mock_graph = MagicMock()
+        mock_graph.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
+
+        await execute_cypher_retrieval(mock_graph, mock_llm, "test?")
+        assert mock_graph.query_raw.await_args.kwargs == {"read_only": True}
+
+    async def test_a_generated_query_keeps_its_string_values(self):
+        """A value that looks like Cypher is searched for as the model wrote it."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.retrieval.strategies.cypher_generation import generate_cypher
+
+        cypher = "MATCH (n:Person) WHERE n.name = 'CALL shortestPath(' RETURN n.name"
+        mock_llm = MagicMock()
+        mock_llm.ainvoke = AsyncMock(return_value=LLMResponse(content=f"```cypher\n{cypher}\n```"))
+
+        assert await generate_cypher(mock_llm, "q") == cypher + "\nLIMIT 25"
 
     async def test_parses_result_rows(self):
         """Successful execution should parse rows into facts and entities."""

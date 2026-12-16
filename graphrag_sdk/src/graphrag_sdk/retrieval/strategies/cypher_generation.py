@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -106,6 +107,89 @@ _WRITE_KEYWORDS = re.compile(
     r"\b(CREATE|DELETE|DETACH|SET|REMOVE|MERGE|DROP|CALL\s+db\.idx)\b",
     re.IGNORECASE,
 )
+
+#: Strings, backticked names and comments, read left to right as FalkorDB
+#: reads them: a backslash escapes a quote, only a newline ends ``//``. One
+#: left open runs to the end of the query (FalkorDB refuses such a query), so
+#: each is matched once and a malformed query is read in linear time.
+_CYPHER_TOKENS = re.compile(
+    r"'(?:[^'\\]|\\.)*(?:'|\\?\Z)"
+    r'|"(?:[^"\\]|\\.)*(?:"|\\?\Z)'
+    r"|`[^`]*(?:`|\Z)"
+    r"|//[^\n]*"
+    r"|/\*.*?(?:\*/|\Z)",
+    re.DOTALL,
+)
+#: One of those tokens, closed.
+_CLOSED_TOKEN = re.compile(
+    r"'(?:[^'\\]|\\.)*'"
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|`[^`]*`"
+    r"|//.*"
+    r"|/\*.*\*/",
+    re.DOTALL,
+)
+
+
+def _left_open(cypher: str) -> bool:
+    """Whether a string, backticked name or ``/*`` comment is never closed."""
+    return any(not _CLOSED_TOKEN.fullmatch(m.group(0)) for m in _CYPHER_TOKENS.finditer(cypher))
+
+
+def _blank_strings_and_comments(cypher: str) -> str:
+    """``cypher`` with each string emptied and each comment made a space.
+
+    A comment becomes a space, as it separates tokens (``SET/**/n.x`` is a
+    ``SET``); a string is emptied so text in it (``'//'``, ``';'``) is not
+    read as a comment, a keyword or a statement break.
+    """
+
+    def blank(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("/"):
+            return " "
+        return token if token.startswith("`") else "''"
+
+    return _CYPHER_TOKENS.sub(blank, cypher)
+
+
+def _outside_strings_and_comments(cypher: str, rewrite: Callable[[str], str]) -> str:
+    """``cypher`` with ``rewrite`` applied to the text between its strings,
+    backticked names and comments, which are kept as written."""
+    parts: list[str] = []
+    end = 0
+    for match in _CYPHER_TOKENS.finditer(cypher):
+        parts.append(rewrite(cypher[end : match.start()]))
+        parts.append(match.group(0))
+        end = match.end()
+    parts.append(rewrite(cypher[end:]))
+    return "".join(parts)
+
+
+def _without_final_semicolons(cypher: str) -> str:
+    """``cypher`` without the ``;`` that only whitespace and comments follow,
+    so a clause can be added after it: ``RETURN n; // done`` gives
+    ``RETURN n // done``."""
+    pieces: list[tuple[str, bool]] = []  # (text, whether it is code)
+    end = 0
+    for match in _CYPHER_TOKENS.finditer(cypher):
+        pieces.append((cypher[end : match.start()], True))
+        pieces.append((match.group(0), False))
+        end = match.end()
+    pieces.append((cypher[end:], True))
+    for n in range(len(pieces) - 1, -1, -1):
+        text, is_code = pieces[n]
+        if not is_code:
+            if text.startswith("/"):  # a comment: look before it
+                continue
+            break  # a string or a backticked name
+        i = len(text)
+        while i and (text[i - 1].isspace() or text[i - 1] == ";"):
+            i -= 1
+        pieces[n] = (text[:i] + text[i:].replace(";", ""), True)
+        if i:
+            break
+    return "".join(text for text, _ in pieces)
 
 
 def _labels_from_ontology(ontology: Ontology | None) -> frozenset[str]:
@@ -432,21 +516,29 @@ def extract_cypher(text: str) -> str:
 def _sanitize_cypher(cypher: str) -> str:
     """Fix common LLM-generated Cypher issues before execution.
 
-    Catches patterns that would cause FalkorDB runtime errors.
+    Catches patterns that would cause FalkorDB runtime errors. Strings,
+    backticked names and comments are kept as written, so a value such as
+    ``'shortestPath('`` is searched for as given.
     """
-    # Remove shortestPath / allShortestPaths wrappers
-    cypher = re.sub(
-        r"\b(allShortestPaths|shortestPath)\s*\(",
-        "(",
-        cypher,
-        flags=re.IGNORECASE,
-    )
-    # Remove path variable assignments: "path = MATCH" -> "MATCH"
-    cypher = re.sub(r"\bpath\s*=\s*", "", cypher, flags=re.IGNORECASE)
 
-    # Add LIMIT if missing (prevent runaway scans)
-    if not re.search(r"\bLIMIT\b", cypher, re.IGNORECASE):
-        cypher = cypher.rstrip().rstrip(";") + "\nLIMIT 25"
+    def rewrite(code: str) -> str:
+        # Remove shortestPath / allShortestPaths wrappers
+        code = re.sub(
+            r"\b(allShortestPaths|shortestPath)\s*\(",
+            "(",
+            code,
+            flags=re.IGNORECASE,
+        )
+        # Remove path variable assignments: "MATCH path = (a)" -> "MATCH (a)";
+        # a property of that name (n.path = 'x') is kept.
+        return re.sub(r"(?<!\.)\bpath\s*=\s*", "", code, flags=re.IGNORECASE)
+
+    cypher = _outside_strings_and_comments(cypher, rewrite)
+
+    # Add LIMIT if missing (prevent runaway scans); one in a string is no LIMIT.
+    if not re.search(r"\bLIMIT\b", _blank_strings_and_comments(cypher), re.IGNORECASE):
+        # On a line of its own, so a trailing ``//`` comment ends before it.
+        cypher = _without_final_semicolons(cypher).rstrip() + "\nLIMIT 25"
 
     return cypher
 
@@ -486,7 +578,10 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     """Validate generated Cypher for safety and correctness.
 
     Uses an allowlist approach: the query must start with a read-only
-    keyword, and dangerous constructs are explicitly rejected.
+    keyword, and dangerous constructs are explicitly rejected. The checks
+    read the query with its strings emptied and its comments made spaces.
+    They tell the model what to fix on a retry; they are not what keeps a
+    query from writing: :func:`execute_cypher_retrieval` runs it read-only.
 
     When ``ontology`` is provided, label validation uses the labels declared
     in the ontology (plus structural labels); otherwise it falls back to the
@@ -500,14 +595,17 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
         errors.append("Empty Cypher query")
         return errors
 
-    # Normalize: strip comments and trailing semicolons
-    cypher_norm = re.sub(r"//.*?$", "", cypher, flags=re.MULTILINE)
-    cypher_norm = re.sub(r"/\*.*?\*/", "", cypher_norm, flags=re.DOTALL)
+    # Normalize: blank strings and comments, strip trailing semicolons
+    cypher_norm = _blank_strings_and_comments(cypher)
     cypher_norm = re.sub(r";\s*$", "", cypher_norm).strip()
 
     if not cypher_norm:
         errors.append("Cypher query is empty after removing comments")
         return errors
+
+    # An unclosed one runs to the end of the query, and FalkorDB refuses it.
+    if _left_open(cypher):
+        errors.append("Unclosed string, backticked name or /* comment")
 
     # Allowlist: must start with a read-only keyword
     if not re.match(r"^(MATCH|OPTIONAL\s+MATCH|UNWIND|WITH)\b", cypher_norm, re.IGNORECASE):
@@ -746,7 +844,9 @@ async def execute_cypher_retrieval(
 
     Results are intended to go DIRECTLY to the final LLM context
     (as a dedicated "Cypher Query Results" section), NOT through
-    the cosine reranker.
+    the cosine reranker. The generated query runs read-only
+    (``GRAPH.RO_QUERY``), so the database refuses a write whatever the
+    model wrote.
 
     Returns:
         fact_strings: Formatted rows from Cypher execution.
@@ -764,10 +864,8 @@ async def execute_cypher_retrieval(
     try:
         if ctx is not None:
             ctx.ensure_budget("Cypher execution")
-        # The model wrote this query. ``validate_cypher`` is a text check and
-        # can be fooled (it strips ``//`` comments, also inside a string
-        # literal, before looking for writes), so the database enforces
-        # read-only: GRAPH.RO_QUERY rejects any write.
+        # GRAPH.RO_QUERY: FalkorDB refuses any write the model slipped past
+        # validate_cypher, which is a text check and not the safeguard.
         result = await graph_store.query_raw(cypher, read_only=True)
     except LatencyBudgetExceededError:
         raise

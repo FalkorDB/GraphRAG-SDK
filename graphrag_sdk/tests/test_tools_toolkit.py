@@ -679,6 +679,42 @@ class TestCheckCitations:
         assert not result.grounded and result.invalid == [1]
 
 
+class TestInThread:
+    """The toolkit's worker threads: a cancel waits for the thread to end."""
+
+    async def test_returns_the_result_and_raises_the_error(self):
+        from graphrag_sdk.tools.toolkit import _in_thread
+
+        assert await _in_thread(lambda a, b=0: a + b, 2, b=3) == 5
+        with pytest.raises(ZeroDivisionError):
+            await _in_thread(lambda: 1 / 0)
+
+    async def test_a_cancel_waits_for_the_thread(self):
+        import threading
+
+        from graphrag_sdk.tools.toolkit import _in_thread
+
+        started, release, ended = threading.Event(), threading.Event(), threading.Event()
+
+        def work() -> None:
+            started.set()
+            release.wait(5)
+            ended.set()
+            raise RuntimeError("done late")  # dropped: the cancel wins
+
+        task = asyncio.create_task(_in_thread(work))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        for _ in range(2):  # a second cancel waits too
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ended.is_set()
+
+
 # ── Write tools ────────────────────────────────────────────────────
 
 
