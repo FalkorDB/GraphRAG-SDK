@@ -415,6 +415,63 @@ class TestIncrementalUpdateInvariants:
         record = await rag._graph_store.get_document_record("doc-A")
         assert record is not None and record.content_hash == first.content_hash
 
+    async def test_retrying_an_incomplete_ingest_replaces_what_it_left(
+        self, real_falkordb_rag_factory, resolver
+    ):
+        """A failed step 2 keeps the chunk's step-1 entities, unverified. A
+        retried ingest() of the same text whose step 2 drops one of them must
+        not certify it with the hash: the hashless Document is replaced through
+        update(), not written onto."""
+        import json
+
+        from graphrag_sdk.core.models import ExtractedEntity
+        from graphrag_sdk.ingestion.extraction_strategies import (
+            EntityExtractor,
+            GraphExtraction,
+        )
+
+        from .conftest import MockLLM
+
+        class _CarolAndDave(EntityExtractor):
+            async def extract_entities(self, text, entity_types, source_chunk_id):
+                return [
+                    ExtractedEntity(
+                        name=name,
+                        type="Person",
+                        description="here",
+                        source_chunk_ids=[source_chunk_id],
+                    )
+                    for name in ("Carol", "Dave")
+                ]
+
+        carol_only = json.dumps(
+            {
+                "entities": [{"name": "Carol", "type": "Person", "description": "here"}],
+                "relationships": [],
+            }
+        )
+        llm = MockLLM(responses=['{"entities": [', carol_only], strict=True)
+        extractor = GraphExtraction(llm, entity_extractor=_CarolAndDave())
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        text = "Carol is here."
+
+        async def ingest():
+            return await rag.ingest(
+                text=text, document_id="doc-A", extractor=extractor, resolver=resolver
+            )
+
+        partial = await ingest()
+        assert partial.metadata.get("incomplete_writes")
+        assert await _entity_count(rag, "Dave") == 1, "step 1's unverified entity was written"
+
+        retry = await ingest()
+        assert await _entity_count(rag, "Dave") == 0, "the failed run's entity was kept"
+        assert await _entity_count(rag, "Carol") == 1
+        assert getattr(retry, "replaced_existing", False), "the retry wrote onto it"
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and record.content_hash
+        assert (await ingest()).metadata.get("skipped_unchanged")
+
     async def test_concurrent_updates_preserve_shared_entity(
         self, real_falkordb_rag_factory, scripted_llm, resolver
     ):

@@ -432,6 +432,9 @@ class GraphRAG:
         # Serialises the ontology writers; see _ontology_lock().
         self._ontology_write_lock: asyncio.Lock | None = None
         self._ontology_write_loop: asyncio.AbstractEventLoop | None = None
+        # Serialises ingest()'s hand-offs to update(); see _replace_lock().
+        self._replace_write_lock: asyncio.Lock | None = None
+        self._replace_write_loop: asyncio.AbstractEventLoop | None = None
         # The task running _initialize_ontology(); see _ensure_ontology_initialized().
         self._ontology_init_task: asyncio.Task[Any] | None = None
 
@@ -585,6 +588,20 @@ class GraphRAG:
             self._ontology_write_lock = asyncio.Lock()
             self._ontology_write_loop = loop
         return self._ontology_write_lock
+
+    def _replace_lock(self) -> asyncio.Lock:
+        """The lock ``ingest()`` holds while it hands a document to ``update()``.
+
+        A batch ingests in parallel, but updates run one at a time unless the
+        caller has checked that they share no entity (see ``apply_changes``'
+        ``update_concurrency``). Bound to the running loop, like
+        :meth:`_ontology_lock`.
+        """
+        loop = asyncio.get_running_loop()
+        if self._replace_write_lock is None or self._replace_write_loop is not loop:
+            self._replace_write_lock = asyncio.Lock()
+            self._replace_write_loop = loop
+        return self._replace_write_lock
 
     async def _initialize_ontology(self) -> None:
         """The body of :meth:`_ensure_ontology_initialized`; the caller holds the lock."""
@@ -2233,6 +2250,15 @@ class GraphRAG:
         unchanged content under a new ontology, chunker or extractor use
         ``update(..., force=True)``.
 
+        A Document already in the graph without a ``content_hash`` (an
+        earlier run ended incomplete, or it predates 1.1.0) is replaced,
+        not written onto: the call hands it to ``update()``, so whatever
+        that run wrote and this one does not is removed, and the result
+        is an ``UpdateResult`` with ``replaced_existing=True``. As with
+        ``update()``, a chunk that fails extraction again raises
+        ``ExtractionError`` and leaves the stored Document as it was;
+        ``auto`` and ``planner`` do not apply on that route.
+
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
             cross-document deduplication, entity/relationship embeddings,
@@ -3527,6 +3553,39 @@ class GraphRAG:
                     f"'{existing_path}'; refusing to rebind to '{path_for_node}'. "
                     f"Pass an explicit document_id, or call update() to replace "
                     f"the existing document."
+                )
+
+        # A Document with no content_hash holds what an earlier run left
+        # incomplete (or predates 1.1.0). Writing onto it in place would add
+        # what was missing, keep whatever that run wrote and this one does
+        # not, and then certify the mix with the hash. update() writes the
+        # text under a pending id and swaps it in, so the old contribution is
+        # replaced; a table takes that route for any existing Document. The
+        # result is an UpdateResult, an IngestionResult with
+        # replaced_existing=True. auto/planner do not apply on this route.
+        if existing is not None and not existing.content_hash:
+            ctx.log(
+                f"ingest: '{resolved_id}' is in the graph without a content_hash "
+                "(an earlier write was incomplete); replacing it through update()"
+            )
+            async with self._replace_lock():
+                if text is not None and source == resolved_id:
+                    return await self.update(
+                        text=text,
+                        document_id=resolved_id,
+                        chunker=chunker,
+                        extractor=extractor,
+                        resolver=resolver,
+                        ctx=ctx,
+                    )
+                return await self.update(
+                    source,
+                    document_id=resolved_id,
+                    loader=loader,
+                    chunker=chunker,
+                    extractor=extractor,
+                    resolver=resolver,
+                    ctx=ctx,
                 )
 
         doc_info = DocumentInfo(uid=resolved_id, path=path_for_node)
