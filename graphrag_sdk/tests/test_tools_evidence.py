@@ -257,6 +257,23 @@ class TestGroundAnswer:
         assert g.grounded and g.cited == [1] and g.invalid == []
         assert g.answer == "Use ```x[9]``` here [1]."
 
+    def test_inline_span_closes_on_a_run_of_its_own_length(self):
+        # The single backticks inside the triple-backtick span are content, so
+        # the [1] between them is code; the one after the span counts.
+        g = ground_answer("Use ```x` [1] `y``` here [2].", ledger(2))
+        assert g.cited == [2] and g.invalid == []
+        assert g.answer == "Use ```x` [1] `y``` here [2]."
+
+    def test_four_backtick_inline_span_hides_its_own_marker_only(self):
+        g = ground_answer("Use ````x[9]```` here [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "Use ````x[9]```` here [1]."
+
+    def test_inline_span_with_no_matching_run_is_not_code(self):
+        # `` opens, but only a single ` follows: nothing closes it.
+        g = ground_answer("Use ``x` [1] here.", ledger(1))
+        assert g.grounded and g.cited == [1]
+
     def test_long_backtick_runs_are_matched_in_linear_time(self):
         # A fence opened by N backticks and a following run of N-1 once cost
         # O(N^2) and held the event loop; the bound is far above the linear time.

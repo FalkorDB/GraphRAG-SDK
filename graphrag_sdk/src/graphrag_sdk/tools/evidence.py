@@ -30,13 +30,14 @@ _MAX_RANGE = 50
 #: long as the one that opened it (indentation and trailing blanks allowed), so
 #: a ```` block may hold ``` lines and a run in the middle of a line closes
 #: nothing. A backtick fence has no backtick on its opening line; ```code```
-#: is an inline span. An opener is tried only at the start of a run and a
-#: closer only at a line start, compared with the rest of its own line, so
-#: matching stays linear in the text length.
+#: is an inline span. An inline span (one line) closes on a backtick run of
+#: exactly the length that opened it, so ``a ` b`` is one span. An opener is
+#: tried only at the start of a run and a closer only at a line start (fence)
+#: or a run start (span), so matching stays near-linear in the text length.
 _CODE_RE = re.compile(
     r"(?<!`)(`{3,})(?=[^`\n]*$)[\s\S]*?(?:^[^\S\n]*\1`*[^\S\n]*$|\Z)"
     r"|(?<!~)(~{3,})[\s\S]*?(?:^[^\S\n]*\2~*[^\S\n]*$|\Z)"
-    r"|`[^`\n]*`",
+    r"|(?<!`)(`+)(?!`)[^\n]*?(?<!`)\3(?!`)",
     re.MULTILINE,
 )
 #: Stands in for a removed marker until the whitespace around it is tidied.
