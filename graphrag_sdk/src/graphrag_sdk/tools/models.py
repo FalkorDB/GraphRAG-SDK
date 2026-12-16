@@ -647,11 +647,6 @@ class IncompleteWrites(BaseModel):
             reported=reported,
         )
 
-    @property
-    def model_calls_failed(self) -> bool:
-        """True when an LLM or embedding call is among the shortfalls."""
-        return bool(self.extraction_failed or self.relations_failed or self.not_embedded)
-
 
 class IngestedDocument(BaseModel):
     """The outcome for one file of an ingest call."""
