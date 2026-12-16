@@ -547,6 +547,37 @@ class TestLimits:
         assert (await server.call_tool("check_citations", answer))[1] is False
         assert server._calls_running == 0
 
+    async def test_a_cancelled_call_keeps_its_place_until_its_thread_ends(self):
+        # A thread cannot be stopped: were the place freed at the cancel, a
+        # client could start and cancel calls to run more work than the limit.
+        import threading
+
+        from graphrag_sdk.tools.toolkit import _in_thread
+
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
+        started, release = threading.Event(), threading.Event()
+
+        def blocking() -> None:
+            started.set()
+            release.wait(5)
+
+        async def call(name: str, arguments: dict[str, Any]) -> Any:
+            await _in_thread(blocking)  # as preview_files and file ingestion do
+
+        server.toolkit.call = call  # type: ignore[method-assign]
+        task = asyncio.create_task(server.call_tool("status", {}))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done() and server._calls_running == 1
+        text, is_error = await server.call_tool("status", {})
+        assert is_error and text.startswith("The server is busy")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert server._calls_running == 0
+
     async def test_a_failed_call_frees_its_place(self):
         server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
         for _ in range(3):

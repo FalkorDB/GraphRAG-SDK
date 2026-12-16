@@ -51,7 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client holding the token, or any local one, could keep the database, the
   model provider (and its bill) and the server busy for everyone. At most 16
   tool calls now run at once across all clients; a call past that comes back
-  at once as a "busy" error the agent can retry. At most 32 SSE connections
+  at once as a "busy" error the agent can retry; a cancelled call keeps its
+  place until the file work it started in worker threads ends, as a thread
+  cannot be stopped. At most 32 SSE connections
   are served at once; one more is answered `503` with `Retry-After`. Set
   them with `GraphRAGMCPServer(max_concurrent_calls=..., max_connections=...)`
   (`None` lifts one), `--max-concurrent-calls` / `--max-connections` or
