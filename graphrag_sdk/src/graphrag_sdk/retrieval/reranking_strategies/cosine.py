@@ -52,9 +52,11 @@ class CosineReranker(RerankingStrategy):
             return RetrieverResult(items=result.items[: self._top_k], metadata=result.metadata)
 
         scored: list[tuple[int, float]] = []
+        unscored: list[tuple[int, None]] = []
         for i, vec in enumerate(vectors[1:]):
-            if vec is None:
-                scored.append((i, 0.0))
+            if not vec:
+                # No embedding: there is nothing to compare, so rank it last.
+                unscored.append((i, None))
                 continue
             v = np.array(vec)
             v_norm = np.linalg.norm(v)
@@ -67,7 +69,7 @@ class CosineReranker(RerankingStrategy):
         scored.sort(key=lambda x: x[1], reverse=True)
 
         items = []
-        for idx, sim in scored[: self._top_k]:
+        for idx, sim in [*scored, *unscored][: self._top_k]:
             original = result.items[idx]
             items.append(
                 RetrieverResultItem(

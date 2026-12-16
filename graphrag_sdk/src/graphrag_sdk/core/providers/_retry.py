@@ -14,7 +14,11 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import (
+    EmbeddingError,
+    EmbeddingTimeoutError,
+    LLMTimeoutError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +318,28 @@ def is_transient_embedding_error(exc: Exception) -> bool:
         "invalid_api_key",
     )
     return not any(marker in msg for marker in non_transient)
+
+
+def vectors_in_input_order(
+    indexed: list[tuple[int, list[float]]],
+    expected: int,
+) -> list[list[float]]:
+    """Order ``(index, vector)`` pairs, requiring exactly one per input.
+
+    Callers pair vectors with texts by position, so a missing or repeated
+    index would attach a vector to the wrong text. Indices must follow the
+    OpenAI contract (0-based), so 1-based ones are rejected even if the list
+    looks complete. Null indices fail in the sort with ``TypeError``.
+
+    Raises:
+        EmbeddingError: if the indices are not ``0 .. expected - 1``.
+    """
+    ordered = sorted(indexed, key=lambda pair: pair[0])
+    if [index for index, _ in ordered] != list(range(expected)):
+        # No counts here: is_transient_embedding_error() reads "401"/"403"
+        # in the message as an auth failure.
+        raise EmbeddingError("Embedding response does not have one vector per input text")
+    return [vector for _, vector in ordered]
 
 
 def binary_split_retry_sync(

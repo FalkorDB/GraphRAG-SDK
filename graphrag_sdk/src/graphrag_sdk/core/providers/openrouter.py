@@ -11,13 +11,14 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import EmbeddingError, EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import ChatMessage, LLMResponse
 from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
     binary_split_retry_sync,
     final_failure_log_level,
     summarize_exception,
+    vectors_in_input_order,
 )
 from graphrag_sdk.core.providers._sampling import SamplingParams, name_says_reasoning
 from graphrag_sdk.core.providers._timeout import validate_timeout, wait_for_provider_call
@@ -340,14 +341,15 @@ class OpenRouterEmbedder(Embedder):
     def embed_query(self, text: str, **kwargs: Any) -> list[float]:
         client = self._get_client()
         response = client.embeddings.create(model=self.model, input=text, **kwargs)
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0].embedding
 
     def _raw_embed_sync(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
         """Raw sync embed without retry — called by binary_split_retry_sync."""
         client = self._get_client()
         response = client.embeddings.create(model=self.model, input=texts, **kwargs)
-        sorted_data = sorted(response.data, key=lambda x: x.index)
-        return [d.embedding for d in sorted_data]
+        return vectors_in_input_order([(d.index, d.embedding) for d in response.data], len(texts))
 
     async def _raw_embed_async(
         self,
@@ -365,8 +367,7 @@ class OpenRouterEmbedder(Embedder):
             timeout_error=EmbeddingTimeoutError,
             operation=f"OpenRouter embedding batch with {self.model}",
         )
-        sorted_data = sorted(response.data, key=lambda x: x.index)
-        return [d.embedding for d in sorted_data]
+        return vectors_in_input_order([(d.index, d.embedding) for d in response.data], len(texts))
 
     def embed_documents(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
         if not texts:
@@ -392,6 +393,8 @@ class OpenRouterEmbedder(Embedder):
             timeout_error=EmbeddingTimeoutError,
             operation=f"OpenRouter embedding query with {self.model}",
         )
+        if not response.data or len(response.data) != 1:
+            raise EmbeddingError("Embedding response does not have one vector per input text")
         return response.data[0].embedding
 
     async def aembed_documents(
