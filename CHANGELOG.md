@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-16
+
+Security fixes from a review of the SDK: text-to-Cypher runs its query
+read-only, a PDF is limited to 10,000 pages and 50,000,000 characters of
+text, the MCP server can serve HTTPS and limits the tool calls it runs at
+once (16) and its SSE connections (32), and on Windows a file reached through
+a link swapped into `files_root` is refused. Three changes can break a setup
+that worked before: a PDF over either limit is refused,
+`ConnectionConfig.from_url()` decodes percent-encoded credentials, and an MCP
+client that runs more than 16 tool calls at once gets busy errors for the
+extra ones. `update()` no longer loses facts when two chunks of a document
+repeat their text or when extraction is incomplete, a chunker's or document's
+metadata no longer overwrites their own fields, and `ContextualChunking`
+counts tokens with its base chunker's tokenizer.
+
 ### Security
 
 - **Text-to-Cypher runs the generated query read-only.** With
@@ -92,6 +107,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
   configured encoding** instead of a bare `UnicodeDecodeError`, matching
   `TextLoader`.
+- **`ContextualChunking` counts tokens with its base chunker's tokenizer**
+  ([#445](https://github.com/FalkorDB/GraphRAG-SDK/issues/445)). With a
+  custom `base_chunker`, the `max_document_tokens` cut and the `token_count`
+  metadata always used `cl100k_base`, so a chunker on another encoding
+  (`SentenceTokenCapChunking(encoding_name="o200k_base")`) was measured in
+  the wrong tokens. The base chunker's `encoding_name` is now used, with
+  `cl100k_base` for a chunker that has none, and an `encoding_name` given
+  next to `base_chunker` is accepted as an override instead of refused.
+- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
+  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
+  password with a reserved character has to be percent-encoded in a URL, and
+  it was passed on still encoded:
+  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
+  user `user%40example.com` and the password `p%3Ass`, not the credentials
+  the URL stands for. Both are now decoded once, as redis-py's own
+  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
+  A `+` stays a `+`, and a `%` that does not start an escape is kept.
+  **Breaking:** a user or password that holds a literal `%` followed by two
+  hex digits must now be written with `%25` in the URL, or passed as the
+  `username` or `password` keyword argument, which is never decoded.
+
+## [1.7.1] - 2026-12-02
+
+### Fixed
+
 - **One edge whose embedding is not a vector no longer empties the relation
   walk** ([#413](https://github.com/FalkorDB/GraphRAG-SDK/issues/413),
   regression in 1.7.0). Since 1.7.0 the walk ranks edges by their embedding's
@@ -141,23 +181,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consume text after a `\r`. The mask now stops at either `\r` or `\n`,
   including when a backslash precedes the line break. A quoted value that
   closes is still masked whole, across a `\r` inside it.
-- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
-  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
-  password with a reserved character has to be percent-encoded in a URL, and
-  it was passed on still encoded:
-  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
-  user `user%40example.com` and the password `p%3Ass`, not the credentials
-  the URL stands for. Both are now decoded once, as redis-py's own
-  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
-  A `+` stays a `+`, and a `%` that does not start an escape is kept.
-  **Breaking:** a user or password that holds a literal `%` followed by two
-  hex digits must now be written with `%25` in the URL, or passed as the
-  `username` or `password` keyword argument, which is never decoded.
-
-## [1.7.1] - 2026-11-24
-
-### Fixed
-
+- **Dedup keeps both edges' text when a merge collapses two relationships**
+  ([#371](https://github.com/FalkorDB/GraphRAG-SDK/issues/371)). When two
+  merged entities each had a `RELATES` edge of the same type to the same
+  entity, the edges became one and the duplicate's `description` and `fact`
+  replaced the survivor's, so one side's evidence was lost, from relationship
+  search too (an edge's embedding is built from its `fact`). The collapsed
+  edge now keeps both descriptions, each once, joined with ` | `, and its
+  `fact` is rebuilt from them; `finalize()` embeds it again when it changed.
 - **The SDK imports on Python 3.10 under macOS 27.** scipy 1.15 is the last
   series for Python 3.10, and its macOS wheels include gfortran-built modules
   (PROPACK, three ODE solvers and COBYLA) that the macOS 27 loader refuses: "section
