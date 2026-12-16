@@ -4062,7 +4062,7 @@ class GraphRAG:
         lower = source.lower()
         if lower.endswith(".pdf"):
             return PdfLoader()
-        if lower.endswith(".md"):
+        if lower.endswith((".md", ".markdown")):
             return MarkdownLoader()
         return TextLoader()
 
