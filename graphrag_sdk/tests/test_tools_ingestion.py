@@ -1672,6 +1672,140 @@ class TestOpenConfined:
             fs.open_confined(corpus, "notes/a.md", max_bytes=100)
 
 
+def _posix_opened_path(fd: int):
+    """What ``files._opened_path`` reads on Windows, read on POSIX: the open
+    file's path as the system names it now."""
+    import sys
+    from pathlib import Path
+
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+        return Path(raw.split(b"\0", 1)[0].decode())
+    return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="stands in for Windows on POSIX")
+class TestOpenConfinedWithoutDirFd:
+    """The Windows path, run on POSIX: the file is opened by name, then its
+    own path must be the path that was checked."""
+
+    @pytest.fixture(autouse=True)
+    def by_name(self, monkeypatch):
+        monkeypatch.setattr(fs, "_FD_WALK", False)
+        monkeypatch.setattr(fs, "_opened_path", _posix_opened_path)
+
+    @pytest.fixture
+    def root(self, corpus):
+        return fs.resolve_root(corpus)
+
+    @staticmethod
+    def swap_after_the_check(monkeypatch, swap):
+        """Run ``swap`` between the containment check and the open."""
+        check = fs._inside
+
+        def checked(root, path):
+            inside = check(root, path)
+            monkeypatch.setattr(fs, "_inside", check)
+            swap()
+            return inside
+
+        monkeypatch.setattr(fs, "_inside", checked)
+
+    @staticmethod
+    def folder_to(root, target):
+        def swap():
+            (root / "notes").rename(root / "old_notes")
+            (root / "notes").symlink_to(target, target_is_directory=True)
+
+        return swap
+
+    @pytest.fixture
+    def elsewhere(self, root):
+        folder = root.parent / "elsewhere"
+        folder.mkdir()
+        (folder / "b.md").write_text("OUTSIDE SECRET")
+        return folder
+
+    def test_reads_a_file_under_the_root(self, root):
+        assert fs.read_confined(root, "notes/b.md") == b"# Beta\n\nBeta body."
+
+    def test_without_the_check_a_swapped_folder_is_followed(self, root, elsewhere, monkeypatch):
+        # What the check is for: opening by name follows the link swapped in.
+        monkeypatch.setattr(fs, "_opened_path", lambda fd: None)
+        self.swap_after_the_check(monkeypatch, self.folder_to(root, elsewhere))
+        assert fs.read_confined(root, "notes/b.md") == b"OUTSIDE SECRET"
+
+    def test_a_folder_swapped_after_the_check_is_refused(self, root, elsewhere, monkeypatch):
+        self.swap_after_the_check(monkeypatch, self.folder_to(root, elsewhere))
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_a_leaf_swapped_after_the_check_is_refused(self, root, monkeypatch):
+        def swap():
+            (root / "notes" / "b.md").unlink()
+            (root / "notes" / "b.md").symlink_to(root.parent / "outside.md")
+
+        self.swap_after_the_check(monkeypatch, swap)
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_a_swap_to_a_hidden_file_inside_the_root_is_refused(self, root, monkeypatch):
+        def swap():
+            (root / "notes" / "b.md").unlink()
+            (root / "notes" / "b.md").symlink_to(root / ".secret.md")
+
+        self.swap_after_the_check(monkeypatch, swap)
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_a_link_swapped_in_before_the_open_is_refused(self, root):
+        # Swapped after canonical_file() validated the path, before the open:
+        # resolving the path now leads to the hidden file, under the root.
+        (root / "notes" / "b.md").unlink()
+        (root / "notes" / "b.md").symlink_to(root / ".secret.md")
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_an_unreadable_open_path_is_refused(self, root, monkeypatch):
+        def fail(fd):
+            raise OSError("no path")
+
+        monkeypatch.setattr(fs, "_opened_path", fail)
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (r"\\?\C:\docs\a.md", r"C:\docs\a.md"),
+        (r"\\?\UNC\srv\share\a.md", r"\\srv\share\a.md"),
+        (r"C:\docs\a.md", r"C:\docs\a.md"),
+        ("/srv/docs/a.md", "/srv/docs/a.md"),
+    ],
+)
+def test_the_extended_length_prefix_is_dropped(path, expected):
+    assert fs._strip_extended_prefix(path) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="GetFinalPathNameByHandleW is Windows-only")
+def test_the_opened_path_is_spelled_as_the_validated_path(tmp_path):
+    # open_confined requires the opened file's path to be root / rel exactly,
+    # with root from resolve_root and rel from canonical_file.
+    root = fs.resolve_root(tmp_path)
+    (root / "Notes").mkdir()
+    (root / "Notes" / "A.md").write_text("x")
+    rel = fs.canonical_file(root, "notes/a.md")
+    fd = os.open(root / rel, os.O_RDONLY)
+    try:
+        assert fs._opened_path(fd) == root / rel
+    finally:
+        os.close(fd)
+    assert fs.read_confined(root, rel) == b"x"
+
+
 class TestDocumentFromBytes:
     def test_markdown_keeps_its_structure(self):
         doc = fs.document_from_bytes("notes/a.md", b"# Title\r\n\nBody text.\r\n")
@@ -1687,6 +1821,23 @@ class TestDocumentFromBytes:
     def test_non_utf8_is_a_loader_error(self):
         with pytest.raises(LoaderError, match="not UTF-8"):
             fs.document_from_bytes("bad.txt", b"\xff\xfe bad")
+
+    def test_a_pdf_is_read_within_the_pdf_limits(self, tmp_path, monkeypatch):
+        pytest.importorskip("pypdf")
+        from functools import partial
+
+        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
+
+        _text_pdf(tmp_path / "r.pdf", 3)
+        data = (tmp_path / "r.pdf").read_bytes()
+        assert "page2" in fs.document_from_bytes("r.pdf", data).text
+        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_pages=2))
+        # Refused as over the limit, not reported as a PDF that failed to parse.
+        with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has 3 pages, over max_pages=2\.$"):
+            fs.document_from_bytes("r.pdf", data)
+        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_chars=20))
+        with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has more than max_chars=20 "):
+            fs.document_from_bytes("r.pdf", data)
 
 
 class TestPreviewConfinement:
