@@ -15,6 +15,7 @@ import pytest
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.ingestion.loaders.pdf_loader import (
     PdfLoader,
+    join_pdf_pages,
     read_pdf_isolated,
     read_pdf_pages,
     sample_pdf_isolated,
@@ -433,6 +434,57 @@ class TestIsolatedPdf:
         fake_pdf_library(fitz="raise ImportError('no fitz')", pypdf="raise ImportError('no pypdf')")
         with pytest.raises(ImportError, match="A PDF library is required"):
             read_pdf_isolated(b"%PDF", name="a.pdf")
+
+    async def test_the_loader_hands_the_reader_a_path(self, ctx, tmp_path, monkeypatch):
+        """``PdfLoader(isolated=True)`` never reads the file in this process."""
+        pytest.importorskip("pypdf")
+        from pathlib import Path
+
+        path = tmp_path / "expands.pdf"
+        _shared_stream_pdf(path, pages=3, lines=20)
+        expected = read_pdf_isolated(path.read_bytes(), name="expands.pdf")
+
+        def read_here(self):
+            raise AssertionError(f"{self} was read in this process")
+
+        monkeypatch.setattr(Path, "read_bytes", read_here)
+        assert read_pdf_isolated(path, name="expands.pdf") == expected
+        doc = await PdfLoader(isolated=True).load(str(path), ctx)
+        assert doc.text == join_pdf_pages(expected[0], expected[2])
+        with pytest.raises(LoaderError, match=r"^Failed to read PDF 'gone.pdf': "):
+            read_pdf_isolated(tmp_path / "gone.pdf", name="gone.pdf")
+
+    @pytest.mark.parametrize(
+        ("inherited", "value", "extra", "expected"),
+        [
+            (("inf", "inf"), 1000, 0, (1000, 1000)),
+            ((500, "inf"), 1000, 0, (500, 500)),  # a stricter soft limit stays
+            (("inf", 700), 1000, 0, (700, 700)),
+            ((2000, "inf"), 1000, 0, (1000, 1000)),
+            ((30, "inf"), 60, 5, (30, 35)),
+            (("inf", 62), 60, 5, (60, 62)),
+        ],
+    )
+    def test_the_reader_keeps_a_stricter_inherited_limit(
+        self, monkeypatch, inherited, value, extra, expected
+    ):
+        import sys
+        from types import SimpleNamespace
+
+        from graphrag_sdk.ingestion.loaders import _pdf_worker
+
+        inf = -1
+        limits = [inf if v == "inf" else v for v in inherited]
+        set_to = []
+        fake = SimpleNamespace(
+            RLIM_INFINITY=inf,
+            RLIMIT_X=9,
+            getrlimit=lambda kind: tuple(limits),
+            setrlimit=lambda kind, new: set_to.append(new),
+        )
+        monkeypatch.setitem(sys.modules, "resource", fake)
+        assert _pdf_worker._set_limit("RLIMIT_X", value, extra=extra) == expected[0]
+        assert set_to == [expected]
 
     def test_a_real_pdf_reads_the_same_as_in_process(self, tmp_path):
         pytest.importorskip("pypdf")

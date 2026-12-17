@@ -4,20 +4,21 @@
 :func:`graphrag_sdk.ingestion.loaders.pdf_loader.read_pdf_isolated` (and
 ``sample_pdf_isolated``) runs this file by its path with ``python -I``, so
 the child imports no part of ``graphrag_sdk``, only the PDF library. Its
-stdin holds one JSON line of options, then the PDF's bytes; it writes one
-JSON object to its original stdout, and anything the PDF library prints goes
-to stderr instead.
+stdin holds one JSON line of options, then the PDF's bytes (none when the
+options name a file to open); it writes one JSON object to its original
+stdout, and anything the PDF library prints goes to stderr instead.
 
 The child sets its own limits before it reads the PDF: CPU seconds
 (``RLIMIT_CPU``, on POSIX) and address space (``RLIMIT_AS``, Linux only:
-macOS does not enforce it and Windows has no ``resource`` module). The
-parent stops it after ``seconds`` of wall time on every platform.
+macOS does not enforce it and Windows has no ``resource`` module), keeping
+any stricter limit it inherited. The parent stops it after ``seconds`` of
+wall time on every platform.
 
 Results: ``{"texts": [...], "count": n, "backend": name}`` (a sample also
 has ``"lengths"``, each page's length before it was cut), or
 ``{"error": kind, ...}`` where kind is ``too_many_pages``, ``too_much_text``,
-``no_backend``, ``memory`` or ``failed``. The parent turns them into the same
-errors an in-process read raises.
+``no_backend``, ``memory`` (with the ``limit`` in force) or ``failed``. The
+parent turns them into the same errors an in-process read raises.
 """
 
 from __future__ import annotations
@@ -34,44 +35,55 @@ from typing import Any
 _ALLOC_FAILED = re.compile(r"\b(?:[cm]|re)alloc\b[^\n]{0,200}\bfailed\b")
 
 
-def _set_limit(name: str, value: int | None, *, extra: int = 0) -> bool:
-    """Set the resource limit ``name``; whether it was set."""
+def _set_limit(name: str, value: int | None, *, extra: int = 0) -> int | None:
+    """Lower the resource limit ``name`` to ``value`` (its hard limit to
+    ``value + extra``); the soft limit now in force, or None if none was set.
+
+    A stricter limit the process inherited, soft or hard, is kept: the
+    reader never gets more than the process that started it had.
+    """
     try:
         import resource
     except ImportError:  # Windows
-        return False
+        return None
     kind = getattr(resource, name, None)
     if not value or kind is None:
-        return False
-    _, hard = resource.getrlimit(kind)
+        return None
+    soft, hard = resource.getrlimit(kind)
+    if soft != resource.RLIM_INFINITY:
+        value = min(value, soft)
     cap = value + extra
     if hard != resource.RLIM_INFINITY:
         value, cap = min(value, hard), min(cap, hard)
     try:
         resource.setrlimit(kind, (value, cap))
     except (ValueError, OSError):
-        return False  # the OS does not let this process set it
-    return True
+        return None  # the OS does not let this process set it
+    return value
 
 
-def _open(data: bytes) -> tuple[int, str, Any]:
-    """``(page count, backend, text of page i)``, preferring PyMuPDF."""
+def _open(source: bytes | str) -> tuple[int, str, Any]:
+    """``(page count, backend, text of page i)`` of the PDF's bytes, or of
+    the file at a path, preferring PyMuPDF."""
     try:
         import fitz  # PyMuPDF
     except ImportError:
         fitz = None
     if fitz is not None:
-        doc = fitz.open(stream=data, filetype="pdf")
+        if isinstance(source, str):
+            doc = fitz.open(source)
+        else:
+            doc = fitz.open(stream=source, filetype="pdf")
         return len(doc), "pymupdf", lambda i: doc[i].get_text(sort=True)
     from pypdf import PdfReader  # ImportError: no backend
 
-    reader = PdfReader(io.BytesIO(data))
+    reader = PdfReader(source if isinstance(source, str) else io.BytesIO(source))
     return len(reader.pages), "pypdf", lambda i: reader.pages[i].extract_text()
 
 
-def _read(data: bytes, opts: dict[str, Any]) -> dict[str, Any]:
+def _read(source: bytes | str, opts: dict[str, Any]) -> dict[str, Any]:
     try:
-        count, backend, page_text = _open(data)
+        count, backend, page_text = _open(source)
     except ImportError:
         return {"error": "no_backend"}
     max_chars = opts.get("max_chars")
@@ -116,18 +128,19 @@ def main() -> None:
     capped = _set_limit("RLIMIT_AS", opts.get("memory_bytes") if sys.platform == "linux" else None)
     # Past the soft limit the OS sends SIGXCPU, past the hard one SIGKILL.
     _set_limit("RLIMIT_CPU", opts.get("seconds"), extra=5)
-    data = stdin.read()
+    # A path when the parent gave one (the file is opened here), else the bytes.
+    source = opts.get("file") or stdin.read()
     try:
-        result = _read(data, opts)
+        result = _read(source, opts)
     except MemoryError:
-        result = {"error": "memory"}
+        result = {"error": "memory", "limit": capped}
     except Exception as exc:  # the parser's own failure, reported as a LoaderError
         message = (str(exc) or type(exc).__name__)[:2000]
         if capped and _ALLOC_FAILED.search(message):
-            result = {"error": "memory"}
+            result = {"error": "memory", "limit": capped}
         else:
             result = {"error": "failed", "message": message}
-    del data
+    del source
     result_out.write(json.dumps(result, ensure_ascii=False).encode("utf-8", "surrogatepass"))
     result_out.close()
 

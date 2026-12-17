@@ -100,7 +100,7 @@ def join_pdf_pages(texts: list[str], backend: str) -> str:
 
 
 def read_pdf_isolated(
-    data: bytes,
+    data: bytes | os.PathLike[str],
     *,
     name: str,
     max_pages: int | None = MAX_PDF_PAGES,
@@ -110,6 +110,8 @@ def read_pdf_isolated(
 ) -> tuple[list[str], int, str]:
     """``(page texts, page count, backend)`` of the PDF ``data``, read in a
     child process that is stopped if it runs too long or uses too much.
+    ``data`` is the PDF's bytes, or the path of a file the child opens
+    itself, so this process never holds it.
 
     A PDF's text is read a whole page at a time, so a small page can make a
     parser use any amount of memory and time before :func:`read_pdf_pages`
@@ -129,7 +131,10 @@ def read_pdf_isolated(
             child process was stopped.
         ImportError: neither PyMuPDF nor pypdf is installed.
     """
-    opts = {"mode": "all", "max_pages": max_pages, "max_chars": max_chars}
+    opts: dict[str, Any] = {"mode": "all", "max_pages": max_pages, "max_chars": max_chars}
+    if not isinstance(data, bytes):
+        opts["file"] = os.path.abspath(data)
+        data = b""
     result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes)
     error = result.get("error")
     if error is None:
@@ -229,8 +234,9 @@ def _run_reader(
     if error == "no_backend":
         raise ImportError(_NO_BACKEND)
     if error == "memory":
+        limit = result.get("limit") or memory_bytes  # an inherited limit may be lower
         raise LoaderError(
-            f"PDF {name!r} needs more than {memory_bytes / 2**20:,.0f} MiB of memory "
+            f"PDF {name!r} needs more than {limit / 2**20:,.0f} MiB of memory "
             "to read; its reader was stopped."
         )
     if error == "failed":
@@ -351,13 +357,10 @@ class PdfLoader(LoaderStrategy):
             raise ImportError(_NO_BACKEND)
 
     def _load_isolated(self, path: Path) -> DocumentOutput:
-        """Read the PDF in a child process (:func:`read_pdf_isolated`)."""
-        try:
-            data = path.read_bytes()
-        except OSError as exc:
-            raise LoaderError(f"Failed to read PDF {path}: {exc}") from exc
+        """Read the PDF in a child process (:func:`read_pdf_isolated`), which
+        opens the file itself: this process never holds its bytes."""
         texts, page_count, backend = read_pdf_isolated(
-            data, name=str(path), max_pages=self.max_pages, max_chars=self.max_chars
+            path, name=str(path), max_pages=self.max_pages, max_chars=self.max_chars
         )
         full_text = join_pdf_pages(texts, backend)
         logger.info(

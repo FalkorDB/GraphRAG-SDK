@@ -38,20 +38,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry is read once (globs compare case-insensitively), and one call's globs
   times the files under the root may make at most 2,000,000 comparisons
   (`MAX_GLOB_CHECKS`, 20 globs over 100,000 files), or the call is refused.
-- **Markdown is parsed for its structure only within a budget.** The
-  Markdown parser made about 600 MiB of state per MiB of headings or short
-  paragraphs (gigabytes for one file under the 50 MiB file limit), and a
-  table's rows multiply by its columns (1 MiB of wide tables ran for over
-  nine minutes). `MarkdownLoader` (and `ingest(files=...)`) now reads a file
-  of over 1,000,000 lines, or one that would make over 200,000 parser tokens,
-  as plain text, without its structure; a table is given only the lines its
-  tokens allow, so it stops before it passes the budget. The largest of 420,882 real Markdown files measured makes 164,119
-  tokens. Each limit is a `MarkdownLoader(max_lines=, max_tokens=)` argument
-  (`None` lifts it). The parser's inline pass is off (only the block
-  structure was read), and a heading over 200 characters is cut to 200 in
-  the breadcrumbs below it: the structural chunker starts every element's
-  text with them, so six 16 KiB headings over 1,600 short paragraphs made
-  150 MiB of chunk text from a 100 KiB file.
+- **Markdown is parsed for its structure only within a budget.** The Markdown
+  parser made about 600 MiB of state per MiB of headings or short paragraphs
+  (gigabytes for one file under the 50 MiB file limit), and a table's rows
+  multiply by its columns (1 MiB of wide tables ran for over nine minutes).
+  `MarkdownLoader` (and `ingest(files=...)`) now reads a file of over
+  1,000,000 lines, or one that would make over 200,000 parser tokens, as plain
+  text, without its structure; a table is given only the lines its tokens
+  allow, so it stops before it passes the budget. The largest of 420,882 real
+  Markdown files measured makes 164,119 tokens. Each limit is a
+  `MarkdownLoader(max_lines=, max_tokens=)` argument (`None` lifts it). The
+  parser's inline pass is off (only the block structure was read), and a
+  heading over 200 characters is cut to 200 in the breadcrumbs below it: the
+  structural chunker starts every element's text with them, so six 16 KiB
+  headings over 1,600 short paragraphs made 150 MiB of chunk text from a 100
+  KiB file.
 - **PDFs from the files root are read in a child process with limits.**
   A PDF's text is read a whole page at a time, so a small page could make the
   parser use any amount of memory and time before the character limit
@@ -64,10 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more than 2,048 MiB of memory" while the server stays under 90 MiB. Page
   and character limits and their errors are unchanged, and a normal PDF reads
   to the same text. `PdfLoader(isolated=True)` does the same for `rag.ingest()`
-  (default `False`). A preview sample is read through `sample_pdf_isolated()`,
-  which cuts each page to the sample's size in the child, so the server
-  receives less than twice the sample's characters however much a page
-  expands. The limits are `pdf_loader.PDF_PARSE_SECONDS`,
+  (default `False`), with the reader opening the file itself. The reader
+  keeps any stricter limit it inherits. A preview sample is read through
+  `sample_pdf_isolated()`, which cuts each page to the sample's size in the
+  child, so the server receives less than twice the sample's characters
+  however much a page expands. The limits are `pdf_loader.PDF_PARSE_SECONDS`,
   `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES`.
 - **The SSE server bounds message POSTs before MCP reads them.**
   `max_concurrent_calls` counts a tool call only once MCP has parsed its
