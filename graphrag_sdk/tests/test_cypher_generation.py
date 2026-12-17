@@ -354,6 +354,11 @@ class TestBoundedQueries:
             "-[r*1..9{k: 1}]-",
             "-[r* ]-",
             "-[r*1 .. ]-",
+            "-[r$x*1..9]->",  # a name FalkorDB 4.x accepts
+            "-[*1..0x9]->",  # bounds the check cannot read are refused
+            "-[*0x2]->",
+            "-[*..$n]->",
+            "-[*1..07]->",
         ],
     )
     def test_a_path_needs_a_small_upper_bound(self, pattern):
@@ -375,6 +380,11 @@ class TestBoundedQueries:
         ],
     )
     def test_arithmetic_in_brackets_is_not_a_path(self, cypher):
+        assert validate_cypher(cypher) == []
+
+    @pytest.mark.parametrize("pattern", ["-[r$x*1..3]->", "-[*1..04]->", "-[r:A|B *2]->"])
+    def test_a_short_path_with_any_name_is_allowed(self, pattern):
+        cypher = f"MATCH (a:Person){pattern}(b:Person) RETURN b.name AS name"
         assert validate_cypher(cypher) == []
 
     @pytest.mark.parametrize("marker", ["*", "*1..9", "*7"])
@@ -983,3 +993,57 @@ class TestUnknownLabel:
             Ontology(entities=[Entity(label="Person")]),
         )
         assert errors == []
+
+
+class TestGeneratedQueryTimeout:
+    """A server whose TIMEOUT_MAX is below the cap refuses the cap."""
+
+    REFUSED = (
+        "The query TIMEOUT parameter value cannot exceed the TIMEOUT_MAX "
+        "configuration parameter value"
+    )
+
+    def store(self, own, server_max, error=None):
+        from types import SimpleNamespace
+
+        from graphrag_sdk.core.exceptions import DatabaseError
+
+        calls = []
+
+        async def query_raw(cypher, params=None, *, read_only=False, timeout=None):
+            calls.append((read_only, timeout))
+            if error is not None:
+                raise DatabaseError(error)
+            if timeout is not None and timeout > server_max:
+                raise DatabaseError(self.REFUSED)
+            return SimpleNamespace(result_set=[[1]])
+
+        config = SimpleNamespace(query_timeout_ms=own)
+        return SimpleNamespace(query_raw=query_raw, _conn=SimpleNamespace(config=config)), calls
+
+    async def test_with_no_timeout_of_its_own_the_query_runs_under_the_server_max(self):
+        from graphrag_sdk.retrieval.strategies.cypher_generation import _run_generated_query
+
+        store, calls = self.store(own=None, server_max=5_000)
+        assert (await _run_generated_query(store, "RETURN 1")).result_set == [[1]]
+        assert calls == [(True, 10_000), (True, None)]  # no TIMEOUT: TIMEOUT_MAX bounds it
+
+    async def test_a_server_that_allows_the_cap_is_asked_once(self):
+        from graphrag_sdk.retrieval.strategies.cypher_generation import _run_generated_query
+
+        store, calls = self.store(own=None, server_max=0x7FFFFFFF)
+        await _run_generated_query(store, "RETURN 1")
+        assert calls == [(True, 10_000)]
+
+    @pytest.mark.parametrize(
+        ("own", "error"), [(20_000, None), (None, "Query timed out"), (None, "bad query")]
+    )
+    async def test_other_refusals_are_not_retried(self, own, error):
+        from graphrag_sdk.core.exceptions import DatabaseError
+        from graphrag_sdk.retrieval.strategies.cypher_generation import _run_generated_query
+
+        # With a timeout of its own the connection would send it again.
+        store, calls = self.store(own=own, server_max=5_000, error=error)
+        with pytest.raises(DatabaseError):
+            await _run_generated_query(store, "RETURN 1")
+        assert calls == [(True, 10_000)]

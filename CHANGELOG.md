@@ -24,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Now the final `LIMIT` above 25 is lowered to 25 (or to `max_cypher_out`, if
   that is larger), and a query without one gets `LIMIT 25`. A `LIMIT` that
   isn't a whole number, a variable-length path without an upper bound of at
-  most 5 hops, or a `UNION` (whose final `LIMIT` bounds only its last part)
-  is refused, so the model is asked again. A property, label or map key
-  spelled `limit` is not taken for a `LIMIT`. A generated query runs
-  for at most 10 seconds, also when the connection's `query_timeout_ms` is
-  longer or `None`. New constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
+  most 5 hops (in decimal digits), or a `UNION` (whose final `LIMIT` bounds
+  only its last part) is refused, so the model is asked again. A property,
+  label or map key spelled `limit` is not taken for a `LIMIT`. A generated
+  query runs for at most 10 seconds, also when the connection's
+  `query_timeout_ms` is longer or `None`; with `None`, a server whose
+  `TIMEOUT_MAX` is lower runs it under that instead of refusing it. New
+  constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
   `MAX_GENERATED_QUERY_MS`; `generate_cypher()` and
   `execute_cypher_retrieval()` take `max_rows=`.
 - **An ingest call walks the files root once, however many globs it has.**

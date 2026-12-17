@@ -125,17 +125,20 @@ _WHOLE_NUMBER = re.compile(r"\s+(\d+)\b(?!\s*[-+*/%^.(\[])")
 #: Every opening is read, those nested in a pattern comprehension included
 #: (``1 - [(a)-[*]->(b) | 1][0]``).
 _RELATIONSHIP_OPEN = re.compile(r"-\s*\[")
-#: A variable-length marker (``*``, ``*3``, ``*1..3``, ``*..3``) where a
-#: relationship has one, matched from just inside its brackets: after an
-#: optional variable and types (``r:A|B*1..3``), followed by the properties'
-#: ``{`` (group 4) or the closing ``]``. A ``*`` elsewhere is arithmetic, not
-#: a path: in the properties (``-[r {w: 2 * 9}]-``) or in a list after a
-#: minus (``x - [y IN l | y * 9]``). Each part ends at a character the next
-#: cannot start with, so a match takes linear time.
-_VARIABLE_LENGTH = re.compile(
-    r"\s*(?:(?:\w+|#+)\s*)?(?::[^*{\[\]]*)?"
-    r"\*\s*(?:(\d+)\s*)?(?:(\.\.)\s*(?:(\d+)\s*)?)?(?:(\{)|\])"
-)
+#: A variable-length marker where a relationship has one, matched from just
+#: inside its brackets: after an optional variable (any characters up to a
+#: space, ``:`` or ``*``: FalkorDB 4.x accepts ``r$x``) and types
+#: (``r:A|B*1..3``), followed by the properties' ``{`` (group 2) or the
+#: closing ``]``. Group 1 is the range after the ``*``, read by :data:`_RANGE`.
+#: A ``*`` elsewhere is arithmetic, not a path: in the properties
+#: (``-[r {w: 2 * 9}]-``) or in a list after a minus (``x - [y IN l | y * 9]``).
+#: Each part ends at a character the next cannot start with, so a match takes
+#: linear time.
+_VARIABLE_LENGTH = re.compile(r"\s*(?:[^\s*{\[\]:]+\s*)?(?::[^*{\[\]]*)?\*([^{\[\]]*)(?:(\{)|\])")
+#: A range this check can read: ``*``, ``*3``, ``*1..3``, ``*..3``, ``*2..``,
+#: in decimal digits. Any other (``*1..0x9``, ``*..$n``) is refused, as one
+#: without an upper bound is.
+_RANGE = re.compile(r"\s*(?:([0-9]+)\s*)?(?:(\.\.)\s*(?:([0-9]+)\s*)?)?")
 #: What follows a relationship's brackets: ``]-`` or ``]->``.
 _AFTER_RELATIONSHIP = re.compile(r"\s*-")
 
@@ -726,9 +729,10 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
             continue
         # Without properties the "]" closes it, and a list such as
         # ``x - [k * 9][0]`` reads like ``-[k * 9]-`` up to there.
-        if not star.group(4) and not _AFTER_RELATIONSHIP.match(code, star.end()):
+        if not star.group(2) and not _AFTER_RELATIONSHIP.match(code, star.end()):
             continue
-        upper = star.group(3) if star.group(2) else star.group(1)
+        hops = _RANGE.fullmatch(star.group(1))
+        upper = hops and (hops.group(3) if hops.group(2) else hops.group(1))
         if not upper or int(upper) > MAX_GENERATED_HOPS:
             # The query's own text: ``code`` has the same length.
             pattern = cypher[opening.start() : star.end() - 1].rstrip() + "]"
@@ -941,14 +945,41 @@ def _column_names(result: Any) -> list[str]:
     return names
 
 
+def _connection_timeout(graph_store: Any) -> Any:
+    """The connection's own query timeout (ms), None when it sets none."""
+    conn = getattr(graph_store, "_conn", None)
+    return getattr(getattr(conn, "config", None), "query_timeout_ms", None)
+
+
 def _generated_query_timeout(graph_store: Any) -> int:
     """The timeout (ms) for a generated query: the connection's own, capped at
     :data:`MAX_GENERATED_QUERY_MS` (also when the connection sets none)."""
-    conn = getattr(graph_store, "_conn", None)
-    own = getattr(getattr(conn, "config", None), "query_timeout_ms", None)
+    own = _connection_timeout(graph_store)
     if isinstance(own, int) and not isinstance(own, bool) and 0 < own < MAX_GENERATED_QUERY_MS:
         return own
     return MAX_GENERATED_QUERY_MS
+
+
+#: FalkorDB's answer to a query ``TIMEOUT`` above its ``TIMEOUT_MAX`` setting.
+_OVER_TIMEOUT_MAX = "cannot exceed the TIMEOUT_MAX"
+
+
+async def _run_generated_query(graph_store: Any, cypher: str) -> Any:
+    """Run a generated query read-only, within :func:`_generated_query_timeout`.
+
+    A server whose ``TIMEOUT_MAX`` is below that refuses the query. When the
+    connection sets no timeout of its own, the cap is all that was sent, so
+    the query runs again without one: ``TIMEOUT_MAX`` then bounds it, and it
+    is shorter than the cap.
+    """
+    try:
+        return await graph_store.query_raw(
+            cypher, read_only=True, timeout=_generated_query_timeout(graph_store)
+        )
+    except Exception as exc:
+        if _OVER_TIMEOUT_MAX not in str(exc) or _connection_timeout(graph_store) is not None:
+            raise
+    return await graph_store.query_raw(cypher, read_only=True)
 
 
 async def execute_cypher_retrieval(
@@ -970,7 +1001,8 @@ async def execute_cypher_retrieval(
     (``GRAPH.RO_QUERY``), so the database refuses a write whatever the
     model wrote. It returns at most ``max_rows`` rows and runs for at most
     :data:`MAX_GENERATED_QUERY_MS`, or the connection's own query timeout if
-    that is shorter.
+    that is shorter, or the server's ``TIMEOUT_MAX`` if that is shorter
+    still and the connection sets no timeout.
 
     Returns:
         fact_strings: Formatted rows from Cypher execution.
@@ -990,9 +1022,7 @@ async def execute_cypher_retrieval(
             ctx.ensure_budget("Cypher execution")
         # GRAPH.RO_QUERY: FalkorDB refuses any write the model slipped past
         # validate_cypher, which is a text check and not the safeguard.
-        result = await graph_store.query_raw(
-            cypher, read_only=True, timeout=_generated_query_timeout(graph_store)
-        )
+        result = await _run_generated_query(graph_store, cypher)
     except LatencyBudgetExceededError:
         raise
     except Exception as exc:
