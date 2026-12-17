@@ -881,31 +881,73 @@ class TestBoundedPreview:
 
     def test_a_sample_estimates_the_chars_of_all_pages(self):
         # Two middle pages of 100 read (the reader stops once they fill the sample).
-        _, chars, estimated = fs._pages_sample(["x" * 400, "x" * 400], 100, 500)
+        _, chars, estimated = fs._pages_sample(["x" * 400, "x" * 400], [400, 400], 100, 500)
         assert estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
-        assert fs._pages_sample(["ab", "cd"], 2, 500) == ("ab cd", 6, False)
+        assert fs._pages_sample(["ab", "cd"], [2, 2], 2, 500) == ("ab cd", 6, False)
+        # A page cut by the reader counts at its length before the cut.
+        _, chars, _ = fs._pages_sample(["x" * 500], [5_000_000], 100, 500)
+        assert chars == 500_000_000
+
+    def test_a_pdf_sample_holds_at_most_twice_max_chars_here(
+        self, tmp_path, monkeypatch, fake_pdf_library
+    ):
+        """A middle page that expands is cut in the reader, before this
+        process holds it; the estimate still counts all of it."""
+        fake_pdf_library(
+            fitz="""
+            class _Page:
+                def get_text(self, sort=False):
+                    return "y" * 5_000_000
+
+            class _Doc:
+                def __len__(self):
+                    return 10
+
+                def __getitem__(self, i):
+                    return _Page()
+
+            def open(*args, **kwargs):
+                return _Doc()
+            """
+        )
+        held = []
+        real = fs.middle_sample
+        monkeypatch.setattr(fs, "middle_sample", lambda text, n: held.append(len(text)) or real(text, n))
+        path = tmp_path / "bomb.pdf"
+        path.write_bytes(b"%PDF-1.4")
+        sample, chars, estimated = fs.sample_file(path, 1000)
+        assert sample == "y" * 1000 and held == [1000]
+        assert estimated and chars == 50_000_000
 
     async def test_preview_and_ingest_read_pdfs_in_a_child_process(self, tmp_path, monkeypatch):
-        """Both read a PDF through ``read_pdf_isolated``, never in this process."""
+        """Both read a PDF in a child process (``sample_pdf_isolated``,
+        ``read_pdf_isolated``), never in this process."""
         pytest.importorskip("pypdf")
-        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_isolated
+        from graphrag_sdk.ingestion.loaders import pdf_loader
 
         calls = []
 
-        def recording(data, **kwargs):
-            calls.append(kwargs)
-            return read_pdf_isolated(data, **kwargs)
+        def recording(name):
+            real = getattr(pdf_loader, name)
 
-        monkeypatch.setattr(fs, "read_pdf_isolated", recording)
+            def call(data, **kwargs):
+                calls.append((name, kwargs))
+                return real(data, **kwargs)
+
+            return call
+
+        for name in ("read_pdf_isolated", "sample_pdf_isolated"):
+            monkeypatch.setattr(fs, name, recording(name))
         root = tmp_path / "pdfs"
         root.mkdir()
         _text_pdf(root / "r.pdf", 9)
         result = await toolkit(FakeRAG(), root).preview_files()
         assert result.files[0].sample.startswith("page4")
-        assert calls == [{"name": "r.pdf", "max_chars": 1000, "sample_pages": 3}]  # the default
+        # max_chars: the preview default.
+        assert calls == [("sample_pdf_isolated", {"name": "r.pdf", "max_chars": 1000, "pages": 3})]
         calls.clear()
         doc = fs.document_from_bytes("r.pdf", (root / "r.pdf").read_bytes())
-        assert "page8" in doc.text and calls == [{"name": "r.pdf"}]
+        assert "page8" in doc.text and calls == [("read_pdf_isolated", {"name": "r.pdf"})]
 
     async def test_a_pdf_whose_reader_hangs_is_an_error_not_a_hang(
         self, tmp_path, monkeypatch, fake_pdf_library

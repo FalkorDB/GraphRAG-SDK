@@ -32,7 +32,8 @@ MAX_PDF_CHARS = 50_000_000
 #: :func:`read_pdf_isolated` gives a whole PDF before it stops the reader.
 #: Read when called, so it may be changed at run time.
 PDF_PARSE_SECONDS = 600
-#: The same for a preview sample, which reads a few middle pages.
+#: The same for a preview sample (:func:`sample_pdf_isolated`), which
+#: reads a few middle pages.
 PDF_SAMPLE_SECONDS = 60
 #: Most bytes of address space the reader process may use (Linux only:
 #: macOS does not enforce the limit and Windows has none).
@@ -104,7 +105,6 @@ def read_pdf_isolated(
     name: str,
     max_pages: int | None = MAX_PDF_PAGES,
     max_chars: int | None = MAX_PDF_CHARS,
-    sample_pages: int | None = None,
     seconds: float | None = None,
     memory_bytes: int | None = None,
 ) -> tuple[list[str], int, str]:
@@ -116,14 +116,12 @@ def read_pdf_isolated(
     counts its text. The child sets its own CPU-time limit (POSIX) and
     address-space limit (Linux only), and is killed after ``seconds`` of wall
     time on every platform; the parent's memory holds only the result.
-    ``seconds`` defaults to :data:`PDF_PARSE_SECONDS` (:data:`PDF_SAMPLE_SECONDS`
-    for a sample) and ``memory_bytes`` to :data:`PDF_PARSE_MEMORY_BYTES`.
+    ``seconds`` defaults to :data:`PDF_PARSE_SECONDS` and ``memory_bytes`` to
+    :data:`PDF_PARSE_MEMORY_BYTES`.
 
-    With ``sample_pages``, only that many middle pages are read, stopping once
-    they hold ``max_chars`` characters; ``max_pages`` does not apply.
-    Otherwise every page is read within ``max_pages`` and ``max_chars``, as
-    :func:`read_pdf_pages` does, with the same errors.
-    The child prefers PyMuPDF and falls back to pypdf, as :class:`PdfLoader` does.
+    Every page is read within ``max_pages`` and ``max_chars``, as
+    :func:`read_pdf_pages` does, with the same errors. The child prefers
+    PyMuPDF and falls back to pypdf, as :class:`PdfLoader` does.
     Blocking: call it from a worker thread in async code.
 
     Raises:
@@ -131,15 +129,67 @@ def read_pdf_isolated(
             child process was stopped.
         ImportError: neither PyMuPDF nor pypdf is installed.
     """
+    opts = {"mode": "all", "max_pages": max_pages, "max_chars": max_chars}
+    result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes)
+    error = result.get("error")
+    if error is None:
+        return list(result["texts"]), int(result["count"]), str(result["backend"])
+    if error == "too_many_pages" and max_pages is not None:
+        raise _too_many_pages(name, int(result["count"]), max_pages)
+    if error == "too_much_text" and max_chars is not None:
+        raise _too_much_text(name, max_chars, int(result["page"]), int(result["count"]))
+    raise LoaderError(f"Failed to read PDF {name!r}: {error}")
+
+
+def sample_pdf_isolated(
+    data: bytes,
+    *,
+    name: str,
+    max_chars: int,
+    pages: int,
+    seconds: float | None = None,
+    memory_bytes: int | None = None,
+) -> tuple[list[str], list[int], int]:
+    """``(page texts, their lengths, page count)``: the text of up to
+    ``pages`` middle pages of the PDF ``data``, read in a child process as
+    :func:`read_pdf_isolated` reads a whole one (``seconds`` defaults to
+    :data:`PDF_SAMPLE_SECONDS`).
+
+    Pages are read until they hold ``max_chars`` characters. The child cuts
+    each page's text to its middle ``max_chars`` characters, so this process
+    receives less than twice ``max_chars`` of them however much a page
+    expands; ``lengths`` are the pages' lengths before the cut.
+    Blocking: call it from a worker thread in async code.
+
+    Raises:
+        LoaderError: the parser failed, or the child process was stopped.
+        ImportError: neither PyMuPDF nor pypdf is installed.
+    """
     if seconds is None:
-        seconds = PDF_PARSE_SECONDS if sample_pages is None else PDF_SAMPLE_SECONDS
+        seconds = PDF_SAMPLE_SECONDS
+    opts = {"mode": "sample", "pages": pages, "max_chars": max_chars}
+    result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes)
+    if result.get("error") is not None:
+        raise LoaderError(f"Failed to read PDF {name!r}: {result['error']}")
+    return list(result["texts"]), [int(n) for n in result["lengths"]], int(result["count"])
+
+
+def _run_reader(
+    data: bytes,
+    opts: dict[str, Any],
+    *,
+    name: str,
+    seconds: float | None,
+    memory_bytes: int | None,
+) -> dict[str, Any]:
+    """The child's result for ``opts``: the pages, or an over-limit error for
+    the caller to raise. Raises the errors any read can end in."""
+    if seconds is None:
+        seconds = PDF_PARSE_SECONDS
     if memory_bytes is None:
         memory_bytes = PDF_PARSE_MEMORY_BYTES
     opts = {
-        "mode": "all" if sample_pages is None else "sample",
-        "sample_pages": sample_pages,
-        "max_pages": max_pages,
-        "max_chars": max_chars,
+        **opts,
         "seconds": max(1, int(seconds)),
         "memory_bytes": memory_bytes,
         "path": [p for p in sys.path if isinstance(p, str)],
@@ -176,20 +226,16 @@ def read_pdf_isolated(
     if not isinstance(result, dict):
         raise LoaderError(f"PDF {name!r} could not be read: {_stopped(proc.returncode, seconds)}.")
     error = result.get("error")
-    if error is None:
-        return list(result["texts"]), int(result["count"]), str(result["backend"])
     if error == "no_backend":
         raise ImportError(_NO_BACKEND)
-    if error == "too_many_pages" and max_pages is not None:
-        raise _too_many_pages(name, int(result["count"]), max_pages)
-    if error == "too_much_text" and max_chars is not None:
-        raise _too_much_text(name, max_chars, int(result["page"]), int(result["count"]))
     if error == "memory":
         raise LoaderError(
             f"PDF {name!r} needs more than {memory_bytes / 2**20:,.0f} MiB of memory "
             "to read; its reader was stopped."
         )
-    raise LoaderError(f"Failed to read PDF {name!r}: {result.get('message', error)}")
+    if error == "failed":
+        raise LoaderError(f"Failed to read PDF {name!r}: {result.get('message', error)}")
+    return result
 
 
 def _python() -> tuple[str, dict[str, str] | None]:

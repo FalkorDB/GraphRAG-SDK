@@ -23,8 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return every row, and an unbounded path (`-[*]-`) could walk the whole graph.
   Now the final `LIMIT` above 25 is lowered to 25 (or to `max_cypher_out`, if
   that is larger), and a query without one gets `LIMIT 25`. A `LIMIT` that
-  isn't a whole number, or a variable-length path without an upper bound of at
-  most 5 hops, is refused, so the model is asked again. A generated query runs
+  isn't a whole number, a variable-length path without an upper bound of at
+  most 5 hops, or a `UNION` (whose final `LIMIT` bounds only its last part)
+  is refused, so the model is asked again. A property, label or map key
+  spelled `limit` is not taken for a `LIMIT`. A generated query runs
   for at most 10 seconds, also when the connection's `query_timeout_ms` is
   longer or `None`. New constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
   `MAX_GENERATED_QUERY_MS`; `generate_cypher()` and
@@ -62,7 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   more than 2,048 MiB of memory" while the server stays under 90 MiB. Page
   and character limits and their errors are unchanged, and a normal PDF reads
   to the same text. `PdfLoader(isolated=True)` does the same for `rag.ingest()`
-  (default `False`). The limits are `pdf_loader.PDF_PARSE_SECONDS`,
+  (default `False`). A preview sample is read through `sample_pdf_isolated()`,
+  which cuts each page to the sample's size in the child, so the server
+  receives less than twice the sample's characters however much a page
+  expands. The limits are `pdf_loader.PDF_PARSE_SECONDS`,
   `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES`.
 - **The SSE server bounds message POSTs before MCP reads them.**
   `max_concurrent_calls` counts a tool call only once MCP has parsed its

@@ -1,18 +1,20 @@
 # GraphRAG SDK — Ingestion: the child process that reads a PDF
 """Reads one PDF's page text in a child process, under resource limits.
 
-:func:`graphrag_sdk.ingestion.loaders.pdf_loader.read_pdf_isolated` runs this
-file by its path with ``python -I``, so the child imports no part of
-``graphrag_sdk``, only the PDF library. Its stdin holds one JSON line of
-options, then the PDF's bytes; it writes one JSON object to its original
-stdout, and anything the PDF library prints goes to stderr instead.
+:func:`graphrag_sdk.ingestion.loaders.pdf_loader.read_pdf_isolated` (and
+``sample_pdf_isolated``) runs this file by its path with ``python -I``, so
+the child imports no part of ``graphrag_sdk``, only the PDF library. Its
+stdin holds one JSON line of options, then the PDF's bytes; it writes one
+JSON object to its original stdout, and anything the PDF library prints goes
+to stderr instead.
 
 The child sets its own limits before it reads the PDF: CPU seconds
 (``RLIMIT_CPU``, on POSIX) and address space (``RLIMIT_AS``, Linux only:
 macOS does not enforce it and Windows has no ``resource`` module). The
 parent stops it after ``seconds`` of wall time on every platform.
 
-Results: ``{"texts": [...], "count": n, "backend": name}``, or
+Results: ``{"texts": [...], "count": n, "backend": name}`` (a sample also
+has ``"lengths"``, each page's length before it was cut), or
 ``{"error": kind, ...}`` where kind is ``too_many_pages``, ``too_much_text``,
 ``no_backend``, ``memory`` or ``failed``. The parent turns them into the same
 errors an in-process read raises.
@@ -75,13 +77,20 @@ def _read(data: bytes, opts: dict[str, Any]) -> dict[str, Any]:
     max_chars = opts.get("max_chars")
     texts: list[str] = []
     if opts["mode"] == "sample":
-        # A few middle pages, stopping once they hold max_chars.
+        # A few middle pages, stopping once they hold max_chars. Each is cut
+        # to its middle max_chars characters here: the pages before the last
+        # hold fewer than max_chars, so less than twice max_chars is sent
+        # however much one page expands.
+        lengths: list[int] = []
         first = count // 2
-        for i in range(first, min(first + opts["sample_pages"], count)):
-            texts.append(page_text(i) or "")
-            if sum(len(t) for t in texts) >= max_chars:
+        for i in range(first, min(first + opts["pages"], count)):
+            text = page_text(i) or ""
+            lengths.append(len(text))
+            start = max(0, (len(text) - max_chars) // 2)
+            texts.append(text[start : start + max_chars])
+            if sum(lengths) >= max_chars:
                 break
-        return {"texts": texts, "count": count, "backend": backend}
+        return {"texts": texts, "lengths": lengths, "count": count, "backend": backend}
     max_pages = opts.get("max_pages")
     if max_pages is not None and count > max_pages:
         return {"error": "too_many_pages", "count": count}

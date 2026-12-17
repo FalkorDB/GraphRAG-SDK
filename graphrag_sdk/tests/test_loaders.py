@@ -17,6 +17,7 @@ from graphrag_sdk.ingestion.loaders.pdf_loader import (
     PdfLoader,
     read_pdf_isolated,
     read_pdf_pages,
+    sample_pdf_isolated,
 )
 from graphrag_sdk.ingestion.loaders.text_loader import TextLoader
 
@@ -391,8 +392,18 @@ class TestIsolatedPdf:
 
     def test_a_sample_reads_middle_pages_until_it_is_full(self, fake_pdf_library):
         self.fake_pages(fake_pdf_library, 100, "lambda i: f'{i:03d}' + 'x' * 397")
-        texts, count, _ = read_pdf_isolated(b"%PDF", name="r.pdf", max_chars=500, sample_pages=3)
+        texts, lengths, count = sample_pdf_isolated(b"%PDF", name="r.pdf", max_chars=500, pages=3)
         assert [t[:3] for t in texts] == ["050", "051"] and count == 100
+        assert lengths == [400, 400]
+
+    def test_a_sampled_page_that_expands_is_cut_in_the_reader(self, fake_pdf_library):
+        # Page 50 expands to 5,000,000 characters: only its middle comes back,
+        # with its length, and the sample stops there.
+        self.fake_pages(
+            fake_pdf_library, 100, "lambda i: 'a' * 2_499_000 + 'm' * 2_000 + 'z' * 2_499_000"
+        )
+        texts, lengths, count = sample_pdf_isolated(b"%PDF", name="r.pdf", max_chars=500, pages=3)
+        assert texts == ["m" * 500] and lengths == [5_000_000] and count == 100
 
     def test_the_limits_are_those_of_an_in_process_read(self, fake_pdf_library):
         self.fake_pages(fake_pdf_library, 5, "lambda i: 'x' * 10")

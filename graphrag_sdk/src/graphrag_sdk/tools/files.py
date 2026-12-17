@@ -18,7 +18,11 @@ from typing import BinaryIO
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.ingestion_planner import match_path
-from graphrag_sdk.ingestion.loaders.pdf_loader import join_pdf_pages, read_pdf_isolated
+from graphrag_sdk.ingestion.loaders.pdf_loader import (
+    join_pdf_pages,
+    read_pdf_isolated,
+    sample_pdf_isolated,
+)
 from graphrag_sdk.tools.errors import ToolError
 
 #: File types the ingestion tools read (tables have their own path).
@@ -622,10 +626,10 @@ def sample_file(path: Path, max_chars: int) -> tuple[str, int, bool]:
     Text files are read only in a window around their middle (about
     ``4 * max_chars`` bytes), so a huge one costs no more than a small one.
     PDFs are sampled from a few middle pages, read in a child process with
-    time and memory limits (:func:`read_pdf_isolated`), which is sent the
-    whole file. This function sets no size cap; :func:`sample_confined`,
-    which the tools use, refuses a PDF above ``max_file_bytes`` first.
-    ``chars`` is the text
+    time and memory limits (:func:`sample_pdf_isolated`), which is sent the
+    whole file and sends back less than ``2 * max_chars`` characters. This
+    function sets no size cap; :func:`sample_confined`, which the tools use,
+    refuses a PDF above ``max_file_bytes`` first. ``chars`` is the text
     length, estimated from the part read when ``estimated`` is True.
     Blocking: call it from a worker thread in async code.
     """
@@ -665,19 +669,22 @@ def _pdf_sample(
     fh: BinaryIO, max_chars: int, *, rel: str = "", max_bytes: int | None = None
 ) -> tuple[str, int, bool]:
     """A few middle pages of the PDF in ``fh``, read in a child process."""
-    texts, count, _ = read_pdf_isolated(
+    texts, lengths, count = sample_pdf_isolated(
         _read_capped(fh, rel, max_bytes),
         name=rel,
         max_chars=max_chars,
-        sample_pages=_PDF_SAMPLE_PAGES,
+        pages=_PDF_SAMPLE_PAGES,
     )
-    return _pages_sample(texts, count, max_chars)
+    return _pages_sample(texts, lengths, count, max_chars)
 
 
-def _pages_sample(texts: list[str], count: int, max_chars: int) -> tuple[str, int, bool]:
+def _pages_sample(
+    texts: list[str], lengths: list[int], count: int, max_chars: int
+) -> tuple[str, int, bool]:
     """``(sample, chars, estimated)`` from the text of some of a PDF's
-    ``count`` pages: ``chars`` is estimated from them when pages were left out."""
-    text = "\n\n".join(texts)
-    estimated = len(texts) < count
-    chars = round(len(text) / len(texts) * count) if texts and estimated else len(text)
-    return middle_sample(text, max_chars), chars, estimated
+    ``count`` pages, each perhaps cut, and their lengths before the cut:
+    ``chars`` is estimated from those lengths when pages were left out."""
+    read = sum(lengths) + 2 * max(len(lengths) - 1, 0)  # joined by "\n\n"
+    estimated = len(lengths) < count
+    chars = round(read / len(lengths) * count) if lengths and estimated else read
+    return middle_sample("\n\n".join(texts), max_chars), chars, estimated
