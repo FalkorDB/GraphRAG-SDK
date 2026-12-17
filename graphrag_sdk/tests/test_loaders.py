@@ -597,9 +597,20 @@ class TestMarkdownLimits:
         assert len(self.parse("# x\n" * 100)) == 100
 
     def test_a_wide_table_is_refused_before_it_is_parsed(self):
-        # 400 columns x 200 rows: a few KiB that makes 240,000 tokens.
-        table = "|" + "a|" * 400 + "\n|" + "-|" * 400 + "\n" + "x\n" * 200
+        import tracemalloc
+
+        # 400 columns x 200 rows: 160 KiB that makes 240,000 tokens.
+        table = "|" + "a|" * 400 + "\n|" + "-|" * 400 + "\n" + ("|" + "x|" * 400 + "\n") * 200
         assert self.parse(table) == []
+        # A header of 70,000 columns alone makes 210,000: refused before the
+        # parser builds it (that takes 65 MiB).
+        header = "|" + "a|" * 70_000 + "\n|" + "-|" * 70_000 + "\n"
+        tracemalloc.start()
+        try:
+            assert self.parse(header) == []
+            assert tracemalloc.get_traced_memory()[1] < 16 * 2**20
+        finally:
+            tracemalloc.stop()
         small = "| a | b |\n|---|:-:|\n| 1 | 2 |\n"
         assert [e.type for e in self.parse(small)] == ["table"]
 
@@ -649,13 +660,46 @@ class TestMarkdownLimits:
         # breadcrumbs. It was 19 MiB, and grows with the headings' length.
         assert sum(len(c.text) for c in chunks.chunks) < 2**19
 
-    def test_delimiter_rows(self):
-        from graphrag_sdk.ingestion.loaders.markdown_loader import _is_delimiter_row
+    def test_a_table_ends_where_the_parser_ends_it(self):
+        from markdown_it import MarkdownIt
 
-        for row in ("|---|:--:|", "--- | ---", " :-: ", "|-|"):
-            assert _is_delimiter_row(row), row
-        for row in ("| a |", "|||", "", "-|" + " " * 100_000 + "x"):
-            assert not _is_delimiter_row(row), row[:20]
+        def made(text):
+            return len(MarkdownIt("commonmark").enable("table").disable("inline").parse(text))
+
+        # A heading ends the table: it is not counted as a row of it.
+        text = "| a | b |\n|---|---|\n| 1 | 2 |\n# h\n"
+        assert made(text) == 25
+        assert [e.type for e in self.parse(text, max_tokens=25)] == ["table", "header"]
+        assert self.parse(text, max_tokens=24) == []
+        # A table of only a header has no tbody tokens.
+        header_only = "| a | b |\n|---|---|\n"
+        assert made(header_only) == 12
+        assert [e.type for e in self.parse(header_only, max_tokens=12)] == ["table"]
+        assert self.parse(header_only, max_tokens=11) == []
+        # Far under the default budget, so its structure stays.
+        many = "| a | b |\n|---|---|\n| 1 | 2 |\n" + "# h\n" * 30_000
+        assert len(self.parse(many)) == 30_001
+
+    def test_rejected_table_candidates_are_read_once(self):
+        # Each "| x | y" + "---" pair looks like a table to a scan but is a
+        # heading to the parser: rescanning the rest of the file at each one
+        # took minutes here, and wrongly passed the budget.
+        start = time.perf_counter()
+        elements = self.parse("| x | y\n---\n# h\n" * 12_000)
+        assert len(elements) == 24_000
+        assert time.perf_counter() - start < 5
+
+    def test_a_budget_leaves_nested_tables_as_they_were(self):
+        text = (
+            "# T\n\n- item\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n\n"
+            "> | c |\n> |---|\n> | 3 |\n> | 4 |\n\npara | x\n\n| d |\n|:-:|\n"
+        )
+
+        def parsed(**limits):
+            return [(e.type, e.content) for e in self.parse(text, **limits)]
+
+        assert parsed() == parsed(max_tokens=None) == parsed(max_tokens=200)
+        assert ("table", "| d |\n|:-:|") in parsed()
 
     def test_normal_markdown_is_unchanged(self):
         text = (

@@ -20,23 +20,13 @@ logger = logging.getLogger(__name__)
 MAX_MARKDOWN_LINES = 1_000_000
 #: Most parser tokens a Markdown file may make (a few hundred bytes each):
 #: past this, parsing stops and the file is read as plain text. Counted at
-#: each block, with a table's cells counted before the table is parsed.
+#: each block, and for a table before it can pass the budget.
 MAX_MARKDOWN_TOKENS = 200_000
 #: Most characters of a heading kept in the breadcrumbs of the elements under
 #: it (the heading's own element keeps all of it). The structural chunker
 #: puts the breadcrumbs before every element, so a long heading would
 #: otherwise be copied into the text once per paragraph below it.
 MAX_BREADCRUMB_CHARS = 200
-
-
-def _is_delimiter_row(line: str) -> bool:
-    """Whether ``line`` could be a table's delimiter row (``|---|:--:|``).
-
-    Looser than the table rule (any mix of ``|``, ``-``, ``:`` and spaces
-    with a ``-``), so a table is never missed, and linear in the line's length.
-    """
-    stripped = line.strip()
-    return "-" in stripped and not stripped.strip("|-: \t")
 
 
 def _crumb(title: str) -> str:
@@ -52,38 +42,54 @@ class _OverBudget(Exception):
 
 def _token_budget(max_tokens: int) -> Any:
     """A block rule that matches nothing and stops the parse once the tokens
-    made so far, plus those of a table starting here, pass ``max_tokens``.
-
-    It runs first at every block, nested ones included. A table is the one
-    block that makes many tokens with no block inside it (three per cell and
-    two per row, and every row gets a cell per column), so its size is
-    counted, from its delimiter row and its row count, before the table rule
-    parses it.
-    """
-
-    def line_text(state: Any, line: int) -> str:
-        return state.src[state.bMarks[line] + state.tShift[line] : state.eMarks[line]]
+    made so far pass ``max_tokens``. It runs first at every block, nested
+    ones included; a table is bounded by :func:`_bounded_table`."""
 
     def rule(state: Any, start_line: int, end_line: int, silent: bool) -> bool:
-        tokens = len(state.tokens)
-        if (
-            start_line + 1 < end_line
-            and "|" in line_text(state, start_line)
-            and _is_delimiter_row(line_text(state, start_line + 1))
-        ):
-            columns = line_text(state, start_line + 1).strip().strip("|").count("|") + 1
-            per_row = 3 * columns + 2
-            line, rows = start_line + 2, 1  # the header row; the delimiter makes none
-            while (
-                line < end_line
-                and not state.isEmpty(line)
-                and tokens + per_row * rows <= max_tokens
-            ):
-                line, rows = line + 1, rows + 1
-            tokens += per_row * rows + 6  # table, thead and tbody open and close
-        if tokens > max_tokens:
+        if len(state.tokens) > max_tokens:
             raise _OverBudget
         return False
+
+    return rule
+
+
+#: The rules a table can interrupt, as markdown-it-py declares them.
+_TABLE_ALT = ["paragraph", "reference"]
+
+
+def _bounded_table(table: Any, max_tokens: int) -> Any:
+    """markdown-it-py's ``table`` rule, stopped before a table makes more than
+    ``max_tokens`` tokens in all.
+
+    A table is the one block that makes many tokens with no block inside it:
+    every row, the header too, makes three per column and two more, and four
+    tokens open and close the table (six with body rows). Once the rule
+    accepts a table's header and delimiter rows (its silent check reads only
+    those), a table whose header alone passes the budget is refused unparsed,
+    and the rule is given only the lines the tokens left allow, plus one. A
+    table that fits ends where it would anyway, so it is parsed as before;
+    one cut short by those lines made more than ``max_tokens`` tokens, which
+    stops the parse. The rule itself finds where a table ends, so each line
+    is read once.
+    """
+
+    def rule(state: Any, start_line: int, end_line: int, silent: bool) -> bool:
+        if not table(state, start_line, end_line, True):
+            return False
+        if silent:
+            return True
+        line = start_line + 1
+        delimiter = state.src[state.bMarks[line] + state.tShift[line] : state.eMarks[line]]
+        # As the rule counts them: the cells between pipes, none of them empty.
+        per_row = 3 * sum(1 for cell in delimiter.split("|") if cell.strip()) + 2
+        left = max_tokens - len(state.tokens)
+        if 4 + per_row > left:
+            raise _OverBudget
+        body_rows = max((left - 6 - per_row) // per_row, 0)
+        found = table(state, start_line, min(end_line, start_line + 3 + body_rows), False)
+        if len(state.tokens) > max_tokens:
+            raise _OverBudget
+        return found
 
     return rule
 
@@ -169,6 +175,9 @@ class MarkdownLoader(LoaderStrategy):
         # make three tokens of every four characters).
         md = MarkdownIt("commonmark").enable("table").disable("inline")
         if self.max_tokens is not None:
+            from markdown_it.rules_block import table
+
+            md.block.ruler.at("table", _bounded_table(table, self.max_tokens), {"alt": _TABLE_ALT})
             md.block.ruler.before("table", "graphrag_token_budget", _token_budget(self.max_tokens))
         try:
             tokens = md.parse(text)

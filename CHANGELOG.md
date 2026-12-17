@@ -44,8 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table's rows multiply by its columns (1 MiB of wide tables ran for over
   nine minutes). `MarkdownLoader` (and `ingest(files=...)`) now reads a file
   of over 1,000,000 lines, or one that would make over 200,000 parser tokens,
-  as plain text, without its structure; a table is counted before it is
-  parsed. The largest of 420,882 real Markdown files measured makes 164,119
+  as plain text, without its structure; a table is given only the lines its
+  tokens allow, so it stops before it passes the budget. The largest of 420,882 real Markdown files measured makes 164,119
   tokens. Each limit is a `MarkdownLoader(max_lines=, max_tokens=)` argument
   (`None` lifts it). The parser's inline pass is off (only the block
   structure was read), and a heading over 200 characters is cut to 200 in
