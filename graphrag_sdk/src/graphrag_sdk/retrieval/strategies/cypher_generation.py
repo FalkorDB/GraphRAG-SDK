@@ -177,11 +177,18 @@ def _blank_strings_and_comments(cypher: str) -> str:
 
 
 def _code_only(cypher: str) -> str:
-    """``cypher`` with each string, backticked name and comment made spaces
-    of the same length: what is left is code, at the same positions, so a
-    keyword found in it (``LIMIT``) is a keyword, not a value or an alias
-    such as ``AS `LIMIT```."""
-    return _CYPHER_TOKENS.sub(lambda match: " " * len(match.group(0)), cypher)
+    """``cypher`` with each comment made spaces, and each string and
+    backticked name ``#``, of the same length: what is left is code, at the
+    same positions, so a keyword found in it (``LIMIT``) is a keyword, not a
+    value or an alias such as ``AS `LIMIT```. A comment separates tokens as a
+    space does; a string or name stays a token, so a clause just after one
+    (``n.`name` UNION``) is not read as part of it."""
+
+    def mask(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return (" " if token.startswith("/") else "#") * len(token)
+
+    return _CYPHER_TOKENS.sub(mask, cypher)
 
 
 def _clauses(pattern: re.Pattern[str], code: str, pos: int = 0) -> Iterator[re.Match[str]]:

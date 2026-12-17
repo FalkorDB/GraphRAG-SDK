@@ -235,6 +235,17 @@ class TestSanitizeCypher:
     def test_a_name_spelled_limit_is_no_limit(self, cypher):
         assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
 
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n) RETURN n.`name` LIMIT 900",
+            "MATCH (n) RETURN n.`name`LIMIT 900",
+            "MATCH (n) WHERE n.x = 'a' RETURN n.x LIMIT 900",
+        ],
+    )
+    def test_a_limit_after_a_quoted_name_or_string_is_capped(self, cypher):
+        assert _sanitize_cypher(cypher) == cypher.replace("900", "25")
+
     def test_a_property_named_limit_leaves_the_final_limit_capped(self):
         cypher = "MATCH (n) RETURN n.limit AS cap ORDER BY n.limit LIMIT 900"
         assert _sanitize_cypher(cypher) == cypher.replace("900", "25")
@@ -297,6 +308,17 @@ class TestBoundedQueries:
     )
     def test_a_property_or_key_spelled_like_a_clause_is_allowed(self, cypher):
         assert validate_cypher(cypher) == []
+
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n:Person) RETURN n.`name` UNION ALL MATCH (m:Person) RETURN m.`name` LIMIT 25",
+            "MATCH (n:Person) RETURN n.`name`UNION MATCH (m:Person) RETURN m.name LIMIT 25",
+            "MATCH (n:Person) WHERE n.x = 'a' RETURN 'b' UNION MATCH (m:Person) RETURN 'c'",
+        ],
+    )
+    def test_a_union_after_a_quoted_name_or_string_is_refused(self, cypher):
+        assert any("UNION" in e for e in validate_cypher(cypher))
 
     @pytest.mark.parametrize("union", ["UNION", "UNION ALL", "union all"])
     def test_a_union_is_refused(self, union):
