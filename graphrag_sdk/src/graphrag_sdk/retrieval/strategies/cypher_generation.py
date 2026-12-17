@@ -121,17 +121,20 @@ _UNION = re.compile(r"\bUNION\b", re.IGNORECASE)
 _MAP_KEY_COLON = re.compile(r"\s*:")
 #: A whole number that is all of a ``LIMIT``'s expression (not ``10 * 1000``).
 _WHOLE_NUMBER = re.compile(r"\s+(\d+)\b(?!\s*[-+*/%^.(\[])")
-#: A relationship pattern's brackets: ``-[...]-``, ``<-[...]-``, ``-[...]->``.
-#: Brackets never closed run to the end, so they are read once.
-_RELATIONSHIP_BRACKETS = re.compile(r"-\s*\[([^\]]*)(?:\]|$)")
+#: Where a relationship's brackets open: ``-[...]-``, ``<-[...]-``, ``-[...]->``.
+#: Every opening is read, those nested in a pattern comprehension included
+#: (``1 - [(a)-[*]->(b) | 1][0]``).
+_RELATIONSHIP_OPEN = re.compile(r"-\s*\[")
 #: A variable-length marker (``*``, ``*3``, ``*1..3``, ``*..3``) where a
-#: relationship has one: after an optional variable and types
-#: (``r:A|B*1..3``), followed by the properties or the end of the brackets.
-#: Matched from the start, so a ``*`` elsewhere is arithmetic, not a path: in
-#: the properties (``-[r {w: 2 * 9}]-``) or in a list after a minus
-#: (``x - [y IN l | y * 9]``). Group 4 is the properties' ``{``.
+#: relationship has one, matched from just inside its brackets: after an
+#: optional variable and types (``r:A|B*1..3``), followed by the properties'
+#: ``{`` (group 4) or the closing ``]``. A ``*`` elsewhere is arithmetic, not
+#: a path: in the properties (``-[r {w: 2 * 9}]-``) or in a list after a
+#: minus (``x - [y IN l | y * 9]``). Each part ends at a character the next
+#: cannot start with, so a match takes linear time.
 _VARIABLE_LENGTH = re.compile(
-    r"\s*(?:(?:\w+|#+)\s*)?(?::[^*{]*)?\*\s*(\d*)\s*(\.\.\s*(\d*))?\s*(?:(\{)|\Z)"
+    r"\s*(?:(?:\w+|#+)\s*)?(?::[^*{\[\]]*)?"
+    r"\*\s*(?:(\d+)\s*)?(?:(\.\.)\s*(?:(\d+)\s*)?)?(?:(\{)|\])"
 )
 #: What follows a relationship's brackets: ``]-`` or ``]->``.
 _AFTER_RELATIONSHIP = re.compile(r"\s*-")
@@ -715,18 +718,20 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     # A final LIMIT bounds only the last part of a UNION.
     if next(_clauses(_UNION, code), None) is not None:
         errors.append("UNION is not allowed in generated queries; write one query instead")
-    for brackets in _RELATIONSHIP_BRACKETS.finditer(code):
-        star = _VARIABLE_LENGTH.match(brackets.group(1))
+    for opening in _RELATIONSHIP_OPEN.finditer(code):
+        star = _VARIABLE_LENGTH.match(code, opening.end())
         if star is None:
             continue
-        # Without properties these are all its brackets, and a list such as
-        # ``x - [k * 9][0]`` reads like ``-[k * 9]-`` up to the "]".
-        if not star.group(4) and not _AFTER_RELATIONSHIP.match(code, brackets.end()):
+        # Without properties the "]" closes it, and a list such as
+        # ``x - [k * 9][0]`` reads like ``-[k * 9]-`` up to there.
+        if not star.group(4) and not _AFTER_RELATIONSHIP.match(code, star.end()):
             continue
         upper = star.group(3) if star.group(2) else star.group(1)
         if not upper or int(upper) > MAX_GENERATED_HOPS:
+            # The query's own text: ``code`` has the same length.
+            pattern = cypher[opening.start() : star.end() - 1].rstrip() + "]"
             errors.append(
-                f"Variable-length pattern {brackets.group(0).strip()} needs an upper "
+                f"Variable-length pattern {pattern} needs an upper "
                 f"bound of at most {MAX_GENERATED_HOPS} hops, such as -[*1..3]-"
             )
             break

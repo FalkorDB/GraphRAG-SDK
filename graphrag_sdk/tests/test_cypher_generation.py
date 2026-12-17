@@ -347,6 +347,8 @@ class TestBoundedQueries:
             "-[r * 9]-",
             "-[ r : RELATES * 1 .. 9 ]->",
             "-[r*1..9{k: 1}]-",
+            "-[r* ]-",
+            "-[r*1 .. ]-",
         ],
     )
     def test_a_path_needs_a_small_upper_bound(self, pattern):
@@ -370,17 +372,33 @@ class TestBoundedQueries:
     def test_arithmetic_in_brackets_is_not_a_path(self, cypher):
         assert validate_cypher(cypher) == []
 
+    @pytest.mark.parametrize("marker", ["*", "*1..9", "*7"])
+    def test_a_path_in_a_pattern_comprehension_needs_a_bound(self, marker):
+        cypher = f"MATCH (a:Person) RETURN 1 - [(a)-[{marker}]->(b) | 1][0] AS n"
+        errors = validate_cypher(cypher)
+        assert any(f"pattern -[{marker}] needs an upper bound" in e for e in errors), errors
+        assert validate_cypher(cypher.replace(marker, "*1..3")) == []
+
+    def test_the_refused_pattern_is_quoted_as_written(self):
+        cypher = "MATCH (a:Person)-[:`RELATES`*1..9 {k: 1}]-(b:Person) RETURN b.name AS name"
+        assert any("pattern -[:`RELATES`*1..9] needs" in e for e in validate_cypher(cypher))
+
     @pytest.mark.parametrize(
         "tail",
         [
             "-[" + " " * 50_000 + "x]-(b:Person)",  # a long run in one pair
             "-[" * 25_000,  # brackets never closed
+            "-[r*" + " " * 50_000 + "x]-(b:Person)",  # whitespace after the star
+            "-[r*1" + " " * 50_000 + "x]-(b:Person)",
+            "-[r*1.." + " " * 50_000 + "x]-(b:Person)",
+            "-[:A" + " " * 50_000 + "x]-(b:Person)",
+            "- [(a)" * 10_000,  # comprehensions never closed
         ],
     )
     def test_relationship_brackets_are_read_in_linear_time(self, tail):
         start = time.perf_counter()
         validate_cypher(f"MATCH (a:Person){tail} RETURN a.name AS name")
-        assert time.perf_counter() - start < 2  # 9 s and 17 s when quadratic
+        assert time.perf_counter() - start < 2  # seconds to hours when not linear
 
     def test_a_star_outside_a_relationship_is_not_a_path(self):
         cypher = (
