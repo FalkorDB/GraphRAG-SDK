@@ -207,14 +207,16 @@ def _code_only(cypher: str) -> str:
 def _clauses(pattern: re.Pattern[str], code: str, pos: int = 0) -> Iterator[re.Match[str]]:
     """The matches of a keyword ``pattern`` in ``code`` (from
     :func:`_code_only`) that are clauses, not a name spelled the same: a
-    property (``n.limit``, ``n {.limit}``), label or type (``:Limit``),
-    parameter (``$limit``) or map key (``{limit: 1}``)."""
+    property (``n.limit``, ``n {.limit}``), label or type (``:Limit``,
+    ``:KNOWS|Limit``), parameter (``$limit``) or map key (``{limit: 1}``).
+    No clause these patterns find follows a ``|``: a comprehension has an
+    expression there, and ``FOREACH`` only update clauses."""
     for match in pattern.finditer(code, pos):
         # The whitespace before a match is its own, so this scan is linear.
         i = match.start()
         while i and code[i - 1].isspace():
             i -= 1
-        if (i and code[i - 1] in ".:$") or _MAP_KEY_COLON.match(code, match.end()):
+        if (i and code[i - 1] in ".:$|") or _MAP_KEY_COLON.match(code, match.end()):
             continue
         yield match
 

@@ -232,6 +232,8 @@ class TestSanitizeCypher:
             "MATCH (n:Person) RETURN {limit: n.name} AS m",
             "MATCH (n:Limit) RETURN n.name AS name",
             "MATCH (n:Person)-[:LIMIT]->(m) RETURN m.name AS name",
+            "MATCH (n:Person)-[:KNOWS|LIMIT]->(m) RETURN m.name AS name",
+            "MATCH (n:Person)-[:KNOWS | LIMIT]->(m) RETURN m.name AS name",
         ],
     )
     def test_a_name_spelled_limit_is_no_limit(self, cypher):
@@ -306,6 +308,9 @@ class TestBoundedQueries:
             "MATCH (n:Person) WHERE n.limit > 3 RETURN n {.limit} AS m",
             "MATCH (n:Person) RETURN {limit: n.name, union: 1} AS m",
             "MATCH (n:Person) WHERE n.union = 'x' RETURN n.name AS name",
+            "MATCH (n:Person)-[:KNOWS|LIMIT]->(m:Person) RETURN m.name AS name",
+            "MATCH (n:Person)-[:KNOWS | UNION]->(m:Person) RETURN m.name AS name",
+            "MATCH (n:Person)-[r:KNOWS|WITH]->(m:Person) RETURN m.name AS name LIMIT 5",
         ],
     )
     def test_a_property_or_key_spelled_like_a_clause_is_allowed(self, cypher):
