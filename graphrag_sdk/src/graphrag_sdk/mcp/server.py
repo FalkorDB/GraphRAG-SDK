@@ -563,20 +563,20 @@ class _MessageLimits:
         if limit is not None and declared is not None and declared > limit:
             await self._too_large(send)
             return None
-        chunks: list[bytes] = []
-        size = 0
+        # One buffer, not a list of the pieces: a body sent a byte at a time
+        # took 90 MiB per MiB as a million small bytes objects.
+        body = bytearray()
         with anyio.move_on_after(self._read_seconds) as deadline:
             while True:
                 message = await receive()
                 if message["type"] == "http.disconnect":
                     return None
                 chunk = message.get("body", b"")
-                size += len(chunk)
-                if limit is not None and size > limit:
+                if limit is not None and len(body) + len(chunk) > limit:
                     break
-                chunks.append(chunk)
+                body += chunk
                 if not message.get("more_body", False):
-                    return b"".join(chunks)
+                    return bytes(body)
         if deadline.cancelled_caught:
             logger.warning(
                 "Refused an MCP message: its body took more than %g s to arrive.",

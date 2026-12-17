@@ -1269,6 +1269,48 @@ class TestSSEConnections:
             writer.close()
         assert reached == ["POST"]
 
+    async def test_a_body_sent_a_byte_at_a_time_takes_its_size_in_memory(self):
+        """A million one-byte pieces held as a list took 90 MiB for 1 MiB."""
+        import tracemalloc
+
+        from graphrag_sdk.mcp.server import _MessageLimits
+
+        size = 256 * 1024
+        got: list[int] = []
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            got.append(len((await receive())["body"]))
+            await send({"type": "http.response.start", "status": 202, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        async def deliver(pieces: int) -> None:
+            limits = _MessageLimits(app, max_bytes=2**20, max_pending=4, read_seconds=60)
+            step = size // pieces
+            left = pieces
+
+            async def receive() -> dict[str, Any]:
+                nonlocal left
+                left -= 1
+                return {"type": "http.request", "body": b"x" * step, "more_body": left > 0}
+
+            async def send(message: Any) -> None:
+                pass
+
+            scope = {"type": "http", "method": "POST", "path": "/messages/", "headers": []}
+            await limits(scope, receive, send)
+
+        await deliver(1)  # imports and first-call state before the trace
+        if tracemalloc.is_tracing():
+            pytest.skip("a trace is already running")
+        tracemalloc.start()
+        try:
+            await deliver(size)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert got == [size, size]
+        assert peak < 4 * size  # 22 MiB as a list of the pieces
+
     async def test_a_message_body_that_arrives_too_slowly_is_408(self, reached, monkeypatch):
         from graphrag_sdk.mcp import server as mcp_server
 
