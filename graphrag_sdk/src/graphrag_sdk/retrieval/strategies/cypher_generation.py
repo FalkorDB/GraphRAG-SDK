@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -116,6 +116,9 @@ MAX_GENERATED_QUERY_MS = 10_000
 #: it limits an inner part of the query, not the rows it returns.
 _LATER_CLAUSE = re.compile(r"\b(RETURN|WITH|MATCH|UNWIND|CALL|UNION)\b", re.IGNORECASE)
 _LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
+_UNION = re.compile(r"\bUNION\b", re.IGNORECASE)
+#: A ``:`` after a word makes it a map key (``{limit: 1}``), not a clause.
+_MAP_KEY_COLON = re.compile(r"\s*:")
 #: A whole number that is all of a ``LIMIT``'s expression (not ``10 * 1000``).
 _WHOLE_NUMBER = re.compile(r"\s+(\d+)\b(?!\s*[-+*/%^.(\[])")
 #: A relationship pattern's brackets: ``-[...]-``, ``<-[...]-``, ``-[...]->``.
@@ -181,6 +184,21 @@ def _code_only(cypher: str) -> str:
     return _CYPHER_TOKENS.sub(lambda match: " " * len(match.group(0)), cypher)
 
 
+def _clauses(pattern: re.Pattern[str], code: str, pos: int = 0) -> Iterator[re.Match[str]]:
+    """The matches of a keyword ``pattern`` in ``code`` (from
+    :func:`_code_only`) that are clauses, not a name spelled the same: a
+    property (``n.limit``, ``n {.limit}``), label or type (``:Limit``),
+    parameter (``$limit``) or map key (``{limit: 1}``)."""
+    for match in pattern.finditer(code, pos):
+        # The whitespace before a match is its own, so this scan is linear.
+        i = match.start()
+        while i and code[i - 1].isspace():
+            i -= 1
+        if (i and code[i - 1] in ".:$") or _MAP_KEY_COLON.match(code, match.end()):
+            continue
+        yield match
+
+
 def _limit_rows(cypher: str, max_rows: int) -> str:
     """``cypher`` returning at most ``max_rows`` rows.
 
@@ -192,8 +210,8 @@ def _limit_rows(cypher: str, max_rows: int) -> str:
     :func:`validate_cypher` refuses it.
     """
     code = _code_only(cypher)
-    limits = list(_LIMIT.finditer(code))
-    if limits and not _LATER_CLAUSE.search(code, limits[-1].end()):
+    limits = list(_clauses(_LIMIT, code))
+    if limits and next(_clauses(_LATER_CLAUSE, code, limits[-1].end()), None) is None:
         count = _WHOLE_NUMBER.match(code, limits[-1].end())
         if count and int(count.group(1)) > max_rows:
             return cypher[: count.start(1)] + str(max_rows) + cypher[count.end(1) :]
@@ -675,8 +693,11 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     # Bounded work: the rows are limited before the query runs (a LIMIT
     # must be a number to be lowered), and a path may not be unbounded.
     code = _code_only(cypher)
-    if any(not _WHOLE_NUMBER.match(code, m.end()) for m in _LIMIT.finditer(code)):
+    if any(not _WHOLE_NUMBER.match(code, m.end()) for m in _clauses(_LIMIT, code)):
         errors.append("LIMIT must be followed by a whole number, such as LIMIT 25")
+    # A final LIMIT bounds only the last part of a UNION.
+    if next(_clauses(_UNION, code), None) is not None:
+        errors.append("UNION is not allowed in generated queries; write one query instead")
     for brackets in _RELATIONSHIP_BRACKETS.finditer(code):
         star = _VARIABLE_LENGTH.search(brackets.group(1))
         if star is None:

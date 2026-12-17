@@ -222,6 +222,24 @@ class TestSanitizeCypher:
         assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
 
     @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n:Person) RETURN n.limit AS cap",
+            "MATCH (n:Person) RETURN n . limit AS cap",
+            "MATCH (n:Person) RETURN n {.limit} AS m",
+            "MATCH (n:Person) RETURN {limit: n.name} AS m",
+            "MATCH (n:Limit) RETURN n.name AS name",
+            "MATCH (n:Person)-[:LIMIT]->(m) RETURN m.name AS name",
+        ],
+    )
+    def test_a_name_spelled_limit_is_no_limit(self, cypher):
+        assert _sanitize_cypher(cypher) == cypher + "\nLIMIT 25"
+
+    def test_a_property_named_limit_leaves_the_final_limit_capped(self):
+        cypher = "MATCH (n) RETURN n.limit AS cap ORDER BY n.limit LIMIT 900"
+        assert _sanitize_cypher(cypher) == cypher.replace("900", "25")
+
+    @pytest.mark.parametrize(
         ("cypher", "expected"),
         [
             ("MATCH (n) RETURN n LIMIT 1000000", "MATCH (n) RETURN n LIMIT 25"),
@@ -267,6 +285,27 @@ class TestBoundedQueries:
 
     def test_an_alias_named_limit_is_not_a_limit(self):
         assert validate_cypher("MATCH (n:Person) RETURN n.name AS `LIMIT`") == []
+
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n:Person) RETURN n.limit AS cap LIMIT 10",
+            "MATCH (n:Person) WHERE n.limit > 3 RETURN n {.limit} AS m",
+            "MATCH (n:Person) RETURN {limit: n.name, union: 1} AS m",
+            "MATCH (n:Person) WHERE n.union = 'x' RETURN n.name AS name",
+        ],
+    )
+    def test_a_property_or_key_spelled_like_a_clause_is_allowed(self, cypher):
+        assert validate_cypher(cypher) == []
+
+    @pytest.mark.parametrize("union", ["UNION", "UNION ALL", "union all"])
+    def test_a_union_is_refused(self, union):
+        # Its final LIMIT would bound only the last part.
+        cypher = (
+            f"MATCH (n:Person) RETURN n.name AS name {union} "
+            "MATCH (m:Organization) RETURN m.name AS name LIMIT 25"
+        )
+        assert any("UNION" in e for e in validate_cypher(cypher))
 
     @pytest.mark.parametrize(
         "pattern",
