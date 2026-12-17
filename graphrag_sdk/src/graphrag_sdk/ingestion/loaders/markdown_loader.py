@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -40,10 +41,20 @@ class _OverBudget(Exception):
     """The Markdown would make more parser tokens than allowed."""
 
 
+#: Line endings as the parser reads them: ``\r\n`` and a bare ``\r`` end a line.
+_LINE_ENDINGS = re.compile(r"\r\n?")
+#: The other rules' checks for whether a block ends, which run between its
+#: lines and items: an item with nothing in it starts no block, so a list of
+#: empty items reaches the budget rule only here.
+_BUDGET_ALT = ["paragraph", "reference", "blockquote", "list"]
+
+
 def _token_budget(max_tokens: int) -> Any:
     """A block rule that matches nothing and stops the parse once the tokens
     made so far pass ``max_tokens``. It runs first at every block, nested
-    ones included; a table is bounded by :func:`_bounded_table`."""
+    ones included, and in every check for whether a block ends
+    (:data:`_BUDGET_ALT`), where it never ends one; a table is bounded by
+    :func:`_bounded_table`."""
 
     def rule(state: Any, start_line: int, end_line: int, silent: bool) -> bool:
         if len(state.tokens) > max_tokens:
@@ -163,6 +174,8 @@ class MarkdownLoader(LoaderStrategy):
                 "\n  pip install graphrag-sdk[markdown]"
             )
 
+        # As the parser does, so lines are counted and sliced as it reads them.
+        text = _LINE_ENDINGS.sub("\n", text)
         lines = text.count("\n") + (not text.endswith("\n"))
         if self.max_lines is not None and lines > self.max_lines:
             logger.warning(
@@ -178,7 +191,12 @@ class MarkdownLoader(LoaderStrategy):
             from markdown_it.rules_block import table
 
             md.block.ruler.at("table", _bounded_table(table, self.max_tokens), {"alt": _TABLE_ALT})
-            md.block.ruler.before("table", "graphrag_token_budget", _token_budget(self.max_tokens))
+            md.block.ruler.before(
+                "table",
+                "graphrag_token_budget",
+                _token_budget(self.max_tokens),
+                {"alt": _BUDGET_ALT},
+            )
         try:
             tokens = md.parse(text)
             # The rule checks before each block; the last one may pass it.

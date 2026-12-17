@@ -697,6 +697,29 @@ class TestMarkdownLimits:
             assert self.parse(text + "one more\n", max_lines=10) == []
         assert "more than 10 lines" in caplog.text
 
+    def test_carriage_returns_end_lines_as_the_parser_reads_them(self):
+        # A bare CR ends a line for the parser: a million of them were counted
+        # as one line, and parsed past the line limit.
+        assert self.parse("# A\n# B\n" + "\r" * 1_000_001) == []
+        text = "# t\r" + "line\r" * 9
+        assert len(self.parse(text, max_lines=10)) == 2
+        assert self.parse(text + "one more\r", max_lines=10) == []
+        got = [(e.type, e.content) for e in self.parse("# T\r\n\r\nbody\rmore\r\n")]
+        assert got == [("header", "T"), ("paragraph", "body\nmore")]
+
+    def test_a_list_of_empty_items_stops_at_the_budget(self):
+        import tracemalloc
+
+        # An empty item starts no block, so the budget was checked only after
+        # the parse: 500,000 of them made 1,000,002 tokens (360 MiB) first.
+        tracemalloc.start()
+        try:
+            assert self.parse("-\n" * 50_000, max_tokens=1_000) == []
+            assert tracemalloc.get_traced_memory()[1] < 16 * 2**20  # 36 MiB before
+        finally:
+            tracemalloc.stop()
+        assert len(self.parse("-\n" * 100)) == 1  # a list within the budget
+
     def test_a_long_heading_is_cut_in_the_breadcrumbs(self):
         from graphrag_sdk.ingestion.loaders.markdown_loader import MAX_BREADCRUMB_CHARS
 
