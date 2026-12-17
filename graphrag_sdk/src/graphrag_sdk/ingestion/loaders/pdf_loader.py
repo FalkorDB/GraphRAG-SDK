@@ -160,10 +160,11 @@ def sample_pdf_isolated(
     :func:`read_pdf_isolated` reads a whole one (``seconds`` defaults to
     :data:`PDF_SAMPLE_SECONDS`).
 
-    Pages are read until they hold ``max_chars`` characters. The child cuts
-    each page's text to its middle ``max_chars`` characters, so this process
-    receives less than twice ``max_chars`` of them however much a page
-    expands; ``lengths`` are the pages' lengths before the cut.
+    Pages are read until their text holds ``max_chars`` characters. The
+    child collapses each page's whitespace runs to one space and cuts it to
+    its middle ``max_chars`` characters, so this process receives less than
+    twice ``max_chars`` of them however much a page expands; ``lengths`` are
+    the pages' lengths before either.
     Blocking: call it from a worker thread in async code.
 
     Raises:

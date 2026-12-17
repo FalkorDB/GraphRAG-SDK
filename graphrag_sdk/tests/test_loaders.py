@@ -435,6 +435,15 @@ class TestIsolatedPdf:
         with pytest.raises(ImportError, match="A PDF library is required"):
             read_pdf_isolated(b"%PDF", name="a.pdf")
 
+    def test_a_sampled_page_of_mostly_spaces_still_gives_text(self, fake_pdf_library):
+        # Its middle 500 characters are all layout spaces: cut before the
+        # whitespace was collapsed, the sample was empty.
+        self.fake_pages(
+            fake_pdf_library, 1, "lambda i: 'a ' * 100 + ' ' * 5_000 + 'b ' * 100 + '\\n' * 1_000"
+        )
+        texts, lengths, _ = sample_pdf_isolated(b"%PDF", name="r.pdf", max_chars=500, pages=3)
+        assert texts == [" ".join(["a"] * 100 + ["b"] * 100)] and lengths == [6_400]
+
     async def test_the_loader_hands_the_reader_a_path(self, ctx, tmp_path, monkeypatch):
         """``PdfLoader(isolated=True)`` never reads the file in this process."""
         pytest.importorskip("pypdf")

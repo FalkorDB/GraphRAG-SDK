@@ -89,18 +89,23 @@ def _read(source: bytes | str, opts: dict[str, Any]) -> dict[str, Any]:
     max_chars = opts.get("max_chars")
     texts: list[str] = []
     if opts["mode"] == "sample":
-        # A few middle pages, stopping once they hold max_chars. Each is cut
-        # to its middle max_chars characters here: the pages before the last
-        # hold fewer than max_chars, so less than twice max_chars is sent
-        # however much one page expands.
+        # A few middle pages, stopping once their text holds max_chars. A
+        # page's whitespace runs are collapsed, as the sample's are, so a page
+        # of mostly layout spaces still gives text, and it is cut to its middle
+        # max_chars characters here: the pages before the last hold fewer than
+        # max_chars, so less than twice max_chars is sent however much one
+        # page expands. lengths are the pages' lengths before either.
         lengths: list[int] = []
+        held = 0
         first = count // 2
         for i in range(first, min(first + opts["pages"], count)):
             text = page_text(i) or ""
             lengths.append(len(text))
+            text = " ".join(text.split())
+            held += len(text)
             start = max(0, (len(text) - max_chars) // 2)
             texts.append(text[start : start + max_chars])
-            if sum(lengths) >= max_chars:
+            if held >= max_chars:
                 break
         return {"texts": texts, "lengths": lengths, "count": count, "backend": backend}
     max_pages = opts.get("max_pages")
