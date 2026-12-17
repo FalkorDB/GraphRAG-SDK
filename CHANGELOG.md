@@ -101,6 +101,11 @@ counts tokens with its base chunker's tokenizer.
   stored passage, position or node id. The chunk's values are now kept.
   The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
   no longer replace the Document's own values.
+- **A citation inside a code fence longer than three backticks (or three
+  tildes) is no longer counted as a citation** ([#452](https://github.com/FalkorDB/GraphRAG-SDK/issues/452)).
+  A fence now closes only on a line holding just a run of the same character
+  at least as long as the one that opened it, so a ```` block may hold ```
+  lines and a run in the middle of a line does not end it.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.

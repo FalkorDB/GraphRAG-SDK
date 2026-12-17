@@ -188,6 +188,102 @@ class TestGroundAnswer:
         g = ground_answer("See [1].\n```\nx = y[9]", ledger(1))
         assert g.answer == "See [1].\n```\nx = y[9]" and g.invalid == []
 
+    def test_longer_fence_is_not_closed_by_a_shorter_run(self):
+        # The inner ``` lines belong to the four-backtick block, so the [1]
+        # between them is code, not a citation.
+        answer = "Example:\n````\n```\n[1]\n```\n````"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.reason == "no_citations"
+        assert g.cited == [] and g.invalid == [] and g.answer == answer
+
+    def test_longer_fence_keeps_an_out_of_range_marker_in_code(self):
+        answer = "Example:\n````\n```\nx = y[9]\n```\n````\nDone [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == [] and g.answer == answer
+
+    def test_longer_tilde_fence_is_not_closed_by_a_shorter_run(self):
+        answer = "Example:\n~~~~\n~~~\n[1]\n~~~\n~~~~"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_fence_closes_on_a_run_at_least_as_long(self):
+        # A closing run longer than the opening one still closes the block, so
+        # the marker after it is prose.
+        g = ground_answer("```\ncode [9]\n````\nthen [8] and [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == [8]
+        assert g.answer == "```\ncode [9]\n````\nthen and [1]."
+
+    def test_fence_closes_on_an_equal_run_and_the_marker_after_it_counts(self):
+        g = ground_answer("```\ncode [9]\n```\nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "```\ncode [9]\n```\nthen [1]."
+
+    def test_unclosed_longer_fence_runs_to_the_end(self):
+        g = ground_answer("````\n```\n[1]\n```", ledger(1))
+        assert not g.grounded and g.cited == []
+
+    def test_claims_inside_a_longer_fence_are_not_checked(self):
+        answer = "Total is 5 [1].\n````\n```\nGlobex owes 99 dollars.\n```\n````"
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.uncited == []
+
+    def test_a_run_inside_a_line_does_not_close_a_fence(self):
+        # Only a line holding just the run closes the block, so the [1] after
+        # "foo ````x" is still code.
+        answer = "````\n```\nfoo ````x\n[1]\n````"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_a_tilde_run_inside_a_line_does_not_close_a_fence(self):
+        answer = "~~~\nfoo ~~~x\n[1]\n~~~"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_closing_fence_may_be_indented_and_followed_by_blanks(self):
+        g = ground_answer("```\ncode [9]\n  ```  \nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_closing_fence_with_crlf_line_ends(self):
+        g = ground_answer("```\r\ncode [9]\r\n```\r\nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_closing_fence_with_text_after_it_does_not_close(self):
+        g = ground_answer("```\ncode [9]\n``` then [1].", ledger(1))
+        assert not g.grounded and g.cited == []
+
+    def test_triple_backticks_on_one_line_are_an_inline_span(self):
+        # No fence opens, so the span is code and the marker after it counts.
+        g = ground_answer("Use ```x[9]``` here [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "Use ```x[9]``` here [1]."
+
+    def test_inline_span_closes_on_a_run_of_its_own_length(self):
+        # The single backticks inside the triple-backtick span are content, so
+        # the [1] between them is code; the one after the span counts.
+        g = ground_answer("Use ```x` [1] `y``` here [2].", ledger(2))
+        assert g.cited == [2] and g.invalid == []
+        assert g.answer == "Use ```x` [1] `y``` here [2]."
+
+    def test_four_backtick_inline_span_hides_its_own_marker_only(self):
+        g = ground_answer("Use ````x[9]```` here [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "Use ````x[9]```` here [1]."
+
+    def test_inline_span_with_no_matching_run_is_not_code(self):
+        # `` opens, but only a single ` follows: nothing closes it.
+        g = ground_answer("Use ``x` [1] here.", ledger(1))
+        assert g.grounded and g.cited == [1]
+
+    def test_long_backtick_runs_are_matched_in_linear_time(self):
+        # A fence opened by N backticks and a following run of N-1 once cost
+        # O(N^2) and held the event loop; the bound is far above the linear time.
+        n = 100_000
+        answer = "`" * n + "x" + "`" * (n - 1) + "\n[1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert not g.grounded and g.cited == []
+
     def test_cleanup_keeps_formatting_where_nothing_was_removed(self):
         answer = "Steps:\n- top [1]\n    - nested  item\n```\n    code\n```"
         assert ground_answer(answer, ledger(1)).answer == answer
