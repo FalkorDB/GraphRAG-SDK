@@ -122,9 +122,19 @@ _MAP_KEY_COLON = re.compile(r"\s*:")
 #: A whole number that is all of a ``LIMIT``'s expression (not ``10 * 1000``).
 _WHOLE_NUMBER = re.compile(r"\s+(\d+)\b(?!\s*[-+*/%^.(\[])")
 #: A relationship pattern's brackets: ``-[...]-``, ``<-[...]-``, ``-[...]->``.
-_RELATIONSHIP_BRACKETS = re.compile(r"-\s*\[([^\]]*)\]")
-#: A variable-length marker in those brackets: ``*``, ``*3``, ``*1..3``, ``*..3``.
-_VARIABLE_LENGTH = re.compile(r"\*\s*(\d*)\s*(\.\.\s*(\d*))?")
+#: Brackets never closed run to the end, so they are read once.
+_RELATIONSHIP_BRACKETS = re.compile(r"-\s*\[([^\]]*)(?:\]|$)")
+#: A variable-length marker (``*``, ``*3``, ``*1..3``, ``*..3``) where a
+#: relationship has one: after an optional variable and types
+#: (``r:A|B*1..3``), followed by the properties or the end of the brackets.
+#: Matched from the start, so a ``*`` elsewhere is arithmetic, not a path: in
+#: the properties (``-[r {w: 2 * 9}]-``) or in a list after a minus
+#: (``x - [y IN l | y * 9]``). Group 4 is the properties' ``{``.
+_VARIABLE_LENGTH = re.compile(
+    r"\s*(?:(?:\w+|#+)\s*)?(?::[^*{]*)?\*\s*(\d*)\s*(\.\.\s*(\d*))?\s*(?:(\{)|\Z)"
+)
+#: What follows a relationship's brackets: ``]-`` or ``]->``.
+_AFTER_RELATIONSHIP = re.compile(r"\s*-")
 
 _WRITE_KEYWORDS = re.compile(
     r"\b(CREATE|DELETE|DETACH|SET|REMOVE|MERGE|DROP|CALL\s+db\.idx)\b",
@@ -706,8 +716,12 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     if next(_clauses(_UNION, code), None) is not None:
         errors.append("UNION is not allowed in generated queries; write one query instead")
     for brackets in _RELATIONSHIP_BRACKETS.finditer(code):
-        star = _VARIABLE_LENGTH.search(brackets.group(1))
+        star = _VARIABLE_LENGTH.match(brackets.group(1))
         if star is None:
+            continue
+        # Without properties these are all its brackets, and a list such as
+        # ``x - [k * 9][0]`` reads like ``-[k * 9]-`` up to the "]".
+        if not star.group(4) and not _AFTER_RELATIONSHIP.match(code, brackets.end()):
             continue
         upper = star.group(3) if star.group(2) else star.group(1)
         if not upper or int(upper) > MAX_GENERATED_HOPS:

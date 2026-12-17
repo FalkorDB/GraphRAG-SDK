@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from graphrag_sdk.retrieval.strategies.cypher_generation import (
@@ -331,7 +333,21 @@ class TestBoundedQueries:
 
     @pytest.mark.parametrize(
         "pattern",
-        ["-[*]-", "-[:RELATES*]->", "<-[r*2..]-", "-[*1..9]-", "-[*6]-", "-[ * ]-"],
+        [
+            "-[*]-",
+            "-[:RELATES*]->",
+            "<-[r*2..]-",
+            "-[*1..9]-",
+            "-[*6]-",
+            "-[ * ]-",
+            "-[r:RELATES|MENTIONED_IN *1..9]-",
+            "-[:`RELATES`*]-",
+            "-[r:RELATES*1..9 {k: [1]}]->",
+            "-[r*]-(c:Person)-[s*1..3]-",
+            "-[r * 9]-",
+            "-[ r : RELATES * 1 .. 9 ]->",
+            "-[r*1..9{k: 1}]-",
+        ],
     )
     def test_a_path_needs_a_small_upper_bound(self, pattern):
         errors = validate_cypher(f"MATCH (a:Person){pattern}(b:Person) RETURN b.name AS name")
@@ -341,6 +357,30 @@ class TestBoundedQueries:
     def test_a_bounded_path_is_allowed(self, pattern):
         cypher = f"MATCH (a:Person){pattern}(b:Person) RETURN b.name AS name"
         assert validate_cypher(cypher) == []
+
+    @pytest.mark.parametrize(
+        "cypher",
+        [
+            "MATCH (n:Person) RETURN n.total - [x IN n.vals | x * 10][0] AS d",
+            "MATCH (n:Person) RETURN size(n.vals) -[x IN n.vals | x * 9][0] AS d",
+            "MATCH (a:Person)-[r:RELATES {w: 2 * 9}]->(b:Person) RETURN b.name AS name",
+            "MATCH (n:Person) WITH n, 3 AS k RETURN n.total -[k * 9][0] AS d",
+        ],
+    )
+    def test_arithmetic_in_brackets_is_not_a_path(self, cypher):
+        assert validate_cypher(cypher) == []
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            "-[" + " " * 50_000 + "x]-(b:Person)",  # a long run in one pair
+            "-[" * 25_000,  # brackets never closed
+        ],
+    )
+    def test_relationship_brackets_are_read_in_linear_time(self, tail):
+        start = time.perf_counter()
+        validate_cypher(f"MATCH (a:Person){tail} RETURN a.name AS name")
+        assert time.perf_counter() - start < 2  # 9 s and 17 s when quadratic
 
     def test_a_star_outside_a_relationship_is_not_a_path(self):
         cypher = (
