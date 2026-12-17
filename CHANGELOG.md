@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ingest(files=...)` takes a file path as given**
+  ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
+  trailing spaces were stripped, so the listed ` report.txt` read its sibling
+  `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
+
 ## [1.8.0] - 2026-12-16
 
 Security fixes from a review of the SDK: text-to-Cypher runs its query
