@@ -70,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sample_pdf_isolated()`, which cuts each page to the sample's size in the
   child, so the server receives less than twice the sample's characters
   however much a page expands. The limits are `pdf_loader.PDF_PARSE_SECONDS`,
-  `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES`.
+  `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES` (`None` reads without the
+  memory limit; on Linux a reader that cannot set it reads nothing).
 - **The SSE server bounds message POSTs before MCP reads them.**
   `max_concurrent_calls` counts a tool call only once MCP has parsed its
   message, so a client holding the token could keep any number of large or

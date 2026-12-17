@@ -37,7 +37,8 @@ PDF_PARSE_SECONDS = 600
 PDF_SAMPLE_SECONDS = 60
 #: Most bytes of address space the reader process may use (Linux only:
 #: macOS does not enforce the limit and Windows has none). On Linux a reader
-#: that cannot set it reads nothing; ``None`` reads PDFs without the limit.
+#: that cannot set it reads nothing; ``None`` reads PDFs without the limit,
+#: and anything but ``None`` or a positive whole number raises ValueError.
 PDF_PARSE_MEMORY_BYTES: int | None = 2 * 1024**3
 
 _WORKER = Path(__file__).with_name("_pdf_worker.py")
@@ -131,10 +132,14 @@ def read_pdf_isolated(
         LoaderError: the PDF is over a limit, the parser failed, or the
             child process was stopped.
         ImportError: neither PyMuPDF nor pypdf is installed.
+        ValueError: ``memory_bytes`` (or :data:`PDF_PARSE_MEMORY_BYTES`) is
+            neither None nor a positive whole number.
     """
     opts: dict[str, Any] = {"mode": "all", "max_pages": max_pages, "max_chars": max_chars}
     if not isinstance(data, bytes):
-        opts["file"] = os.path.abspath(data)
+        # Absolute, as written: abspath would drop "link/.." where the link
+        # leads elsewhere, and the child could open another file.
+        opts["file"] = os.path.join(os.getcwd(), os.fspath(data))
         data = b""
     result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes)
     error = result.get("error")
@@ -171,6 +176,8 @@ def sample_pdf_isolated(
     Raises:
         LoaderError: the parser failed, or the child process was stopped.
         ImportError: neither PyMuPDF nor pypdf is installed.
+        ValueError: ``memory_bytes`` (or :data:`PDF_PARSE_MEMORY_BYTES`) is
+            neither None nor a positive whole number.
     """
     if seconds is None:
         seconds = PDF_SAMPLE_SECONDS
@@ -195,6 +202,8 @@ def _run_reader(
         seconds = PDF_PARSE_SECONDS
     if memory_bytes is None:
         memory_bytes = PDF_PARSE_MEMORY_BYTES
+    # 0 would set no limit, so only None turns it off.
+    memory_bytes = _check_limit("PDF_PARSE_MEMORY_BYTES (memory_bytes)", memory_bytes)
     opts = {
         **opts,
         "seconds": max(1, int(seconds)),

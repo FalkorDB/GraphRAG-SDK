@@ -30,7 +30,7 @@ import json
 import os
 import re
 import sys
-from typing import Any
+from typing import Any, BinaryIO
 
 #: How MuPDF reports an allocation that failed: a RuntimeError such as
 #: "code=2: calloc (4104 x 1 bytes) failed", not a MemoryError.
@@ -83,6 +83,22 @@ def _open(source: bytes | str) -> tuple[int, str, Any]:
     return len(reader.pages), "pypdf", lambda i: reader.pages[i].extract_text()
 
 
+def _middle(text: str, max_chars: int) -> str:
+    """The middle ``max_chars`` characters of ``text``, without the words cut
+    at either end, as ``graphrag_sdk.tools.files.middle_sample`` cuts them."""
+    if len(text) <= max_chars:
+        return text
+    start = (len(text) - max_chars) // 2
+    end = start + max_chars
+    space = text.find(" ", start, start + 80)
+    if space != -1:
+        start = space + 1
+    space = text.rfind(" ", end - 80, end)
+    if space > start:
+        end = space
+    return text[start:end]
+
+
 def _read(source: bytes | str, opts: dict[str, Any]) -> dict[str, Any]:
     try:
         count, backend, page_text = _open(source)
@@ -105,8 +121,7 @@ def _read(source: bytes | str, opts: dict[str, Any]) -> dict[str, Any]:
             lengths.append(len(text))
             text = " ".join(text.split())
             held += len(text)
-            start = max(0, (len(text) - max_chars) // 2)
-            texts.append(text[start : start + max_chars])
+            texts.append(_middle(text, max_chars))
             if held >= max_chars:
                 break
         return {"texts": texts, "lengths": lengths, "count": count, "backend": backend}
@@ -129,7 +144,7 @@ def _apply_limits(opts: dict[str, Any]) -> tuple[int | None, dict[str, Any] | No
     and could not be set, so the PDF is not read without it."""
     memory = opts.get("memory_bytes") if sys.platform == "linux" else None
     capped = _set_limit("RLIMIT_AS", memory)
-    if memory and capped is None:
+    if memory is not None and capped is None:  # 0 sets no limit either
         return None, {"error": "no_memory_limit"}
     # Past the soft limit the OS sends SIGXCPU, past the hard one SIGKILL.
     # The parent's wall-time limit applies whether or not this one is set.
@@ -146,22 +161,27 @@ def main() -> None:
     stdin = sys.stdin.buffer
     opts = json.loads(stdin.readline())
     sys.path[:] = opts["path"]  # the parent's, to find the PDF library
+    result = _result(opts, stdin)
+    result_out.write(json.dumps(result, ensure_ascii=False).encode("utf-8", "surrogatepass"))
+    result_out.close()
+
+
+def _result(opts: dict[str, Any], stdin: BinaryIO) -> dict[str, Any]:
+    """The result for ``opts``, under the limits it sets. The PDF is ``opts``'
+    ``file`` (opened here) or the rest of ``stdin``, which is not read when
+    the limits cannot be set: the parent ignores what it could not send."""
     capped, refused = _apply_limits(opts)
-    # A path when the parent gave one (the file is opened here), else the bytes.
-    source = opts.get("file") or stdin.read()
+    if refused:
+        return refused
     try:
-        result = refused or _read(source, opts)
-    except MemoryError:
-        result = {"error": "memory", "limit": capped}
+        return _read(opts.get("file") or stdin.read(), opts)
+    except MemoryError:  # reading the bytes, or parsing them
+        return {"error": "memory", "limit": capped}
     except Exception as exc:  # the parser's own failure, reported as a LoaderError
         message = (str(exc) or type(exc).__name__)[:2000]
         if capped and _ALLOC_FAILED.search(message):
-            result = {"error": "memory", "limit": capped}
-        else:
-            result = {"error": "failed", "message": message}
-    del source
-    result_out.write(json.dumps(result, ensure_ascii=False).encode("utf-8", "surrogatepass"))
-    result_out.close()
+            return {"error": "memory", "limit": capped}
+        return {"error": "failed", "message": message}
 
 
 if __name__ == "__main__":

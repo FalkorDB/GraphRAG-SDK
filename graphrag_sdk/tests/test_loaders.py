@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import signal
 import sys
 import textwrap
 import time
+import tracemalloc
 import zlib
 
 import pytest
@@ -21,6 +23,34 @@ from graphrag_sdk.ingestion.loaders.pdf_loader import (
     sample_pdf_isolated,
 )
 from graphrag_sdk.ingestion.loaders.text_loader import TextLoader
+
+
+@contextlib.contextmanager
+def _peak_traced():
+    """A callable giving the peak bytes allocated in the block so far, or None
+    when a trace was already running: its numbers hold what came before, and
+    it is not this test's to stop."""
+    if tracemalloc.is_tracing():
+        yield lambda: None
+        return
+    tracemalloc.start()
+    try:
+        yield lambda: tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+
+def test_memory_checks_leave_a_running_trace_alone():
+    tracemalloc.start()
+    try:
+        with _peak_traced() as peak:
+            assert peak() is None
+        assert tracemalloc.is_tracing()
+    finally:
+        tracemalloc.stop()
+    with _peak_traced() as peak:
+        assert peak() is not None
+    assert not tracemalloc.is_tracing()
 
 
 def _shared_stream_pdf(path, pages: int, lines: int) -> int:
@@ -435,6 +465,15 @@ class TestIsolatedPdf:
         with pytest.raises(ImportError, match="A PDF library is required"):
             read_pdf_isolated(b"%PDF", name="a.pdf")
 
+    def test_a_sampled_page_is_cut_between_words(self, fake_pdf_library):
+        # The middle 1,000 characters of 150 "alphabet"s began "habet" and
+        # ended "alph", and the sample kept them: it fit, so was not cut again.
+        self.fake_pages(fake_pdf_library, 1, "lambda i: 'alphabet ' * 150")
+        texts, lengths, _ = sample_pdf_isolated(b"%PDF", name="r.pdf", max_chars=1_000, pages=3)
+        words = texts[0].split(" ")
+        assert set(words) == {"alphabet"} and len(texts[0]) <= 1_000
+        assert len(words) == 110 and lengths == [1_350]
+
     def test_a_sampled_page_of_mostly_spaces_still_gives_text(self, fake_pdf_library):
         # Its middle 500 characters are all layout spaces: cut before the
         # whitespace was collapsed, the sample was empty.
@@ -443,6 +482,54 @@ class TestIsolatedPdf:
         )
         texts, lengths, _ = sample_pdf_isolated(b"%PDF", name="r.pdf", max_chars=500, pages=3)
         assert texts == [" ".join(["a"] * 100 + ["b"] * 100)] and lengths == [6_400]
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="needs a directory symlink")
+    def test_a_path_through_a_link_reads_the_file_it_names(self, tmp_path, monkeypatch):
+        # ws/link/../report.pdf is other/report.pdf: abspath made it
+        # ws/report.pdf, and the reader opened that one.
+        pytest.importorskip("pypdf")
+        from pathlib import Path
+
+        (tmp_path / "other" / "sub").mkdir(parents=True)
+        (tmp_path / "ws").mkdir()
+        (tmp_path / "ws" / "link").symlink_to(tmp_path / "other" / "sub")
+        _shared_stream_pdf(tmp_path / "ws" / "report.pdf", pages=2, lines=1)
+        _shared_stream_pdf(tmp_path / "other" / "report.pdf", pages=3, lines=1)
+        monkeypatch.chdir(tmp_path)
+        for path in (Path("ws/link/../report.pdf"), tmp_path / "ws/link/../report.pdf"):
+            assert read_pdf_isolated(path, name="report.pdf")[1] == 3
+
+    @pytest.mark.parametrize("bad", [0, -1, True, 2.5])
+    def test_a_memory_limit_is_positive_or_none(self, monkeypatch, bad):
+        # 0 set no limit: the reader then read the PDF without one.
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        with pytest.raises(ValueError, match="positive whole number or None"):
+            read_pdf_isolated(b"%PDF", name="a.pdf", memory_bytes=bad)
+        monkeypatch.setattr(pdf_loader, "PDF_PARSE_MEMORY_BYTES", bad)
+        with pytest.raises(ValueError, match="positive whole number or None"):
+            sample_pdf_isolated(b"%PDF", name="a.pdf", max_chars=10, pages=1)
+
+    def test_a_reader_that_cannot_limit_memory_does_not_take_the_pdf(self, monkeypatch):
+        from graphrag_sdk.ingestion.loaders import _pdf_worker
+
+        class Unread:
+            def read(self, *args):
+                raise AssertionError("the PDF was read without its memory limit")
+
+        refusal = {"error": "no_memory_limit"}
+        monkeypatch.setattr(_pdf_worker, "_apply_limits", lambda opts: (None, refusal))
+        assert _pdf_worker._result({"mode": "all"}, Unread()) == refusal
+
+    def test_running_out_of_memory_taking_the_pdf_is_reported(self, monkeypatch):
+        from graphrag_sdk.ingestion.loaders import _pdf_worker
+
+        class TooBig:
+            def read(self, *args):
+                raise MemoryError
+
+        monkeypatch.setattr(_pdf_worker, "_apply_limits", lambda opts: (1000, None))
+        assert _pdf_worker._result({"mode": "all"}, TooBig()) == {"error": "memory", "limit": 1000}
 
     async def test_the_loader_hands_the_reader_a_path(self, ctx, tmp_path, monkeypatch):
         """``PdfLoader(isolated=True)`` never reads the file in this process."""
@@ -500,6 +587,7 @@ class TestIsolatedPdf:
         [
             ("linux", 1000, True, (None, {"error": "no_memory_limit"})),
             ("linux", 1000, False, (1000, None)),
+            ("linux", 0, False, (None, {"error": "no_memory_limit"})),  # sets none
             ("linux", None, True, (None, None)),  # no limit asked for
             ("darwin", 1000, True, (None, None)),  # not enforced there
         ],
@@ -733,20 +821,16 @@ class TestMarkdownLimits:
         assert len(self.parse("# x\n" * 100)) == 100
 
     def test_a_wide_table_is_refused_before_it_is_parsed(self):
-        import tracemalloc
-
         # 400 columns x 200 rows: 160 KiB that makes 240,000 tokens.
         table = "|" + "a|" * 400 + "\n|" + "-|" * 400 + "\n" + ("|" + "x|" * 400 + "\n") * 200
         assert self.parse(table) == []
         # A header of 70,000 columns alone makes 210,000: refused before the
         # parser builds it (that takes 65 MiB).
         header = "|" + "a|" * 70_000 + "\n|" + "-|" * 70_000 + "\n"
-        tracemalloc.start()
-        try:
+        with _peak_traced() as peak:
             assert self.parse(header) == []
-            assert tracemalloc.get_traced_memory()[1] < 16 * 2**20
-        finally:
-            tracemalloc.stop()
+            used = peak()
+        assert used is None or used < 16 * 2**20
         small = "| a | b |\n|---|:-:|\n| 1 | 2 |\n"
         assert [e.type for e in self.parse(small)] == ["table"]
 
@@ -783,16 +867,12 @@ class TestMarkdownLimits:
         assert got == [("header", "T"), ("paragraph", "body\nmore")]
 
     def test_a_list_of_empty_items_stops_at_the_budget(self):
-        import tracemalloc
-
         # An empty item starts no block, so the budget was checked only after
         # the parse: 500,000 of them made 1,000,002 tokens (360 MiB) first.
-        tracemalloc.start()
-        try:
+        with _peak_traced() as peak:
             assert self.parse("-\n" * 50_000, max_tokens=1_000) == []
-            assert tracemalloc.get_traced_memory()[1] < 16 * 2**20  # 36 MiB before
-        finally:
-            tracemalloc.stop()
+            used = peak()
+        assert used is None or used < 16 * 2**20  # 36 MiB before
         assert len(self.parse("-\n" * 100)) == 1  # a list within the budget
 
     def test_a_long_heading_is_cut_in_the_breadcrumbs(self):
