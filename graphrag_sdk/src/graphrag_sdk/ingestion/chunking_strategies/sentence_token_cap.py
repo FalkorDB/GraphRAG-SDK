@@ -16,6 +16,13 @@ from graphrag_sdk.ingestion.chunking_strategies.base import ChunkingStrategy
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 
+# How close to the cap a chunk may get before the running token count is
+# re-derived from the joined text. Encoding " " + sentence carries the merge
+# at the boundary, so the running total is exact for every append that stays
+# this far below the cap; re-encoding is only needed where a token of drift
+# could change whether the next sentence fits.
+_RECOUNT_MARGIN = 8
+
 
 class SentenceTokenCapChunking(ChunkingStrategy):
     """Sentence-boundary chunking with a hard token cap per chunk.
@@ -89,7 +96,16 @@ class SentenceTokenCapChunking(ChunkingStrategy):
         enc = tiktoken.get_encoding(self.encoding_name)
 
         sentences = [s.strip() for s in _SENTENCE_END.split(text.strip()) if s.strip()]
-        token_counts = [len(enc.encode(s, disallowed_special=())) for s in sentences]
+        # Cost of appending a sentence to a chunk: the joiner plus the
+        # sentence. Encoding the joiner with the sentence carries the merge at
+        # the boundary, so a chunk's token count can be carried forward instead
+        # of re-derived from the whole chunk on every append.
+        join_token_counts = [
+            len(enc.encode(" " + s, disallowed_special=())) for s in sentences
+        ]
+
+        def standalone_tokens(i: int) -> int:
+            return len(enc.encode(sentences[i], disallowed_special=()))
 
         chunks: list[TextChunk] = []
         index = 0
@@ -101,21 +117,53 @@ class SentenceTokenCapChunking(ChunkingStrategy):
             j = start
 
             while j < len(sentences):
-                needed = token_counts[j] + (1 if buf else 0)  # +1 for space token
-                if buf_tokens + needed <= self.max_tokens:
+                # The cap applies to the chunk as it will be stored, so count
+                # the joined text rather than the sentences added up: a space
+                # join does not always cost a whole extra token, and summing
+                # per-sentence counts overstates the chunk.
+                if not buf:
+                    first_tokens = standalone_tokens(j)
+                    if first_tokens > self.max_tokens:
+                        break
                     buf.append(sentences[j])
-                    buf_tokens += needed
+                    buf_tokens = first_tokens
                     j += 1
-                else:
-                    break
+                    continue
+
+                # Carrying the running total forward and adding only the
+                # joiner and the new sentence keeps this linear: encoding
+                # " " + sentence already includes the merge at the boundary,
+                # so re-encoding the whole chunk is only needed once the chunk
+                # is near the cap, where a token of drift could decide whether
+                # the next sentence fits.
+                running_tokens = buf_tokens + join_token_counts[j]
+                if running_tokens <= self.max_tokens - _RECOUNT_MARGIN:
+                    buf.append(sentences[j])
+                    buf_tokens = running_tokens
+                    j += 1
+                    continue
+
+                candidate = " ".join([*buf, sentences[j]])
+                # A chunk can hold text that looks like a special token, which
+                # the encoder refuses unless told to encode it as ordinary text.
+                candidate_tokens = len(enc.encode(candidate, disallowed_special=()))
+                if candidate_tokens <= self.max_tokens:
+                    buf.append(sentences[j])
+                    buf_tokens = candidate_tokens
+                    j += 1
+                    continue
+                break
 
             if not buf:
                 # Single sentence exceeds cap — emit as-is
                 buf = [sentences[start]]
-                buf_tokens = token_counts[start]
+                buf_tokens = standalone_tokens(start)
                 j = start + 1
 
             chunk_text = " ".join(buf)
+            # Report the count of the text as stored, whatever route the
+            # running total took to get here.
+            buf_tokens = len(enc.encode(chunk_text, disallowed_special=()))
             chunks.append(
                 TextChunk(
                     text=chunk_text,
@@ -142,7 +190,7 @@ class SentenceTokenCapChunking(ChunkingStrategy):
                 budget = buf_tokens * self.max_overlap_fraction
                 kept = repeated = 0
                 while kept < overlap and j - kept - 1 > start:
-                    repeated += token_counts[j - kept - 1]
+                    repeated += join_token_counts[j - kept - 1]
                     if repeated > budget:
                         break
                     kept += 1
