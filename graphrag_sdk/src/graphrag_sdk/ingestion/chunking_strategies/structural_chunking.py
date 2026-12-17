@@ -144,7 +144,7 @@ class StructuralChunking(ChunkingStrategy):
             else:
                 el_text = el.content or ""
 
-            el_tokens = len(enc.encode(el_text))
+            el_tokens = len(enc.encode(el_text, disallowed_special=()))
 
             if el_tokens > self.max_tokens:
                 # Emit current buffer first
@@ -164,7 +164,7 @@ class StructuralChunking(ChunkingStrategy):
                         prefix_str = f"[Fragmented Element - Part {idx}/{total_parts}]\n"
 
                     final_text = f"{prefix_str}{sc.text}"
-                    final_tokens = len(enc.encode(final_text))
+                    final_tokens = len(enc.encode(final_text, disallowed_special=()))
 
                     if final_tokens > self.max_tokens:
                         ctx.log(

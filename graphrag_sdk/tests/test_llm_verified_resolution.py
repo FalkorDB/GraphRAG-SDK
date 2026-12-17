@@ -748,6 +748,11 @@ class TestPacking:
         windows = self._resolver(10)._pack(blocks)
         assert windows == [(0, 1), (1, 2)]
 
+    def test_special_token_text_is_counted_as_text(self):
+        """A pair block holding a literal tiktoken marker must not raise."""
+        blocks = ["1. <|endoftext|> vs <|fim_prefix|> | rule: 3"] * 3
+        assert self._resolver(20000)._pack(blocks) == [(0, 3)]
+
     def test_tiny_budget_gives_one_pair_per_call(self):
         """The documented way to trade cost for the highest-precision mode."""
         blocks = ["a pair"] * 6

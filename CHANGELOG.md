@@ -101,6 +101,12 @@ counts tokens with its base chunker's tokenizer.
   stored passage, position or node id. The chunk's values are now kept.
   The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
   no longer replace the Document's own values.
+- **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
+  special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
+  instead of raising `ValueError` on text such as `<|endoftext|>`, as
+  `ContextualChunking` already does. The same holds where entity and schema
+  text is token-counted: `LLMVerifiedResolution` batching and the LLM dedup
+  judge's prompt packing.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
