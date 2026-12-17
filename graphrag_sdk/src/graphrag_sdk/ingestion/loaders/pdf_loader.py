@@ -36,8 +36,9 @@ PDF_PARSE_SECONDS = 600
 #: reads a few middle pages.
 PDF_SAMPLE_SECONDS = 60
 #: Most bytes of address space the reader process may use (Linux only:
-#: macOS does not enforce the limit and Windows has none).
-PDF_PARSE_MEMORY_BYTES = 2 * 1024**3
+#: macOS does not enforce the limit and Windows has none). On Linux a reader
+#: that cannot set it reads nothing; ``None`` reads PDFs without the limit.
+PDF_PARSE_MEMORY_BYTES: int | None = 2 * 1024**3
 
 _WORKER = Path(__file__).with_name("_pdf_worker.py")
 
@@ -236,9 +237,17 @@ def _run_reader(
         raise ImportError(_NO_BACKEND)
     if error == "memory":
         limit = result.get("limit") or memory_bytes  # an inherited limit may be lower
+        if not limit:
+            raise LoaderError(f"PDF {name!r} ran out of memory to read; its reader was stopped.")
         raise LoaderError(
             f"PDF {name!r} needs more than {limit / 2**20:,.0f} MiB of memory "
             "to read; its reader was stopped."
+        )
+    if error == "no_memory_limit":
+        raise LoaderError(
+            f"PDF {name!r} was not read: its reader could not limit its memory "
+            f"to {memory_bytes / 2**20:,.0f} MiB here. Set "
+            "pdf_loader.PDF_PARSE_MEMORY_BYTES = None to read PDFs without that limit."
         )
     if error == "failed":
         raise LoaderError(f"Failed to read PDF {name!r}: {result.get('message', error)}")

@@ -17,8 +17,10 @@ wall time on every platform.
 Results: ``{"texts": [...], "count": n, "backend": name}`` (a sample also
 has ``"lengths"``, each page's length before it was cut), or
 ``{"error": kind, ...}`` where kind is ``too_many_pages``, ``too_much_text``,
-``no_backend``, ``memory`` (with the ``limit`` in force) or ``failed``. The
-parent turns them into the same errors an in-process read raises.
+``no_backend``, ``memory`` (with the ``limit`` in force), ``no_memory_limit``
+(one was asked for on Linux and could not be set, so nothing was read) or
+``failed``. The parent turns them into the same errors an in-process read
+raises.
 """
 
 from __future__ import annotations
@@ -121,6 +123,20 @@ def _read(source: bytes | str, opts: dict[str, Any]) -> dict[str, Any]:
     return {"texts": texts, "count": count, "backend": backend}
 
 
+def _apply_limits(opts: dict[str, Any]) -> tuple[int | None, dict[str, Any] | None]:
+    """Set the reader's limits: ``(the address-space limit in force, None)``,
+    or ``(None, error result)`` when a memory limit was asked for on Linux
+    and could not be set, so the PDF is not read without it."""
+    memory = opts.get("memory_bytes") if sys.platform == "linux" else None
+    capped = _set_limit("RLIMIT_AS", memory)
+    if memory and capped is None:
+        return None, {"error": "no_memory_limit"}
+    # Past the soft limit the OS sends SIGXCPU, past the hard one SIGKILL.
+    # The parent's wall-time limit applies whether or not this one is set.
+    _set_limit("RLIMIT_CPU", opts.get("seconds"), extra=5)
+    return capped, None
+
+
 def main() -> None:
     # The result goes to the original stdout; whatever the PDF library prints
     # goes to stderr, so it cannot break the result.
@@ -130,13 +146,11 @@ def main() -> None:
     stdin = sys.stdin.buffer
     opts = json.loads(stdin.readline())
     sys.path[:] = opts["path"]  # the parent's, to find the PDF library
-    capped = _set_limit("RLIMIT_AS", opts.get("memory_bytes") if sys.platform == "linux" else None)
-    # Past the soft limit the OS sends SIGXCPU, past the hard one SIGKILL.
-    _set_limit("RLIMIT_CPU", opts.get("seconds"), extra=5)
+    capped, refused = _apply_limits(opts)
     # A path when the parent gave one (the file is opened here), else the bytes.
     source = opts.get("file") or stdin.read()
     try:
-        result = _read(source, opts)
+        result = refused or _read(source, opts)
     except MemoryError:
         result = {"error": "memory", "limit": capped}
     except Exception as exc:  # the parser's own failure, reported as a LoaderError

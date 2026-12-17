@@ -495,6 +495,81 @@ class TestIsolatedPdf:
         assert _pdf_worker._set_limit("RLIMIT_X", value, extra=extra) == expected[0]
         assert set_to == [expected]
 
+    @pytest.mark.parametrize(
+        ("platform", "memory", "fails", "expected"),
+        [
+            ("linux", 1000, True, (None, {"error": "no_memory_limit"})),
+            ("linux", 1000, False, (1000, None)),
+            ("linux", None, True, (None, None)),  # no limit asked for
+            ("darwin", 1000, True, (None, None)),  # not enforced there
+        ],
+    )
+    def test_a_reader_that_cannot_limit_its_memory_reads_nothing(
+        self, monkeypatch, platform, memory, fails, expected
+    ):
+        import sys
+        from types import SimpleNamespace
+
+        from graphrag_sdk.ingestion.loaders import _pdf_worker
+
+        def setrlimit(kind, limits):
+            if fails:
+                raise OSError(1, "Operation not permitted")
+
+        fake = SimpleNamespace(
+            RLIM_INFINITY=-1,
+            RLIMIT_AS=9,
+            RLIMIT_CPU=0,
+            getrlimit=lambda kind: (-1, -1),
+            setrlimit=setrlimit,
+        )
+        monkeypatch.setitem(sys.modules, "resource", fake)
+        monkeypatch.setattr(sys, "platform", platform)
+        assert _pdf_worker._apply_limits({"memory_bytes": memory, "seconds": 60}) == expected
+
+    def test_a_reader_s_memory_errors_are_explained(self, tmp_path, monkeypatch):
+        import json
+
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        worker = tmp_path / "worker.py"
+
+        def answer(result):
+            worker.write_text(
+                f"import sys\nsys.stdin.buffer.read()\nsys.stdout.write({json.dumps(result)!r})\n"
+            )
+
+        monkeypatch.setattr(pdf_loader, "_WORKER", worker)
+        answer({"error": "no_memory_limit"})
+        with pytest.raises(LoaderError, match=r"not read: its reader could not limit its memory to 256 MiB"):
+            read_pdf_isolated(b"%PDF", name="a.pdf", memory_bytes=256 * 2**20)
+        # PDF_PARSE_MEMORY_BYTES = None reads without the limit: a MemoryError
+        # then has no limit to name.
+        monkeypatch.setattr(pdf_loader, "PDF_PARSE_MEMORY_BYTES", None)
+        answer({"error": "memory", "limit": None})
+        with pytest.raises(LoaderError, match=r"^PDF 'a.pdf' ran out of memory to read"):
+            read_pdf_isolated(b"%PDF", name="a.pdf")
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="the memory limit is Linux only")
+    def test_a_pdf_is_not_read_when_its_reader_cannot_limit_memory(self, fake_pdf_library):
+        if "resource" in sys.builtin_module_names:
+            pytest.skip("resource is built in, so a fake cannot replace it")
+        self.fake_pages(fake_pdf_library, 3, "lambda i: 'x'")
+        fake_pdf_library(
+            resource="""
+            RLIM_INFINITY = -1
+            RLIMIT_AS, RLIMIT_CPU = 9, 0
+
+            def getrlimit(kind):
+                return (-1, -1)
+
+            def setrlimit(kind, limits):
+                raise OSError(1, "Operation not permitted")
+            """
+        )
+        with pytest.raises(LoaderError, match="not read: its reader could not limit its memory"):
+            read_pdf_isolated(b"%PDF", name="a.pdf")
+
     def test_a_real_pdf_reads_the_same_as_in_process(self, tmp_path):
         pytest.importorskip("pypdf")
         path = tmp_path / "expands.pdf"
