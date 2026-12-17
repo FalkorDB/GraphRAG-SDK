@@ -144,6 +144,36 @@ class TestTheRules:
 
         assert find_near_misses(entities, involving=set()) == []
 
+    def test_involving_skips_unrelated_old_blocks_before_pair_generation(self):
+        """``_candidate_pairs`` skips old-only blocks and emits only pairs touching ``required``."""
+        from graphrag_sdk.storage.identity import _candidate_pairs
+
+        # 4,000 old entities sharing one blocking key under the same label as a pending entity
+        # would generate ~8M old-vs-old pairs if filtered only after candidate generation.
+        entities = [
+            {"id": f"old_smith_{i}", "name": "John Smith", "label": "Person", "is_stub": None}
+            for i in range(4_000)
+        ]
+        entities.extend(
+            [
+                {"id": "old_m", "name": "M. Ellison", "label": "Person", "is_stub": None},
+                {"id": "new_maya", "name": "Maya Ellison", "label": "Person", "is_stub": False},
+                {"id": "new_maya_2", "name": "Ellison, Maya", "label": "Person", "is_stub": None},
+            ]
+        )
+
+        pairs = list(_candidate_pairs("Person", entities, required={"new_maya"}))
+        pair_ids = {frozenset((left["id"], right["id"])) for left, right in pairs}
+        assert len(pairs) == 2
+        assert pair_ids == {
+            frozenset(("old_m", "new_maya")),
+            frozenset(("new_maya", "new_maya_2")),
+        }
+
+        found = find_near_misses(entities, involving={"new_maya"})
+        assert len(found) == 2
+        assert {frozenset((m.id_a, m.id_b)) for m in found} == pair_ids
+
     async def test_incremental_report_near_misses_does_not_drop_new_pair_behind_old_cap(self):
         """Incremental ``_report_near_misses`` caps relevant pairs, not discarded ones (#460)."""
         survivors: dict[str, dict] = {}
