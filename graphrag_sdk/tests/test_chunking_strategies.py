@@ -133,6 +133,18 @@ class TestSentenceTokenCapChunking:
         assert len(result.chunks) >= 1
         assert "strategy" in result.chunks[0].metadata
 
+    async def test_the_cap_counts_the_joined_chunk_not_the_sentences_added_up(self, ctx):
+        """Two short sentences fit a cap equal to their joined token count;
+        adding the per-sentence counts up overstates the chunk and splits it."""
+        import tiktoken
+
+        text = "Hello. World."
+        joined_tokens = len(tiktoken.get_encoding("cl100k_base").encode(text))
+        chunker = SentenceTokenCapChunking(max_tokens=joined_tokens, overlap_sentences=0)
+        result = await chunker.chunk(text, ctx)
+        assert [c.text for c in result.chunks] == [text]
+        assert result.chunks[0].metadata["token_count"] == joined_tokens
+
     async def test_max_overlap_fraction_caps_the_repeated_tokens(self, ctx):
         text = (
             "Alpha is short. Beta is a much longer sentence with many more words in it. "

@@ -101,10 +101,15 @@ class SentenceTokenCapChunking(ChunkingStrategy):
             j = start
 
             while j < len(sentences):
-                needed = token_counts[j] + (1 if buf else 0)  # +1 for space token
-                if buf_tokens + needed <= self.max_tokens:
+                # The cap applies to the chunk as it will be stored, so count
+                # the joined text rather than the sentences added up: a space
+                # join does not always cost a whole extra token, and summing
+                # per-sentence counts overstates the chunk.
+                candidate = " ".join([*buf, sentences[j]])
+                candidate_tokens = len(enc.encode(candidate))
+                if candidate_tokens <= self.max_tokens:
                     buf.append(sentences[j])
-                    buf_tokens += needed
+                    buf_tokens = candidate_tokens
                     j += 1
                 else:
                     break
