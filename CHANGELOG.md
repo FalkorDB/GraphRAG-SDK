@@ -81,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   else `408`). Both limits are `GraphRAGMCPServer` arguments and
   `--max-message-bytes` / `--max-pending-messages` flags (with
   `GRAPHRAG_MCP_MAX_MESSAGE_BYTES` / `GRAPHRAG_MCP_MAX_PENDING_MESSAGES`);
-  `None` or `0` lifts one.
+  `None` or `0` lifts one. The transport's own body cap (`mcp` 2.3+) is set
+  to `max_message_bytes`, so it does not refuse what that allows.
 
 ## [1.8.0] - 2026-12-16
 

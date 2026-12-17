@@ -1227,6 +1227,16 @@ class TestSSEConnections:
             assert (await self.answer(small))[0] == b"400"
             assert reached == ["POST"]
 
+    @pytest.mark.parametrize("limit", [6 * 2**20, None])
+    async def test_a_message_within_a_raised_limit_reaches_mcp(self, reached, limit):
+        """The transport's own cap (4 MiB in mcp 2.3) follows max_message_bytes."""
+        server = GraphRAGMCPServer(FakeRAG(), max_message_bytes=limit)
+        async with self.serve(server) as base:
+            big, writer = await self.post(base, [b"x" * (5 * 2**20)])
+            assert (await self.answer(big))[0] == b"400"  # MCP read it: no session
+            writer.close()
+        assert reached == ["POST"]
+
     async def test_a_message_body_that_arrives_too_slowly_is_408(self, reached, monkeypatch):
         from graphrag_sdk.mcp import server as mcp_server
 

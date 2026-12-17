@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sys
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -977,7 +978,11 @@ class GraphRAGMCPServer:
         from starlette.applications import Starlette  # type: ignore
         from starlette.routing import Mount, Route  # type: ignore
 
-        sse = SseServerTransport("/messages/", **sse_security_kwargs(host, port))
+        sse = SseServerTransport(
+            "/messages/",
+            **sse_security_kwargs(host, port),
+            **_transport_body_limit(SseServerTransport, self._max_message_bytes),
+        )
         self._message_limits = _MessageLimits(
             sse.handle_post_message,
             max_bytes=self._max_message_bytes,
@@ -1100,6 +1105,16 @@ def check_sse_tls(ssl_certfile: str | None, ssl_keyfile: str | None) -> None:
     for flag, path in (("--ssl-certfile", ssl_certfile), ("--ssl-keyfile", ssl_keyfile)):
         if path and not os.path.isfile(path):
             raise ValueError(f"{flag} {path!r} is not a file.")
+
+
+def _transport_body_limit(transport: type, max_bytes: int | None) -> dict[str, Any]:
+    """The SSE transport's own cap on a message body, set to ``max_bytes``
+    (``None``: no cap), so it does not refuse what :class:`_MessageLimits`
+    allows: ``mcp`` 2.3 added one, 4 MiB by default. Earlier releases have
+    none to set."""
+    if "max_request_body_size" not in inspect.signature(transport.__init__).parameters:
+        return {}
+    return {"max_request_body_size": sys.maxsize if max_bytes is None else max_bytes}
 
 
 def sse_security_kwargs(host: str, port: int) -> dict[str, Any]:
