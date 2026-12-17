@@ -1172,13 +1172,20 @@ class TestSSEConnections:
 
     @staticmethod
     async def post(
-        base: str, parts: list[bytes], *, length: int | None = None, chunked: bool = False
+        base: str,
+        parts: list[bytes],
+        *,
+        length: int | None = None,
+        chunked: bool = False,
+        headers: dict[str, str] | None = None,
     ) -> tuple[Any, Any]:
-        """Send a message POST over a raw socket, its body in ``parts``
-        (announcing ``length`` bytes when given); the reader and writer."""
+        """Send a JSON message POST over a raw socket, its body in ``parts``
+        (announcing ``length`` bytes when given), ``headers`` replacing or
+        adding to its own; the reader and writer."""
         host, port = base.removeprefix("http://").split(":")
         reader, writer = await asyncio.open_connection(host, int(port))
-        head = f"POST /messages/ HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        sent = {"Host": f"{host}:{port}", "Content-Type": "application/json", **(headers or {})}
+        head = "POST /messages/ HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in sent.items())
         if chunked:
             head += "Transfer-Encoding: chunked\r\n"
             body = b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in parts) + b"0\r\n\r\n"
@@ -1226,6 +1233,31 @@ class TestSSEConnections:
             small, _ = await self.post(base, [b"{}"])  # beneath the limit: MCP answers it
             assert (await self.answer(small))[0] == b"400"
             assert reached == ["POST"]
+
+    @pytest.mark.parametrize(
+        ("headers", "status"),
+        [
+            ({"Host": "evil.example"}, b"421"),
+            ({"Origin": "http://evil.example"}, b"403"),
+            ({"Content-Type": "text/plain"}, b"400"),
+        ],
+    )
+    async def test_a_message_the_transport_refuses_is_answered_before_its_body(
+        self, reached, headers, status
+    ):
+        """A rebound Host or Origin, or a body that is not JSON, is refused
+        from its headers: it takes no place and none of its body is read."""
+        server = GraphRAGMCPServer(FakeRAG(), max_pending_messages=1)
+        async with self.serve(server) as base:
+            start = time.monotonic()
+            # 1 byte of 100 sent: the answer cannot wait for the rest.
+            refused, writer = await self.post(base, [b"{"], length=100, headers=headers)
+            assert (await self.answer(refused))[0] == status
+            assert time.monotonic() - start < 10 and server._message_limits.pending == 0
+            fine, _ = await self.post(base, [b"{}"])  # the one place is still free
+            assert (await self.answer(fine))[0] == b"400"  # MCP read it: no session
+            writer.close()
+        assert reached == ["POST"]
 
     @pytest.mark.parametrize("limit", [6 * 2**20, None])
     async def test_a_message_within_a_raised_limit_reaches_mcp(self, reached, limit):

@@ -493,8 +493,11 @@ def _content_length(scope: Mapping[str, Any]) -> int | None:
 class _MessageLimits:
     """The SSE message endpoint behind limits that apply before MCP reads a byte.
 
-    At most ``max_pending`` POSTs are read or handed to their stream at once
-    (one more is answered ``503``), a body may hold at most ``max_bytes``
+    A POST whose headers the transport would refuse (``check_headers``:
+    Content-Type, and Host and Origin on a loopback server) is answered
+    before it takes a place or a byte of its body is read. At most
+    ``max_pending`` POSTs are read or handed to their stream at once (one
+    more is answered ``503``), a body may hold at most ``max_bytes``
     (``413``, from its Content-Length or as it arrives) and must arrive whole
     within ``read_seconds`` (``408``). ``max_concurrent_calls`` applies only
     once MCP has parsed a message into a tool call, so without these a client
@@ -508,8 +511,10 @@ class _MessageLimits:
         max_bytes: int | None,
         max_pending: int | None,
         read_seconds: float | None,
+        check_headers: Callable[[Any], Awaitable[Any]] | None = None,
     ) -> None:
         self._app = app
+        self._check_headers = check_headers
         self._max_bytes = max_bytes
         self._max_pending = max_pending
         self._read_seconds = read_seconds
@@ -519,6 +524,11 @@ class _MessageLimits:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
             return
+        if self._check_headers is not None:
+            refusal = await self._check_headers(scope)
+            if refusal is not None:
+                await _send_refusal(send, refusal.status_code, bytes(refusal.body))
+                return
         if self._max_pending is not None and self.pending >= self._max_pending:
             logger.warning(
                 "Refused an MCP message: already reading max_pending_messages=%d.",
@@ -978,9 +988,10 @@ class GraphRAGMCPServer:
         from starlette.applications import Starlette  # type: ignore
         from starlette.routing import Mount, Route  # type: ignore
 
+        security = sse_security_kwargs(host, port)
         sse = SseServerTransport(
             "/messages/",
-            **sse_security_kwargs(host, port),
+            **security,
             **_transport_body_limit(SseServerTransport, self._max_message_bytes),
         )
         self._message_limits = _MessageLimits(
@@ -988,6 +999,7 @@ class GraphRAGMCPServer:
             max_bytes=self._max_message_bytes,
             max_pending=self._max_pending_messages,
             read_seconds=MESSAGE_READ_SECONDS,
+            check_headers=_post_header_check(security.get("security_settings")),
         )
 
         async def handle_sse(scope: Any, receive: Any, send: Any) -> None:
@@ -1105,6 +1117,25 @@ def check_sse_tls(ssl_certfile: str | None, ssl_keyfile: str | None) -> None:
     for flag, path in (("--ssl-certfile", ssl_certfile), ("--ssl-keyfile", ssl_keyfile)):
         if path and not os.path.isfile(path):
             raise ValueError(f"{flag} {path!r} is not a file.")
+
+
+def _post_header_check(settings: Any) -> Callable[[Any], Awaitable[Any]] | None:
+    """The transport's own check of a message POST's headers, run on a scope:
+    an error response, or None. It reads no body, so :class:`_MessageLimits`
+    runs it first: a request the transport would refuse (a rebound Host or
+    Origin, a body that is not JSON) takes no place and has nothing read.
+    ``mcp`` releases without transport security have none."""
+    try:
+        from mcp.server.transport_security import TransportSecurityMiddleware
+        from starlette.requests import Request  # type: ignore
+    except ImportError:  # pragma: no cover - older mcp
+        return None
+    security = TransportSecurityMiddleware(settings)
+
+    async def check(scope: Any) -> Any:
+        return await security.validate_request(Request(scope), is_post=True)
+
+    return check
 
 
 def _transport_body_limit(transport: type, max_bytes: int | None) -> dict[str, Any]:

@@ -76,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message, so a client holding the token could keep any number of large or
   slow message bodies in memory first; only `mcp` 2.1+ caps a body (at 4 MiB),
   and `mcp>=2` allows 2.0. An SDK middleware in front of `/messages/`, after
-  the token check, now reads at most 64 message POSTs at once
+  the token check and the transport's own Host, Origin and Content-Type
+  check, now reads at most 64 message POSTs at once
   (`max_pending_messages`, else `503` with `Retry-After`), at most 4 MiB of
   body each (`max_message_bytes`, else `413`, from `Content-Length` or as the
   body arrives), and each body whole within 30 s (`MESSAGE_READ_SECONDS`,
