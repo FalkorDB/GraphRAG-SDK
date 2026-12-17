@@ -41,16 +41,22 @@ def _peak_traced():
 
 
 def test_memory_checks_leave_a_running_trace_alone():
-    tracemalloc.start()
+    # Started here only when no trace runs already (python -X tracemalloc),
+    # so this test does not stop one either.
+    ours = not tracemalloc.is_tracing()
+    if ours:
+        tracemalloc.start()
     try:
         with _peak_traced() as peak:
             assert peak() is None
         assert tracemalloc.is_tracing()
     finally:
-        tracemalloc.stop()
-    with _peak_traced() as peak:
-        assert peak() is not None
-    assert not tracemalloc.is_tracing()
+        if ours:
+            tracemalloc.stop()
+    if ours:
+        with _peak_traced() as peak:
+            assert peak() is not None
+        assert not tracemalloc.is_tracing()
 
 
 def _shared_stream_pdf(path, pages: int, lines: int) -> int:
