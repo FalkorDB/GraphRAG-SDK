@@ -505,6 +505,13 @@ class TestIsolatedPdf:
         for path in (Path("ws/link/../report.pdf"), tmp_path / "ws/link/../report.pdf"):
             assert read_pdf_isolated(path, name="report.pdf")[1] == 3
 
+        def gone():
+            raise FileNotFoundError("the working directory was removed")
+
+        # An absolute path does not need it.
+        monkeypatch.setattr(os, "getcwd", gone)
+        assert read_pdf_isolated(tmp_path / "ws/link/../report.pdf", name="report.pdf")[1] == 3
+
     @pytest.mark.parametrize("bad", [0, -1, True, 2.5])
     def test_a_memory_limit_is_positive_or_none(self, monkeypatch, bad):
         # 0 set no limit: the reader then read the PDF without one.

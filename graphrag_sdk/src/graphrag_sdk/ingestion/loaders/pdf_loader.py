@@ -138,8 +138,10 @@ def read_pdf_isolated(
     opts: dict[str, Any] = {"mode": "all", "max_pages": max_pages, "max_chars": max_chars}
     if not isinstance(data, bytes):
         # Absolute, as written: abspath would drop "link/.." where the link
-        # leads elsewhere, and the child could open another file.
-        opts["file"] = os.path.join(os.getcwd(), os.fspath(data))
+        # leads elsewhere, and the child could open another file. An absolute
+        # path needs no working directory (which may have been removed).
+        path = os.fspath(data)
+        opts["file"] = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
         data = b""
     result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes)
     error = result.get("error")
