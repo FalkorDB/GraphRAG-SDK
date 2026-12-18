@@ -2047,7 +2047,12 @@ class GraphRAG:
                 )
                 filled += 1
             if new_edges:
-                await self._graph_store.upsert_relationships(new_edges)
+                written = await self._graph_store.upsert_relationships(new_edges)
+                if _reported_short(written, len(new_edges)):
+                    raise DatabaseError(
+                        f"backfill wrote {written} of {len(new_edges)} {rel_label} edges "
+                        f"for chunk {ctx.chunk_id}"
+                    )
             return BackfillMergeStats(values_filled=filled, values_skipped=skipped)
 
         executor = BackfillExecutor(self.llm, self._graph_store, concurrency=concurrency)
