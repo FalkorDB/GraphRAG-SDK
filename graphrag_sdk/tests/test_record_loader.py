@@ -12,7 +12,11 @@ import os
 import pytest
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.ingestion.loaders.record_loader import CsvRecordLoader, RecordBatch
+from graphrag_sdk.ingestion.loaders.record_loader import (
+    CsvRecordLoader,
+    RecordBatch,
+    _fallback_delimiter,
+)
 
 
 @pytest.fixture
@@ -74,6 +78,125 @@ class TestCsvRecordLoader:
         batch = await CsvRecordLoader().load_records(str(path), ctx)
         assert batch.columns == ["org_id", "org_name"]
         assert list(batch)[0]["org_name"] == "Acme Corp"
+
+    async def test_tab_delimiter_is_found_when_a_short_row_defeats_the_sniffer(
+        self, tmp_path, ctx: Context
+    ):
+        """csv.Sniffer wants every sampled row to agree, so one short row makes it
+        give up. The header still names every column with the real separator."""
+        path = tmp_path / "short.tsv"
+        path.write_text("id\tname\n1\tAlice\n2\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id", "name"]
+        assert list(batch) == [{"id": "1", "name": "Alice"}, {"id": "2", "name": ""}]
+
+    async def test_a_single_column_source_still_reads_as_one_column(self, tmp_path, ctx: Context):
+        path = tmp_path / "one.csv"
+        path.write_text("name\nAnn\nBob\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["name"]
+        assert list(batch) == [{"name": "Ann"}, {"name": "Bob"}]
+
+    async def test_another_candidate_inside_a_tsv_header_cell_does_not_win(
+        self, tmp_path, ctx: Context
+    ):
+        path = tmp_path / "parts.tsv"
+        path.write_text("title\tpart;part;part\n1\tAlice\n2\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["title", "part;part;part"]
+        assert list(batch)[1] == {"title": "2", "part;part;part": ""}
+
+    @pytest.mark.parametrize(
+        "text,columns,records",
+        [
+            # Candidate characters inside comma-separated header cells, where
+            # a short row defeats the sniffer: the rows only fit comma.
+            (
+                "sku,size (S|M|L)\n1,M\n2\n",
+                ["sku", "size (S|M|L)"],
+                [{"sku": "1", "size (S|M|L)": "M"}, {"sku": "2", "size (S|M|L)": ""}],
+            ),
+            (
+                "name;x;y,age\nAnn,1\nBob\n",
+                ["name;x;y", "age"],
+                [{"name;x;y": "Ann", "age": "1"}, {"name;x;y": "Bob", "age": ""}],
+            ),
+            # A one-column file whose header holds a candidate delimiter.
+            (
+                "notes;2024\nfirst\nsecond\n",
+                ["notes;2024"],
+                [{"notes;2024": "first"}, {"notes;2024": "second"}],
+            ),
+            (
+                "notes;2024\nToday;done\nTomorrow\n",
+                ["notes;2024"],
+                [{"notes;2024": "Today;done"}, {"notes;2024": "Tomorrow"}],
+            ),
+        ],
+    )
+    async def test_candidate_characters_in_header_cells_keep_comma(
+        self, tmp_path, ctx: Context, text, columns, records
+    ):
+        path = tmp_path / "mixed.csv"
+        path.write_text(text, encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == columns
+        assert list(batch) == records
+
+    async def test_tab_is_found_when_every_data_row_is_short(self, tmp_path, ctx: Context):
+        path = tmp_path / "ids.tsv"
+        path.write_text("id\tname\n1\n2\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id", "name"]
+        assert list(batch) == [{"id": "1", "name": ""}, {"id": "2", "name": ""}]
+
+    async def test_an_over_wide_tsv_row_is_reported_not_read_as_one_column(
+        self, tmp_path, ctx: Context
+    ):
+        path = tmp_path / "wide.tsv"
+        path.write_text("id\tname\n1\tAlice\n2\tBob\tExtra\n3\n", encoding="utf-8")
+        with pytest.raises(ValueError, match=r"row 2 has 3 fields, the header 2"):
+            await CsvRecordLoader().load_records(str(path), ctx)
+
+    async def test_a_tsv_of_exactly_the_sample_size_is_read_as_tsv(self, tmp_path, ctx: Context):
+        """The only full-width row is the last one, with no newline after it."""
+        text = "id\tname\n2\n3\t"
+        text += "x" * (1024 - len(text))
+        path = tmp_path / "exact.tsv"
+        path.write_text(text, encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id", "name"]
+        assert [row["id"] for row in batch] == ["2", "3"]
+
+    async def test_a_row_cut_by_the_sample_does_not_decide_the_delimiter(
+        self, tmp_path, ctx: Context
+    ):
+        """Within the first kilobyte the long comma row has only its tab, which
+        would look like a full tab-separated row."""
+        long_cell = "x\t" + "y" * 1100
+        path = tmp_path / "long.csv"
+        path.write_text(f"a\tb,c\n1\n{long_cell},2\n", encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["a\tb", "c"]
+        assert list(batch) == [{"a\tb": "1", "c": ""}, {"a\tb": long_cell, "c": "2"}]
+
+    async def test_a_tsv_row_cut_by_the_sample_does_not_tip_it_to_comma(
+        self, tmp_path, ctx: Context
+    ):
+        path = tmp_path / "cut.tsv"
+        path.write_text("id,code\tname\n1\tAlice\n2," + "x" * 1001 + "\tBob\n3\n", encoding="utf-8")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["id,code", "name"]
+        assert list(batch)[0] == {"id,code": "1", "name": "Alice"}
+
+    async def test_a_row_ending_just_past_the_sample_still_counts(self, tmp_path, ctx: Context):
+        """The 1024-character sample ends right before this row's line break."""
+        text = "a\tb,c\n1\tv\n0\n2," + "x" * 1010 + "\n3\n"
+        assert text[1024] == "\n"
+        path = tmp_path / "boundary.csv"
+        path.write_text(text, encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["a\tb", "c"]
 
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
@@ -151,6 +274,53 @@ class TestCsvRecordLoader:
         path.write_text("name,city,age\nAnn,Paris\n", encoding="utf-8")
         batch = await CsvRecordLoader().load_records(str(path), ctx)
         assert list(batch) == [{"name": "Ann", "city": "Paris", "age": ""}]
+
+
+class TestFallbackDelimiter:
+    """The choice made once csv.Sniffer has given up, checked directly: a
+    loader test cannot tell whether the sniffer or the fallback decided."""
+
+    @pytest.mark.parametrize(
+        "sample,expected",
+        [
+            # Quote-aware: a candidate inside a quoted header cell is not a split.
+            ('"a|b|c",d\n1,2\n3\n', ","),
+            ('"a\tb",c\n1,2\n3\n', ","),
+            ('"a,b"\tc\n1\t2\n3\n', "\t"),
+            # A complete row ended by a lone CR still counts.
+            ("id\tname\n1\n2\tAlice\r3\n", "\t"),
+            # Header splits on both: tab must fit more rows than comma.
+            ("a,b\tc\n1,2\n3\n", ","),
+            ("a,b\tc\n1\t2\n3\n", "\t"),
+            # A reading with a row wider than its header loses to one without.
+            ("a\tb,c\n1\t2\n3\t4\t5\n6\n", ","),
+            ("a,b\tc\n1,2\n3,4,5\n6\n", "\t"),
+            # Semicolon and pipe are not chosen here; comma stays as before.
+            ("a;b\n1;2\n3\n", ","),
+            ("a|b\n1|2\n3\n", ","),
+            ("name\nAnn\n", ","),
+        ],
+    )
+    def test_choice(self, sample, expected):
+        assert _fallback_delimiter(sample) == expected
+
+    def test_a_record_cut_by_the_sample_is_not_scored(self):
+        # Whole, the last row would tie tab with comma; it is only a fragment.
+        sample = "id,code\tname\n1\tAlice\n2,xxxx"
+        assert _fallback_delimiter(sample) == ","
+        assert _fallback_delimiter(sample, rest="x") == "\t"
+
+    def test_a_cut_sample_ending_at_a_row_end_keeps_that_row(self):
+        assert _fallback_delimiter("a,b\tc\n1\t2\n", rest="3") == "\t"
+        assert _fallback_delimiter("a,b\tc\n1\t2\r", rest="3") == "\t"
+        # The row's line break is the first character after the sample.
+        assert _fallback_delimiter("a,b\tc\n1\t2", rest="\n3") == "\t"
+
+    def test_a_sample_cut_inside_a_quoted_cell_drops_that_row(self):
+        # The line break after "x is inside the quotes, so the row goes on.
+        sample = 'a,b\tc\n1\t2\n5,"x\n'
+        assert _fallback_delimiter(sample) == ","
+        assert _fallback_delimiter(sample, rest='y"\t9\n') == "\t"
 
 
 class TestRecordBatch:
