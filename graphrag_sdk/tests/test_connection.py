@@ -37,6 +37,13 @@ class TestConnectionConfig:
         assert cfg.ssl_cert_reqs == "required"
         assert cfg.ssl_check_hostname is True
 
+    def test_zero_retry_count_is_rejected(self):
+        """retry_count is the number of attempts, so zero would skip the call."""
+        with pytest.raises(ValueError, match="retry_count"):
+            ConnectionConfig(retry_count=0)
+        with pytest.raises(ValueError, match="retry_count"):
+            ConnectionConfig(retry_count=-1)
+
     def test_custom_values(self):
         cfg = ConnectionConfig(
             host="db.example.com",
