@@ -88,6 +88,17 @@ class TestHerPronoun:
     def test_object_her_takes_no_possessive(self, text, expected):
         assert _resolve(text, "Alice", "her") == expected
 
+    def test_possessive_her_before_an_opening_quote(self):
+        text = 'Alice arrived. Bob met her "best friend".'
+        assert (
+            _resolve(text, "Alice", "her")
+            == 'Alice arrived. Bob met Alice\'s "best friend".'
+        )
+
+    def test_closing_double_quote_after_her_takes_no_possessive(self):
+        text = 'Alice arrived. Bob thanked her".'
+        assert _resolve(text, "Alice", "her") == 'Alice arrived. Bob thanked Alice".'
+
     def test_possessive_her_keeps_possessive(self):
         text = "Alice arrived. Bob met her sister."
         assert _resolve(text, "Alice", "her") == "Alice arrived. Bob met Alice's sister."
