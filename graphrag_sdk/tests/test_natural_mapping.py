@@ -138,6 +138,12 @@ class TestACodeIsNotANumber:
         mapping, _ = natural_mapping(batch, "counts.csv")
         assert mapping.properties["count"].type == "FLOAT"
 
+    async def test_a_whole_number_past_int64_is_not_rounded_to_a_float(self):
+        """#428: two distinct balances would both load as 9.223372036854776e18."""
+        batch = await _batch("row_id,balance\nR-1,9223372036854775807\nR-2,9223372036854775808\n")
+        mapping, _ = natural_mapping(batch, "balances.csv")
+        assert mapping.properties["balance"].type == "STRING"
+
 
 class TestTypesAreMeasuredOverTheWholeFile:
     async def test_a_late_unparseable_value_widens_the_type(self):

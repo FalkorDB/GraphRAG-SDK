@@ -329,6 +329,24 @@ class TestStructuredIngest:
         with pytest.raises(MappingError, match="'age'"):
             await pipe.run(str(path), EMPLOYEES, ctx)
 
+    async def test_an_integer_past_int64_fails_before_anything_is_written(
+        self, tmp_path, ctx: Context
+    ):
+        """#428: FalkorDB stores signed 64-bit integers. A bigger one used to pass
+        the cast and fail at the write, after the document and chunks landed."""
+        path = tmp_path / "big.csv"
+        path.write_text(
+            "employee_id,full_name,age,job_title,org_id\n"
+            "E-1,Alice,99999999999999999999,Engineer,ORG-42\n"
+            "E-2,Bob,5,CFO,ORG-42\n"
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        with pytest.raises(MappingError, match="'age' declares INTEGER .*64-bit"):
+            await pipe.run(str(path), EMPLOYEES, ctx)
+        assert store.nodes == []
+        assert store.relationships == []
+
     async def test_a_mapping_that_does_not_fit_writes_nothing(self, tmp_path, ctx: Context):
         path = tmp_path / "other.csv"
         path.write_text("a,b\n1,2\n")

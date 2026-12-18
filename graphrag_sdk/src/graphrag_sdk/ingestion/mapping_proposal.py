@@ -27,13 +27,21 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from graphrag_sdk.core.models import Ontology
 from graphrag_sdk.core.providers.base import LLMInterface
-from graphrag_sdk.core.tables import RESERVED_PROPERTY_NAMES, Link, unclaimed_property_name
+from graphrag_sdk.core.tables import (
+    _INT64_MAX,
+    _INT64_MIN,
+    RESERVED_PROPERTY_NAMES,
+    Link,
+    _normalise_number,
+    unclaimed_property_name,
+)
 from graphrag_sdk.ingestion.loaders.record_loader import RecordBatch, cell_text
 from graphrag_sdk.ingestion.mapping import (
     Column,
@@ -77,6 +85,31 @@ class ColumnProfile:
 _ZERO_PADDED = re.compile(r"^\s*[-+]?0\d")
 
 
+# Digits with optional sign, separators and exponent, matched against stripped
+# text (linear time: no two parts of the pattern can match the same character).
+# Anything else cannot be a whole number, so profiling skips the parse instead of
+# raising on every text cell.
+_NUMERIC_LOOKING = re.compile(r"[-+]?[\d.,_ \u00a0]+(?:[eE][-+]?\d+)?")
+
+
+def _is_oversized_integer(value: object) -> bool:
+    """A whole number FalkorDB cannot store as an integer (outside int64).
+
+    Read exactly, so ``9223372036854775808.0`` and ``1e19`` count as the whole
+    numbers they are, while ``1.5`` (not whole) and ``1.0`` (in range) do not.
+    """
+    text = str(value).strip()
+    if not _NUMERIC_LOOKING.fullmatch(text) or not any(c.isdigit() for c in text):
+        return False
+    try:
+        number = Decimal(_normalise_number(text, integral=True))
+    except (ValueError, InvalidOperation):
+        return False
+    if not number.is_finite() or number != number.to_integral_value():
+        return False
+    return not _INT64_MIN <= number <= _INT64_MAX
+
+
 def _types_holding(values: list[str]) -> frozenset[str]:
     """Every declared type all of ``values`` parse as.
 
@@ -91,8 +124,12 @@ def _types_holding(values: list[str]) -> frozenset[str]:
     # Zip codes, phone numbers and padded account codes parse as numbers and
     # lose their leading zeros on the way. That is a code, not a quantity.
     padded = any(_ZERO_PADDED.match(str(value)) for value in filled)
+    # A whole number past the int64 range is not an INTEGER FalkorDB can store,
+    # and as a FLOAT it would round, so two distinct ids could load as one
+    # value. Such a column stays STRING, which keeps every digit.
+    oversized = any(_is_oversized_integer(value) for value in filled)
     for candidate in _TYPE_ORDER:
-        if candidate == "STRING" or (padded and candidate in ("INTEGER", "FLOAT")):
+        if candidate == "STRING" or ((padded or oversized) and candidate in ("INTEGER", "FLOAT")):
             continue
         probe = Column("probe", candidate)
         try:

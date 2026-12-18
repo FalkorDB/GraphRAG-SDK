@@ -371,6 +371,19 @@ class TestCastingRefusesValuesThatPoisonQueries:
     def test_a_whole_number_in_any_numeric_type_is_an_integer(self, raw, expected):
         assert Column("headcount", "INTEGER").cast(raw) == expected
 
+    @pytest.mark.parametrize(
+        "raw", ["9223372036854775808", "-9223372036854775809", "99999999999999999999", 2**64]
+    )
+    def test_an_integer_outside_int64_is_rejected(self, raw):
+        """#428: FalkorDB stores signed 64-bit integers, so a bigger one failed at
+        the write, after the document and chunks were already stored."""
+        with pytest.raises(MappingError, match="'headcount' declares INTEGER .*64-bit"):
+            Column("headcount", "INTEGER").cast(raw)
+
+    @pytest.mark.parametrize("raw", ["9223372036854775807", "-9223372036854775808", -(2**63)])
+    def test_the_int64_bounds_are_integers(self, raw):
+        assert Column("headcount", "INTEGER").cast(raw) == int(raw)
+
     def test_a_quoted_list_element_may_contain_a_comma(self):
         """Splitting on commas turns one value into several, silently."""
         assert Column("tags", "LIST").cast('"a,b",c') == ["a,b", "c"]
