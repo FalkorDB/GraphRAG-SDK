@@ -270,6 +270,30 @@ def _strip_and_load_json(text: str) -> Any:
     return json.loads(_strip_markdown_fences(text))
 
 
+def _backfill_field(payload: Any, key: str, expected: type) -> Any:
+    """Return ``payload[key]`` for a backfill response.
+
+    ``payload.get(key, [])`` only covers a missing key: a model that answers
+    ``{"entities": null}`` hands ``None`` to the merge, which then fails with
+    a bare ``TypeError``. A missing key, or a response that is not a JSON
+    object, still reads as the empty default. A key that is present but not
+    of ``expected`` type (null, a number, a string) raises ``ValueError`` so
+    the :py:class:`BackfillExecutor` lands the chunk in ``failed_chunks`` and
+    leaves it unmarked for a retry, instead of failing later inside the merge.
+    """
+    if not isinstance(payload, dict):
+        return expected()
+    if key not in payload:
+        return expected()
+    value = payload[key]
+    if not isinstance(value, expected):
+        raise ValueError(
+            f"backfill response field {key!r} is {type(value).__name__}, "
+            f"expected {expected.__name__}"
+        )
+    return value
+
+
 _QUESTION_REWRITE_PROMPT = (
     "Given the conversation history, rewrite the user's last question "
     "as a standalone question that includes all entity names, dates, "
@@ -1667,7 +1691,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> dict[str, Any]:
             payload = _strip_and_load_json(text)
-            return payload.get("results", {}) if isinstance(payload, dict) else {}
+            return _backfill_field(payload, "results", dict)
 
         async def _merge(parsed: dict[str, Any], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = dropped = 0
@@ -1814,7 +1838,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("entities", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "entities", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -2007,7 +2031,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("links", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "links", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
