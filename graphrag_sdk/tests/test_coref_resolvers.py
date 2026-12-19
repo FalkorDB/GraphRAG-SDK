@@ -110,6 +110,10 @@ class TestHerPronoun:
                 "Alice arrived. Bob thanked her [twice].",
                 "Alice arrived. Bob thanked Alice [twice].",
             ),
+            (
+                "Alice arrived. Bob thanked her (see note (1)).",
+                "Alice arrived. Bob thanked Alice (see note (1)).",
+            ),
         ],
     )
     def test_object_her_before_an_opening_bracket(self, text, expected):
