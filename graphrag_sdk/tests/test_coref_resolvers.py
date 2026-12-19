@@ -99,6 +99,22 @@ class TestHerPronoun:
         text = 'Alice arrived. Bob thanked her".'
         assert _resolve(text, "Alice", "her") == 'Alice arrived. Bob thanked Alice".'
 
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            (
+                "Alice arrived. Bob thanked her (again).",
+                "Alice arrived. Bob thanked Alice (again).",
+            ),
+            (
+                "Alice arrived. Bob thanked her [twice].",
+                "Alice arrived. Bob thanked Alice [twice].",
+            ),
+        ],
+    )
+    def test_object_her_before_an_opening_bracket(self, text, expected):
+        assert _resolve(text, "Alice", "her") == expected
+
     def test_possessive_her_keeps_possessive(self):
         text = "Alice arrived. Bob met her sister."
         assert _resolve(text, "Alice", "her") == "Alice arrived. Bob met Alice's sister."
