@@ -115,6 +115,13 @@ class TestHerPronoun:
     def test_object_her_before_an_opening_bracket(self, text, expected):
         assert _resolve(text, "Alice", "her") == expected
 
+    def test_possessive_her_before_a_parenthetical_noun(self):
+        text = "Alice arrived. Bob met her (late) sister."
+        assert (
+            _resolve(text, "Alice", "her")
+            == "Alice arrived. Bob met Alice's (late) sister."
+        )
+
     def test_possessive_her_keeps_possessive(self):
         text = "Alice arrived. Bob met her sister."
         assert _resolve(text, "Alice", "her") == "Alice arrived. Bob met Alice's sister."

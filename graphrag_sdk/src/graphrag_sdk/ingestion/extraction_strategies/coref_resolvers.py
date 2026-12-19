@@ -71,7 +71,20 @@ _POSSESSIVE_PRONOUNS: set[str] = {
 
 # "her" is a possessive only before a noun. At the end of a sentence or clause
 # ("Bob thanked her.") it is the object pronoun and takes no 's.
-_AT_CLAUSE_END = re.compile(r"\s*(?:$|[.,;:!?)\]}\u201d\u2019(\[]|[\"'](?!\w))")
+_AT_CLAUSE_END = re.compile(r"\s*(?:$|[.,;:!?)\]}\u201d\u2019]|[\"'](?!\w))")
+# A bracketed aside ends the clause only when a clause end follows it, so
+# "thanked her (again)." is an object while "met her (late) sister" keeps the
+# possessive.
+_AT_BRACKETED_CLAUSE_END = re.compile(
+    r"\s*(?:\([^()]*\)|\[[^\[\]]*\])\s*(?:$|[.,;:!?)\]}\u201d\u2019])"
+)
+
+
+def _ends_clause(text: str, end: int) -> bool:
+    """True when a clause end starts at ``end``, bracketed aside included."""
+    return bool(
+        _AT_CLAUSE_END.match(text, end) or _AT_BRACKETED_CLAUSE_END.match(text, end)
+    )
 
 
 class FastCorefResolver(CorefResolver):
@@ -152,7 +165,7 @@ class FastCorefResolver(CorefResolver):
 
                 # Handle possessive: "her" -> "Voss's"
                 if mention_lower in _POSSESSIVE_PRONOUNS and not (
-                    mention_lower == "her" and _AT_CLAUSE_END.match(text, end)
+                    mention_lower == "her" and _ends_clause(text, end)
                 ):
                     if canonical_text.endswith("s"):
                         replacement = f"{canonical_text}'"
