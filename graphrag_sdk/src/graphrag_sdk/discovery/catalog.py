@@ -192,12 +192,13 @@ class DBpediaCatalog(Catalog):
             return []
         with self._lock:
             cached = self._entity_cache.get(name)
+        # Hand out copies, so a caller that changes its list leaves the cache alone.
         if cached is not None:
-            return cached
+            return list(cached)
         types = self._query_dbpedia_types(name)
         with self._lock:
             self._entity_cache[name] = types
-        return types
+        return list(types)
 
     def lookup(self, type_name: str) -> Entity | None:
         type_record = self._load_schema_org()["types"].get(type_name)

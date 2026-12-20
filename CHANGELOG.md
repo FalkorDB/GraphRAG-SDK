@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed" while FalkorDB is down, gets the advice of the outage or timeout it
   was raised from ("check that FalkorDB is running"), not "retry once"; one
   raised from the server's own reply is still a rejected query.
+- **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
+  cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
+  item 14). The caller and the cache shared one list; each call now returns a copy.
 - **An uppercase planner correction now wins over the draft before it**
   ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
   `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
