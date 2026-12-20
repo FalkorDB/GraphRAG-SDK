@@ -10,6 +10,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.
+- **`ingest(files=...)` takes a file path as given**
+  ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
+  trailing spaces were stripped, so the listed ` report.txt` read its sibling
+  `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
+- **A `datetime` in a `DATE` column is stored as the day**, not with its time of
+  day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
+  as a date written as text.
+  Values already stored keep their timestamp strings: refresh a node table with
+  `update(..., force=True)` and its original record loader, and ingest a
+  relationship table's source again.
+- **The default GLiNER entity extractor loads again on a fresh install.**
+  torch 2.16.0 (17 Dec 2026) removed `torch.jit.script`, and gliner holds
+  transformers below 5.23, whose DeBERTa module uses it at import, so
+  `GLiNER.from_pretrained()` raised `ModelLoadError` (`module 'torch.jit' has
+  no attribute 'script'`) and ingestion with the default extractor failed. The
+  SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
+  `"torch<2.16"` to work around it.
 
 ## [1.8.0] - 2026-12-16
 

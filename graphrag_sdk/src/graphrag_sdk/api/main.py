@@ -5785,15 +5785,15 @@ class GraphRAG:
         text = re.sub(
             r"^(?:According to|Based on|From) (?:the )?(?:provided |given )?"
             r"(?:context|passages?|texts?|narratives?|information|sources?"
-            r"|documents?|retrieved)[,.]?\s*",
+            r"|documents?|retrieved)\b(?:[,.:]\s*|\s+|$)",
             "",
             text,
             count=1,
             flags=re.IGNORECASE,
         )
         # Remove inline source citations: (Source: ...) or [Source: ...]
-        text = re.sub(r"\s*\(Source:?\s*[^)]*\)", "", text)
-        text = re.sub(r"\s*\[Source:?\s*[^\]]*\]", "", text)
+        text = re.sub(r"\s*\(Sources?(?:(?::|\s+)[^)]*)?\)", "", text)
+        text = re.sub(r"\s*\[Sources?(?:(?::|\s+)[^\]]*)?\]", "", text)
         return text.strip()
 
     # ── Post-ingestion Operations ────────────────────────────────
