@@ -7,7 +7,9 @@ header the mapping cannot address.
 
 from __future__ import annotations
 
+import asyncio
 import os
+import threading
 
 import pytest
 
@@ -31,6 +33,33 @@ class TestCsvRecordLoader:
         assert batch.columns == ["employee_id", "full_name", "age"]
         assert batch.record_count == 2
         assert [r["full_name"] for r in batch] == ["Alice Smith", "Bob Jones"]
+
+    async def test_reading_runs_off_the_event_loop(self, csv_file, ctx: Context, monkeypatch):
+        """The file is read in a thread, so another coroutine on the same loop
+        runs while the loader reads, as with the text, Markdown and PDF loaders.
+        """
+        started = threading.Event()
+        other_ran = threading.Event()
+        seen_during_read = []
+        original_sniff = CsvRecordLoader._sniff
+
+        def slow_sniff(self, path):
+            started.set()
+            seen_during_read.append(other_ran.wait(timeout=2))
+            return original_sniff(self, path)
+
+        monkeypatch.setattr(CsvRecordLoader, "_sniff", slow_sniff)
+
+        async def other():
+            while not started.is_set():
+                await asyncio.sleep(0.001)
+            other_ran.set()
+
+        task = asyncio.create_task(other())
+        batch = await CsvRecordLoader().load_records(str(csv_file), ctx)
+        await task
+        assert seen_during_read == [True]
+        assert batch.record_count == 2
 
     async def test_the_stream_is_re_iterable(self, csv_file, ctx: Context):
         """Load bearing. The write path walks the records twice, once for chunks
