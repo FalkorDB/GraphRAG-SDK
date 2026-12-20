@@ -43,6 +43,12 @@ def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
             lo += 1
     while lo < start and text[lo].isspace():
         lo += 1
+    if lo < start:
+        line_lo, line_hi = _line_at(text, lo)
+        if lo == line_lo and _TABLE_SEPARATOR.match(text[line_lo:line_hi]):
+            # A table's separator line ("--- | ---") is markup, not a row, so
+            # the window starts at the row under it and the header above it.
+            lo = min(start, line_hi + 1)
     hi = hi_limit
     m = _END.search(text, end, hi_limit)
     if m:
@@ -62,17 +68,23 @@ def _line_at(text: str, pos: int) -> tuple[int, int]:
     return lo, len(text) if hi < 0 else hi
 
 
+def _is_table_row(line: str) -> bool:
+    """Whether a line is a Markdown table row. The leading pipe is optional,
+    so ``Name | Role`` heads a table just as ``| Name | Role |`` does."""
+    return "|" in line
+
+
 def _table_header(text: str, pos: int) -> tuple[int, int] | None:
     """The header line of the markdown table whose row holds ``pos``, when
     ``pos`` is on a table row below the header. A row alone ("| AOI | 5 of 24 |
     pass |") does not say what its cells are; its header does."""
     lo, hi = _line_at(text, pos)
-    if not text[lo:hi].lstrip().startswith("|"):
+    if not _is_table_row(text[lo:hi]):
         return None
     lines: list[tuple[int, int]] = []
     while lo > 0:
         prev_lo, prev_hi = _line_at(text, lo - 1)
-        if not text[prev_lo:prev_hi].lstrip().startswith("|"):
+        if not _is_table_row(text[prev_lo:prev_hi]):
             break
         lines.append((prev_lo, prev_hi))
         lo = prev_lo

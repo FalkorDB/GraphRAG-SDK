@@ -71,6 +71,31 @@ def test_the_header_row_is_not_given_twice():
     assert evidence_text(TABLE, spans) == "| Step | Sampled | Result |"
 
 
+PIPE_LESS_TABLE = (
+    "Team roster:\n\n"
+    "Name | Role\n"
+    "--- | ---\n"
+    "Alice | CEO\n"
+)
+
+
+def test_a_table_row_without_a_leading_pipe_carries_its_header():
+    spans = find_spans(PIPE_LESS_TABLE, "Alice")
+    assert evidence_text(PIPE_LESS_TABLE, spans) == "Name | Role … Alice | CEO"
+
+
+def test_a_pipe_less_header_row_is_not_given_twice():
+    spans = find_spans(PIPE_LESS_TABLE, "Name")
+    assert evidence_text(PIPE_LESS_TABLE, spans) == "Name | Role"
+
+
+def test_a_prose_line_with_a_pipe_is_not_a_table_header():
+    text = "Costs | Risks are listed below in the note.\nMore text follows here.\n"
+    assert evidence_text(text, find_spans(text, "Risks")) == (
+        "Costs | Risks are listed below in the note."
+    )
+
+
 def test_a_pipe_line_without_separator_is_not_a_table():
     text = "| just a line | with pipes |\n| another | line |\n"
     assert evidence_text(text, find_spans(text, "another")) == "| another | line |"
