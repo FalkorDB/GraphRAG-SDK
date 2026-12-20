@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "graphrag-sdk"
-version = "1.7.1"
+version = "1.8.0"
 description = "The most accurate Graph RAG framework. Build knowledge graphs and query them with natural language. Built on FalkorDB."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -40,6 +40,11 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "tiktoken>=0.5,<1.0",
     "gliner>=0.2,<1",
+    # torch 2.16 removed torch.jit.script, and gliner (0.2.30) holds transformers
+    # below 5.23, whose DeBERTa module applies @torch.jit.script on import, so the
+    # default GLiNER model fails to load. Lift this cap once a gliner release
+    # allows transformers>=5.23, which no longer uses it.
+    "torch<2.16",
     # transformers needs protobuf to read the DeBERTa tokenizer (spm.model) of the
     # default GLiNER model; gliner does not declare it, and without it the model
     # fails to load.
