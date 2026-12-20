@@ -45,6 +45,7 @@ from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
     GLiNERExtractor,
     LLMExtractor,
     _build_spans,
+    _json_text,
     _strip_markdown_fences,
     compute_entity_id,
     is_valid_entity_name,
@@ -1103,14 +1104,14 @@ class GraphExtraction(ExtractionStrategy):
         for item in data.get("entities", []):
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name", "")).strip()
+            name = _json_text(item, "name")
             if not is_valid_entity_name(name, entity_types):
                 continue
-            raw_type = str(item.get("type", "")).strip()
+            raw_type = _json_text(item, "type")
             if "/" in raw_type or "(" in raw_type or ")" in raw_type:
                 continue
             etype = label_for_type(raw_type, entity_types)
-            description = str(item.get("description", "")).strip()
+            description = _json_text(item, "description")
 
             declared = ent_props_by_label.get(etype, {})
             attributes: dict[str, Any] = {}
@@ -1134,9 +1135,9 @@ class GraphExtraction(ExtractionStrategy):
         for item in data.get("relationships", []):
             if not isinstance(item, dict):
                 continue
-            source = str(item.get("source", "")).strip()
-            target = str(item.get("target", "")).strip()
-            rel_type = str(item.get("type", "")).strip()
+            source = _json_text(item, "source")
+            target = _json_text(item, "target")
+            rel_type = _json_text(item, "type")
             if not source or not target or not rel_type:
                 continue
             if not is_valid_entity_name(source, entity_types) or not is_valid_entity_name(
@@ -1144,7 +1145,7 @@ class GraphExtraction(ExtractionStrategy):
             ):
                 continue
 
-            description = str(item.get("description", "")).strip()
+            description = _json_text(item, "description")
 
             extra: dict[str, Any] = {}
             spans = _build_spans(item, source_chunk_id, "span_start", "span_end")
