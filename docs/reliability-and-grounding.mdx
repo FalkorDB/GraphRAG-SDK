@@ -392,7 +392,9 @@ reranker = CosineReranker(embedder=embedder, top_k=10)
 retrieved = await rag.retrieve("Where is Acme Corp headquartered?", reranker=reranker)
 
 for item in retrieved.items:
-    print(round(item.score, 3), item.metadata.get("section"), item.content[:80])
+    # score is None when the item's embedding failed; such items rank last
+    score = None if item.score is None else round(item.score, 3)
+    print(score, item.metadata.get("section"), item.content[:80])
 ```
 
 <Warning>
