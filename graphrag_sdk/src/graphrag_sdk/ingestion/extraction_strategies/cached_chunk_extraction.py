@@ -48,6 +48,8 @@ Semantics to be aware of (documented on ``GraphRAG.update()``):
 - If the ontology, prompts, or model changed since ingest, unchanged chunks
   keep their previously extracted data. Disable the cache to re-extract
   under the new configuration.
+- Text that appears in more than one stored chunk of the document is
+  extracted again on every update.
 """
 
 from __future__ import annotations
@@ -143,6 +145,8 @@ class CachedChunkExtraction(ExtractionStrategy):
     async def _old_chunks_by_hash(self, exclude: set[str]) -> tuple[dict[str, str], set[str]]:
         """Return (sha256(chunk text) -> old chunk id, all old chunk ids).
 
+        A text held by more than one old chunk gets no entry in the mapping.
+
         Ids in ``exclude`` — the uids of the chunks currently being written —
         are dropped. ``update()`` writes under a pending document id, so the
         read and write sets are disjoint there, but that is a property of the
@@ -156,12 +160,20 @@ class CachedChunkExtraction(ExtractionStrategy):
         """
         by_hash: dict[str, str] = {}
         all_ids: set[str] = set()
+        repeated: set[str] = set()
         for cid, text in await self._graph_store.get_document_chunk_texts(self._document_id):
             if cid in exclude:
                 continue
             all_ids.add(cid)
-            # First occurrence wins; duplicates map to the same content anyway.
-            by_hash.setdefault(_sha256(text), cid)
+            sha = _sha256(text)
+            if sha in by_hash:
+                repeated.add(sha)
+            by_hash[sha] = cid
+        # Identical text does not mean identical extraction (two LLM calls can
+        # return different entities), and reusing one chunk's data would let
+        # the cutover delete what only the other one supported.
+        for sha in repeated:
+            del by_hash[sha]
         return by_hash, all_ids
 
     @staticmethod
