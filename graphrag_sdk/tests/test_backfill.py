@@ -10,6 +10,7 @@ Exercises:
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -174,6 +175,37 @@ class TestBackfillExecutor:
         assert result.failed_chunks == ["c1"]
         assert result.chunks_scanned == 1
         assert result.values_filled == 1
+
+    @pytest.mark.asyncio
+    async def test_source_error_stops_workers(self, small_ontology, mock_graph_store):
+        """A failing chunk source must not leave workers behind, neither the
+        one busy with a chunk nor the one waiting on the queue."""
+        llm = MockLLM(responses=['{"results": {}}'])
+        executor = BackfillExecutor(llm, mock_graph_store, concurrency=2)
+        merging = asyncio.Event()
+
+        async def chunks():
+            yield ChunkContext(chunk_id="c1", chunk_text="", payload={}, ontology=small_ontology)
+            await merging.wait()
+            raise RuntimeError("source failed")
+
+        async def merge_fn(parsed, ctx):
+            merging.set()
+            await asyncio.Event().wait()
+
+        before = asyncio.all_tasks()
+        with pytest.raises(RuntimeError, match="source failed"):
+            await executor.run(
+                op_id="op:source-error",
+                chunks=chunks(),
+                prompt_builder=lambda c: "p",
+                parse_fn=lambda t, c: {},
+                merge_fn=merge_fn,
+            )
+        leftover = asyncio.all_tasks() - before
+        for task in leftover:
+            task.cancel()
+        assert not leftover, f"{len(leftover)} worker task(s) still pending"
 
 
 # ── add_attribute (atomic declare + LLM backfill + commit) ──────
