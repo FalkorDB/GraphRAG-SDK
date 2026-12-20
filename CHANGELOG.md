@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extraction model can't load gets the install hint instead of "internal
   error". An embedding call that times out (`EmbeddingTimeoutError`) gets the
   timeout hint, as an LLM call that times out already did, not the API-key one.
+- **A `datetime` in a `DATE` column is stored as the day**, not with its time of
+  day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
+  as a date written as text.
+  Values already stored keep their timestamp strings: refresh a node table with
+  `update(..., force=True)` and its original record loader, and ingest a
+  relationship table's source again.
 - **The default GLiNER entity extractor loads again on a fresh install.**
   torch 2.16.0 (17 Dec 2026) removed `torch.jit.script`, and gliner holds
   transformers below 5.23, whose DeBERTa module uses it at import, so
