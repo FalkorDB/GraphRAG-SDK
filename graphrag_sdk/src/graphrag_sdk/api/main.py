@@ -4763,6 +4763,9 @@ class GraphRAG:
                 inner=active_extractor,
                 graph_store=self._graph_store,
                 document_id=resolved_id,
+                # No stored hash means the last run of this document was
+                # incomplete; re-extract every chunk instead of reusing it.
+                reuse_stored_chunks=bool(existing.content_hash),
             )
             active_extractor = cache_wrapper
 

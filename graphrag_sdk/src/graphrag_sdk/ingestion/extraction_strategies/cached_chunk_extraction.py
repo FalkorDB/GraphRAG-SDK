@@ -121,12 +121,20 @@ class CachedChunkExtraction(ExtractionStrategy):
         inner: ExtractionStrategy,
         graph_store: GraphStore,
         document_id: str,
+        reuse_stored_chunks: bool = True,
     ) -> None:
         if not document_id or not document_id.strip():
             raise ValueError("'document_id' must be a non-empty string")
         self._inner = inner
         self._graph_store = graph_store
         self._document_id = document_id
+        # False when the live document carries no content_hash: its last run
+        # was incomplete (a failed or skipped chunk, or a short write), so its
+        # stored chunks cannot be trusted as a finished extraction. A chunk
+        # whose extraction failed looks exactly like one that succeeded with
+        # no entities, and reusing it would report no failure and let the
+        # cutover stamp the hash over the missing facts.
+        self._reuse_stored_chunks = reuse_stored_chunks
         # Filled during extract() so the caller can report cache stats.
         self.cached_chunk_count = 0
         self.extracted_chunk_count = 0
@@ -469,6 +477,15 @@ class CachedChunkExtraction(ExtractionStrategy):
     async def extract(self, chunks: TextChunks, ontology: Ontology, ctx: Context) -> GraphData:
         """Split chunks into cached vs. new, rebuild the former from the
         graph, extract the latter with the inner strategy, and merge."""
+        if not self._reuse_stored_chunks:
+            self.cached_chunk_count = 0
+            self.extracted_chunk_count = len(chunks.chunks)
+            if ctx:
+                ctx.log(
+                    "update cache: the stored document has no content_hash, so its last "
+                    f"run was incomplete; extracting all {len(chunks.chunks)} chunk(s)"
+                )
+            return await self._inner.extract(chunks, ontology, ctx)
         try:
             old_by_hash, all_old_ids = await self._old_chunks_by_hash(
                 {c.uid for c in chunks.chunks}
