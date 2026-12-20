@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Coreference no longer rewrites object `her` as a possessive pronoun.
 - **A `.markdown` file is parsed as Markdown, like `.md`**
   ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
   loaders for ingestion and ontology discovery and the files tool only checked
