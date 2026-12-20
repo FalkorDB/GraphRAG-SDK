@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `.markdown` file is parsed as Markdown, like `.md`**
+  ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
+  loaders for ingestion and ontology discovery and the files tool only checked
+  `.md`, so a `.markdown` file was read as plain text with no headers or
+  sections. As with `.md`, loading a `.markdown` file now needs the optional
+  `markdown-it-py` parser (`pip install graphrag-sdk[markdown]`); without it,
+  the load fails instead of falling back to plain text.
+
 ## [1.8.0] - 2026-12-16
 
 Security fixes from a review of the SDK: text-to-Cypher runs its query
@@ -101,13 +111,6 @@ counts tokens with its base chunker's tokenizer.
   stored passage, position or node id. The chunk's values are now kept.
   The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
   no longer replace the Document's own values.
-- **A `.markdown` file is parsed as Markdown, like `.md`**
-  ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
-  loaders for ingestion and ontology discovery and the files tool only checked
-  `.md`, so a `.markdown` file was read as plain text with no headers or
-  sections. As with `.md`, loading a `.markdown` file now needs the optional
-  `markdown-it-py` parser (`pip install graphrag-sdk[markdown]`); without it,
-  the load fails instead of falling back to plain text.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
