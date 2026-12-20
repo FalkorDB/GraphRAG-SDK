@@ -91,8 +91,9 @@ def resolve_root_with_id(root: str | os.PathLike[str]) -> tuple[Path, tuple[int,
 
 def _check_relative(entry: str) -> str:
     """``entry`` as a forward-slash relative path or glob, or a ToolError."""
-    text = entry.strip().replace("\\", "/")
-    if not text:
+    # Surrounding spaces are part of a file name: " a.md" and "a.md" differ.
+    text = entry.replace("\\", "/")
+    if not text.strip():
         raise ToolError("An empty path was given.", hint="Pass paths relative to the files root.")
     pure = PurePosixPath(text)
     if pure.is_absolute() or (len(text) > 1 and text[1] == ":") or ".." in pure.parts:
@@ -560,8 +561,8 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
     """The document a loader would make of the file ``rel`` holding ``data``.
 
     The same rule as ``GraphRAG``'s default loaders: ``.pdf`` is parsed as a
-    PDF, ``.md`` as Markdown (with its structure) and anything else as UTF-8
-    text, with line endings normalised as reading a text file does.
+    PDF, ``.md``/``.markdown`` as Markdown (with its structure) and anything else
+    as UTF-8 text, with line endings normalised as reading a text file does.
     """
     lower = rel.lower()
     if lower.endswith(".pdf"):
@@ -574,7 +575,7 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
         ) from None
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     meta = {"size_bytes": len(data), "suffix": PurePosixPath(rel).suffix}
-    if lower.endswith(".md"):
+    if lower.endswith((".md", ".markdown")):
         from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
 
         return DocumentOutput(
