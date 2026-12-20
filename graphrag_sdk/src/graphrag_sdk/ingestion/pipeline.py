@@ -220,6 +220,7 @@ class IngestionPipeline(LexicalGraphWriter):
         ontology: Ontology | None = None,
         *,
         schema: Ontology | None = None,  # DEPRECATED: use ``ontology=`` instead
+        require_complete_extraction: bool = False,
     ) -> None:
         # Back-compat: legacy ``schema=`` kwarg forwards to ``ontology=``.
         if schema is not None:
@@ -246,6 +247,9 @@ class IngestionPipeline(LexicalGraphWriter):
         self.graph_store = graph_store
         self.vector_store = vector_store
         self.ontology = ontology or Ontology()
+        # Raise instead of writing a partial extraction. For callers that
+        # replace existing data with what this run writes (``update()``).
+        self.require_complete_extraction = require_complete_extraction
 
     async def run(
         self,
@@ -415,6 +419,16 @@ class IngestionPipeline(LexicalGraphWriter):
             # Step 4: Extract entities & relationships
             ctx.log("Step 4/9: Extracting entities & relationships")
             graph_data = await self.extractor.extract(chunks, self.ontology, ctx)
+            if self.require_complete_extraction and (
+                graph_data.failed_chunks
+                or graph_data.relation_failed_chunks
+                or graph_data.chunks_skipped
+            ):
+                raise ExtractionError(
+                    f"extraction incomplete: {len(graph_data.failed_chunks)} chunk(s) failed, "
+                    f"relations failed for {len(graph_data.relation_failed_chunks)}, "
+                    f"{graph_data.chunks_skipped} skipped"
+                )
 
             # Only the lexical layer (Document and Chunk nodes) is written so
             # far, so the caller can drop it and leave the graph as it was.
