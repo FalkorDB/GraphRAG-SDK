@@ -27,6 +27,7 @@ from graphrag_sdk.mcp.server import (
     TEXT_INGEST_GUIDE,
     bearer_token_guard,
     check_sse_binding,
+    check_sse_tls,
     redact,
 )
 from graphrag_sdk.tools import TOOL_NAMES, ToolError
@@ -508,6 +509,83 @@ class TestCallTool:
         assert server._session_toolkit(Session()) is server.toolkit
 
 
+class TestLimits:
+    """Server-wide limits on tool calls running at once and SSE connections."""
+
+    @pytest.mark.parametrize("name", ["max_connections", "max_concurrent_calls"])
+    @pytest.mark.parametrize("value", [0, -1, True, 2.0, "3"])
+    def test_a_limit_is_a_positive_whole_number(self, name, value):
+        with pytest.raises(ValueError, match=f"{name} must be a positive whole number"):
+            GraphRAGMCPServer(FakeRAG(), **{name: value})
+
+    def test_none_lifts_a_limit(self):
+        GraphRAGMCPServer(FakeRAG(), max_connections=None, max_concurrent_calls=None)
+
+    async def test_a_call_past_the_limit_is_refused_until_one_ends(self, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=2)
+        release = asyncio.Event()
+        run = server.toolkit.call
+
+        async def slow(name: str, arguments: dict[str, Any]) -> Any:
+            await release.wait()
+            return await run(name, arguments)
+
+        server.toolkit.call = slow  # type: ignore[method-assign]
+        answer = {"answer": "No claims."}
+        running = [asyncio.create_task(server.call_tool("check_citations", answer)) for _ in "ab"]
+        while server._calls_running < 2:
+            await asyncio.sleep(0)
+        with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+            text, is_error = await server.call_tool("check_citations", answer)
+        assert is_error and text == (
+            "The server is busy: it is running 2 tool calls, as many as it runs at once. "
+            "Hint: Wait for one of your calls to finish, then try again."
+        )
+        assert "max_concurrent_calls=2" in caplog.text
+        release.set()
+        assert [is_error for _, is_error in await asyncio.gather(*running)] == [False, False]
+        assert (await server.call_tool("check_citations", answer))[1] is False
+        assert server._calls_running == 0
+
+    async def test_a_cancelled_call_keeps_its_place_until_its_thread_ends(self):
+        # A thread cannot be stopped: were the place freed at the cancel, a
+        # client could start and cancel calls to run more work than the limit.
+        import threading
+
+        from graphrag_sdk.tools.toolkit import _in_thread
+
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
+        started, release = threading.Event(), threading.Event()
+
+        def blocking() -> None:
+            started.set()
+            release.wait(5)
+
+        async def call(name: str, arguments: dict[str, Any]) -> Any:
+            await _in_thread(blocking)  # as preview_files and file ingestion do
+
+        server.toolkit.call = call  # type: ignore[method-assign]
+        task = asyncio.create_task(server.call_tool("status", {}))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done() and server._calls_running == 1
+        text, is_error = await server.call_tool("status", {})
+        assert is_error and text.startswith("The server is busy")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert server._calls_running == 0
+
+    async def test_a_failed_call_frees_its_place(self):
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
+        for _ in range(3):
+            text, is_error = await server.call_tool("ingest", {"text": "x"})
+            assert is_error and "internal error" in text
+        assert server._calls_running == 0
+
+
 class TestFitJson:
     def test_small_results_unchanged(self):
         data = {"rows": [1, 2, 3], "hint": None}
@@ -649,6 +727,69 @@ class TestAuth:
         with pytest.raises(ValueError, match="without an auth token"):
             check_sse_binding("0.0.0.0", None)
 
+    def test_sse_tls_rules(self, tmp_path):
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("cert")
+        key.write_text("key")
+        check_sse_tls(None, None)
+        check_sse_tls(str(cert), str(key))
+        check_sse_tls(str(cert), None)  # a certificate file that holds its key
+        with pytest.raises(ValueError, match="without its certificate"):
+            check_sse_tls(None, str(key))
+        with pytest.raises(ValueError, match=r"--ssl-keyfile '.*missing.pem' is not a file"):
+            check_sse_tls(str(cert), str(tmp_path / "missing.pem"))
+
+
+class TestSSETransport:
+    """``_run_sse`` hands uvicorn the TLS files, and warns of plain HTTP off localhost."""
+
+    @pytest.fixture
+    def configs(self, server: GraphRAGMCPServer, monkeypatch) -> list[dict[str, Any]]:
+        import sys
+
+        seen: list[dict[str, Any]] = []
+
+        class Server:
+            def __init__(self, config: Any) -> None:
+                pass
+
+            async def serve(self) -> None:
+                pass
+
+        uvicorn = SimpleNamespace(Config=lambda app, **kw: seen.append(kw), Server=Server)
+        monkeypatch.setitem(sys.modules, "uvicorn", uvicorn)
+        monkeypatch.setattr(server, "_sse_app", lambda *a, **kw: "app")
+        return seen
+
+    @pytest.fixture
+    def tls(self, tmp_path) -> dict[str, str]:
+        (tmp_path / "cert.pem").write_text("cert")
+        (tmp_path / "key.pem").write_text("key")
+        return {
+            "ssl_certfile": str(tmp_path / "cert.pem"),
+            "ssl_keyfile": str(tmp_path / "key.pem"),
+        }
+
+    async def test_plain_http_off_localhost_warns(self, server, configs, caplog):
+        await server._run_sse(None, None, host="0.0.0.0", port=9000)
+        assert configs[0]["ssl_certfile"] is None and configs[0]["ssl_keyfile"] is None
+        assert "plain HTTP on '0.0.0.0'" in caplog.text
+        assert "--ssl-certfile" in caplog.text
+
+    async def test_https_off_localhost_does_not_warn(self, server, configs, tls, caplog):
+        await server._run_sse(None, None, host="0.0.0.0", port=9000, **tls)
+        assert configs == [{"host": "0.0.0.0", "port": 9000, "log_level": "info", **tls}]
+        assert "plain HTTP" not in caplog.text
+
+    async def test_plain_http_on_localhost_does_not_warn(self, server, configs, caplog):
+        await server._run_sse(None, None, host="127.0.0.1", port=9000)
+        assert configs and "plain HTTP" not in caplog.text
+
+    async def test_a_key_without_its_certificate_is_refused(self, server, configs, tls):
+        with pytest.raises(ValueError, match="without its certificate"):
+            await server._run_sse(None, None, host="0.0.0.0", ssl_keyfile=tls["ssl_keyfile"])
+        assert configs == []
+
 
 class TestCLI:
     def test_build_rag_uses_the_right_constructor_arguments(self, monkeypatch):
@@ -771,6 +912,113 @@ class TestCLI:
         cli.main()
         assert seen["read_only"] is expected
 
+    @pytest.mark.parametrize("from_env", [False, True])
+    def test_tls_files_reach_the_sse_server(self, monkeypatch, tmp_path, from_env):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("cert")
+        key.write_text("key")
+        seen: dict[str, Any] = {}
+
+        class FakeServer:
+            def __init__(self, rag: Any, **_: Any) -> None:
+                pass
+
+            async def run(self, transport: str, **kwargs: Any) -> None:
+                seen.update(kwargs, transport=transport)
+
+        class FakeRAG:
+            async def __aenter__(self) -> FakeRAG:
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                pass
+
+        argv = ["--transport", "sse", "--host", "0.0.0.0", "--token", "t"]
+        if from_env:
+            monkeypatch.setenv("GRAPHRAG_MCP_SSL_CERTFILE", str(cert))
+            monkeypatch.setenv("GRAPHRAG_MCP_SSL_KEYFILE", str(key))
+        else:
+            argv += ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)]
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", FakeRAG)
+        monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
+        cli.main()
+        assert seen == {
+            "transport": "sse",
+            "host": "0.0.0.0",
+            "port": 8080,
+            "ssl_certfile": str(cert),
+            "ssl_keyfile": str(key),
+        }
+
+    def test_a_tls_key_without_its_certificate_stops_before_serving(self, monkeypatch, tmp_path):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        (tmp_path / "key.pem").write_text("key")
+        monkeypatch.delenv("GRAPHRAG_MCP_SSL_CERTFILE", raising=False)
+        monkeypatch.setattr(
+            "sys.argv",
+            ["graphrag-mcp", "--transport", "sse", "--ssl-keyfile", str(tmp_path / "key.pem")],
+        )
+        monkeypatch.setattr(cli, "_build_rag", lambda: pytest.fail("built the graph"))
+        with pytest.raises(SystemExit, match="without its certificate"):
+            cli.main()
+
+    @pytest.mark.parametrize(
+        ("env", "argv", "expected"),
+        [
+            ({}, [], {}),
+            (
+                {},
+                ["--max-connections", "5", "--max-concurrent-calls", "0"],
+                {"max_connections": 5, "max_concurrent_calls": None},
+            ),
+            ({"GRAPHRAG_MCP_MAX_CONNECTIONS": "7"}, [], {"max_connections": 7}),
+            (
+                {"GRAPHRAG_MCP_MAX_CONCURRENT_CALLS": "7"},
+                ["--max-concurrent-calls", "3"],
+                {"max_concurrent_calls": 3},
+            ),
+        ],
+    )
+    def test_limits_reach_the_server(self, monkeypatch, env, argv, expected):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        seen: dict[str, Any] = {}
+
+        class FakeServer:
+            def __init__(self, rag: Any, **kwargs: Any) -> None:
+                seen.update(kwargs)
+
+        for name in ("GRAPHRAG_MCP_MAX_CONNECTIONS", "GRAPHRAG_MCP_MAX_CONCURRENT_CALLS"):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", lambda: "RAG")
+        monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
+        monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
+        cli.main()
+        limits = {k: v for k, v in seen.items() if k.startswith("max_c")}
+        assert limits == expected
+
+    @pytest.mark.parametrize(
+        ("env", "argv"),
+        [({"GRAPHRAG_MCP_MAX_CONNECTIONS": "many"}, []), ({}, ["--max-concurrent-calls", "-1"])],
+    )
+    def test_a_bad_limit_stops_before_serving(self, monkeypatch, capsys, env, argv):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", lambda: pytest.fail("built the graph"))
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert "max-con" in capsys.readouterr().err
+
 
 class TestSSESecurity:
     def test_loopback_server_gets_dns_rebinding_protection(self):
@@ -863,6 +1111,43 @@ class TestSSEConnections:
                     assert json.loads(_text(await c.call_tool("status", {})))["n"] == 1
             await asyncio.sleep(0.1)  # let the closed streams' handlers finish
         assert counted.toolkit.ledger.items == []
+        assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
+
+    async def test_connections_past_the_limit_are_answered_503(self, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_connections=2)
+
+        async def stream(base: str) -> tuple[bytes, list[bytes], Any]:
+            host, port = base.removeprefix("http://").split(":")
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(f"GET /sse HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            await writer.drain()
+            status = (await reader.readline()).split()[1]
+            headers = []
+            while (line := await reader.readline()) not in (b"\r\n", b""):
+                headers.append(line.strip().lower())
+            return status, headers, writer
+
+        async def open_count(n: int) -> None:
+            for _ in range(200):
+                if server._open_connections == n:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"{server._open_connections} open, expected {n}")
+
+        async with self.serve(server) as base:
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                first, second, third = [await stream(base) for _ in range(3)]
+            assert [first[0], second[0], third[0]] == [b"200", b"200", b"503"]
+            assert b"retry-after: 5" in third[1]
+            assert "max_connections=2" in caplog.text
+            await open_count(2)
+            first[2].close()
+            await open_count(1)  # a closed connection frees its place
+            fourth = await stream(base)
+            assert fourth[0] == b"200"
+            for _, _, writer in (second, third, fourth):
+                writer.close()
+            await open_count(0)
         assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
 
     async def test_a_rejected_host_is_answered_without_a_traceback(self, server, caplog):
