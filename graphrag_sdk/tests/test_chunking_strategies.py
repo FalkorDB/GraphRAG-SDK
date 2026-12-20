@@ -11,6 +11,7 @@ Strategies under test:
 from __future__ import annotations
 
 import pytest
+import tiktoken
 
 from graphrag_sdk.core.models import LLMResponse
 from graphrag_sdk.core.providers import LLMBatchItem, LLMInterface
@@ -207,6 +208,20 @@ class TestContextualChunking:
         result = await chunker.chunk(SAMPLE_TEXT, ctx)
         for i, chunk in enumerate(result.chunks):
             assert chunk.index == i
+
+    async def test_truncated_reference_does_not_cut_a_character(self, ctx):
+        """A cut that lands inside a character must not leave U+FFFD in the prompt (#472 item 3)."""
+        llm = _ContextualMockLLM()
+        document = "hello " * 40 + "\u6f22 tail"
+        enc = tiktoken.get_encoding("cl100k_base")
+        tokens = enc.encode(document)
+        cut = next(n for n in range(1, len(tokens)) if "\ufffd" in enc.decode(tokens[:n]))
+
+        chunker = ContextualChunking(llm=llm, max_tokens=512, max_document_tokens=cut)
+        await chunker.chunk(document, ctx)
+
+        assert llm.prompts
+        assert "\ufffd" not in llm.prompts[0]
 
     async def test_context_prefix_prepended(self, ctx):
         chunker = ContextualChunking(llm=_ContextualMockLLM(), max_tokens=200, overlap_sentences=1)
