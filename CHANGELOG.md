@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- DBpedia label lookups escape control characters in SPARQL string literals.
 - Coreference no longer rewrites object `her` as a possessive pronoun.
 - **A `.markdown` file is parsed as Markdown, like `.md`**
   ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
