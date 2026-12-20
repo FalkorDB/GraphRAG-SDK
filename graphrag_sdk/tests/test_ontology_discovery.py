@@ -357,7 +357,11 @@ class TestExtractWithRetryTransientErrors:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("headers", "waited"),
-        [({"retry-after": "7"}, 7.0), ({"retry-after-ms": "2500"}, 2.5), ({"retry-after": "0"}, 1.0)],
+        [
+            ({"retry-after": "7"}, 7.0),
+            ({"retry-after-ms": "2500"}, 2.5),
+            ({"retry-after": "0"}, 1.0),
+        ],
     )
     async def test_the_provider_wait_is_honoured(
         self, _no_backoff: list[float], headers: dict[str, str], waited: float
@@ -384,7 +388,11 @@ class TestExtractWithRetryTransientErrors:
         llm = _FlakyLLM([self._rate_limited(headers)], [_valid_doc_summary_json()])
         with pytest.raises(_ProviderError):
             await extract_with_retry(
-                llm, system_prompt="sys", user_prompt="usr", response_model=DocSummary, max_retries=0
+                llm,
+                system_prompt="sys",
+                user_prompt="usr",
+                response_model=DocSummary,
+                max_retries=0,
             )
         assert len(llm.calls) == 1
 
@@ -402,7 +410,11 @@ class TestExtractWithRetryTransientErrors:
         llm = _FlakyLLM([error], [_valid_doc_summary_json()])
         with pytest.raises(RuntimeError):
             await extract_with_retry(
-                llm, system_prompt="sys", user_prompt="usr", response_model=DocSummary, max_retries=0
+                llm,
+                system_prompt="sys",
+                user_prompt="usr",
+                response_model=DocSummary,
+                max_retries=0,
             )
         assert len(llm.calls) == 1
 
@@ -480,7 +492,11 @@ class TestExtractWithRetryTransientErrors:
         llm = _FlakyLLM([_ProviderError(503)], [_valid_doc_summary_json()])
         with caplog.at_level("WARNING", logger="graphrag_sdk.discovery.instructor"):
             await extract_with_retry(
-                llm, system_prompt="sys", user_prompt="usr", response_model=DocSummary, chunk_id=chunk_id
+                llm,
+                system_prompt="sys",
+                user_prompt="usr",
+                response_model=DocSummary,
+                chunk_id=chunk_id,
             )
         (record,) = caplog.records
         message = record.getMessage()
@@ -749,8 +765,12 @@ class TestIsTransientLLMError:
             pytest.skip("ExceptionGroup needs Python 3.11+")
         from graphrag_sdk.core.providers._retry import is_transient_llm_error
 
-        assert is_transient_llm_error(group("fan-out", [ConnectionResetError("a"), _ProviderError(503)]))
-        assert not is_transient_llm_error(group("fan-out", [ConnectionResetError("a"), ValueError("b")]))
+        assert is_transient_llm_error(
+            group("fan-out", [ConnectionResetError("a"), _ProviderError(503)])
+        )
+        assert not is_transient_llm_error(
+            group("fan-out", [ConnectionResetError("a"), ValueError("b")])
+        )
 
         # A member that is a "500" wrapping a missing dependency (as LiteLLM
         # reports one) keeps the group permanent too.
@@ -760,7 +780,9 @@ class TestIsTransientLLMError:
             except ModuleNotFoundError as missing:
                 raise _ProviderError(500) from missing
         except _ProviderError as wrapped:
-            assert not is_transient_llm_error(group("fan-out", [ConnectionResetError("a"), wrapped]))
+            assert not is_transient_llm_error(
+                group("fan-out", [ConnectionResetError("a"), wrapped])
+            )
 
     def test_classifying_does_not_import_openai(self, monkeypatch) -> None:
         """An openai exception cannot exist unless openai is loaded, and a cold
@@ -1155,9 +1177,7 @@ class TestPipelineTemporaryFailures:
         assert len(llm.all_calls) == 3
 
     @pytest.mark.asyncio
-    async def test_a_failing_chunk_cancels_the_calls_still_in_flight(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_a_failing_chunk_cancels_the_calls_still_in_flight(self, tmp_path: Path) -> None:
         """The run fails as soon as one chunk does; the other calls must not
         keep running (and retrying) in the background after that."""
         import asyncio
@@ -1593,6 +1613,42 @@ class TestDBpediaCatalog:
     def test_link_entity_unknown_name_returns_empty(self, catalog) -> None:
         # No entry in the SPARQL fixture → empty bindings → empty list.
         assert catalog.link_entity("Someone Not In KB") == []
+
+    def test_sparql_escape_covers_control_characters(self) -> None:
+        """A short literal may not hold a raw newline, tab or other control character."""
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        assert DBpediaCatalog._sparql_escape("Ada\nLovelace") == "Ada\\nLovelace"
+        assert DBpediaCatalog._sparql_escape("tab\there") == "tab\\there"
+        assert DBpediaCatalog._sparql_escape("bell\x07") == "bell\\u0007"
+        assert DBpediaCatalog._sparql_escape("delete\x7f") == "delete\\u007F"
+        assert (
+            DBpediaCatalog._sparql_escape('a "quote" and a \\ backslash')
+            == 'a \\"quote\\" and a \\\\ backslash'
+        )
+
+    def test_link_entity_query_keeps_a_newline_out_of_the_literal(self, tmp_path) -> None:
+        """A name with a newline still produces a single-line SPARQL query."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        queries: list[str] = []
+        inner = _make_mock_urlopen()
+
+        def capture(url_or_request, *args, **kwargs):
+            url = url_or_request.full_url if hasattr(url_or_request, "full_url") else url_or_request
+            if "/sparql" in url:
+                queries.append(urllib.parse.unquote(url))
+            return inner(url_or_request, *args, **kwargs)
+
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=capture):
+            catalog = DBpediaCatalog(cache_path=tmp_path / "schema_org.json")
+            catalog.link_entity("Ada\nLovelace")
+
+        assert len(queries) == 1
+        assert '"Ada\\nLovelace"@en' in queries[0]
+        assert "\n" not in queries[0]
 
     def test_link_entity_results_are_cached(self, tmp_path) -> None:
         """A second link_entity call for the same name hits the in-memory
