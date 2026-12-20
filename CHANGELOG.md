@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extraction model can't load gets the install hint instead of "internal
   error". An embedding call that times out (`EmbeddingTimeoutError`) gets the
   timeout hint, as an LLM call that times out already did, not the API-key one.
+- Coreference no longer rewrites object `her` as a possessive pronoun.
 - **A `.markdown` file is parsed as Markdown, like `.md`**
   ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
   loaders for ingestion and ontology discovery and the files tool only checked
