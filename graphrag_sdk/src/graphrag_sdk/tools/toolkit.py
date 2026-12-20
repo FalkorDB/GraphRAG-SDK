@@ -490,6 +490,13 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     limit, an unusable answer). Relation extraction failing on every chunk is
     not enough on its own: with an LLM extractor the same model answered the
     entity step. The cause itself is in the server log.
+
+    A document stored incompletely has no content hash, so ingesting it again
+    extracts it in full without ``reextract``. Text is retried with the same
+    input, which takes the same path (in place, or replacing with
+    ``reextract``). A batch of files is retried with only its incomplete
+    files: repeating the whole batch with ``reextract`` would extract the
+    files that completed again and could leave them short in turn.
     """
     stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
     if out.incomplete is not None:
@@ -509,7 +516,17 @@ def _incomplete_hint(out: IngestResult) -> str | None:
         lost.append(f"relation extraction failed for {relations} of {chunks} chunk(s)")
     if embeddings:
         lost.append(f"{embeddings} of {chunks} chunk(s) were not embedded")
-    again = "call ingest again with the same input, which extracts such a document again in full"
+    if out.document_id is not None:
+        again = "call ingest again with the same input, which extracts the document in full"
+    else:
+        incomplete = [d.path for d in out.documents if d.incomplete is not None]
+        files = ", ".join(repr(p) for p in incomplete[:10])
+        if len(incomplete) > 10:
+            files += f" and {len(incomplete) - 10} more"
+        again = (
+            f"call ingest again with only the incomplete file(s) ({files}), which extracts "
+            "them in full; reextract is not needed, and the files that completed need no retry"
+        )
     if not lost:
         hints.append(f"Some graph writes came up short; {again}.")
         return " ".join(hints)

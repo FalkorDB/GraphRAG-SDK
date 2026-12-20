@@ -34,11 +34,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure on some chunks to something passing. Relation extraction failing on
   every chunk is not taken as a setup problem on its own, since with an LLM
   extractor the same model answered the entity step. Calling `ingest` again
-  with the same input extracts the document again in full. The call still
-  succeeds rather than returning an error, since the document's other writes
-  were made. `GraphRAG.ingest()` still returns without raising; its result
-  gains `metadata["chunks_embedded"]`, the chunks this run embedded, beside
-  `chunks_indexed`, which counts the chunks written to the graph.
+  extracts the document again in full; for a batch of files the hint names the
+  incomplete files to retry, so the ones that completed are left alone. The
+  call still succeeds rather than returning an error, since the document's
+  other writes were made. `GraphRAG.ingest()` still returns without raising;
+  its result gains `metadata["chunks_embedded"]`, the chunks this run
+  embedded, beside `chunks_indexed`, which counts the chunks written to the
+  graph.
 
 ## [1.8.0] - 2026-12-16
 

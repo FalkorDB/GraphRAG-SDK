@@ -224,6 +224,11 @@ class TestSomeChunksFail:
         assert by_path["z.txt"].incomplete.not_embedded == 1
         assert result.failed == 0
         assert "1 file(s) were stored incompletely" in (result.hint or "")
+        # Only the incomplete file is retried: repeating the batch would
+        # extract a.txt again too.
+        assert "call ingest again with only the incomplete file(s) ('z.txt')" in result.hint
+        assert "'a.txt'" not in result.hint
+        assert "the same input" not in result.hint
         text = result.to_llm_text()
         assert "1 incomplete" in text and "z.txt: incomplete" in text
 
