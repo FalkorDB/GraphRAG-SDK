@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.
 - **`ingest(files=...)` takes a file path as given**
   ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
   trailing spaces were stripped, so the listed ` report.txt` read its sibling
