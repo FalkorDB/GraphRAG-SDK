@@ -9,12 +9,139 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The default GLiNER entity extractor loads again on a fresh install.**
+  torch 2.16.0 (17 Dec 2026) removed `torch.jit.script`, and gliner holds
+  transformers below 5.23, whose DeBERTa module uses it at import, so
+  `GLiNER.from_pretrained()` raised `ModelLoadError` (`module 'torch.jit' has
+  no attribute 'script'`) and ingestion with the default extractor failed. The
+  SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
+  `"torch<2.16"` to work around it.
+
+## [1.8.0] - 2026-12-16
+
+Security fixes from a review of the SDK: text-to-Cypher runs its query
+read-only, a PDF is limited to 10,000 pages and 50,000,000 characters of
+text, the MCP server can serve HTTPS and limits the tool calls it runs at
+once (16) and its SSE connections (32), and on Windows a file reached through
+a link swapped into `files_root` is refused. Three changes can break a setup
+that worked before: a PDF over either limit is refused,
+`ConnectionConfig.from_url()` decodes percent-encoded credentials, and an MCP
+client that runs more than 16 tool calls at once gets busy errors for the
+extra ones. `update()` no longer loses facts when two chunks of a document
+repeat their text or when extraction is incomplete, a chunker's or document's
+metadata no longer overwrites their own fields, and `ContextualChunking`
+counts tokens with its base chunker's tokenizer.
+
+### Security
+
+- **Text-to-Cypher runs the generated query read-only.** With
+  `enable_cypher=True`, a question could steer the model into a write that
+  passed validation: a comment between a keyword and what follows it
+  (`SET/**/n.name`), or `//` inside a string, hid the write from the text
+  check, and the query ran as an ordinary write, changing or deleting every
+  node it matched. The query now runs with `GRAPH.RO_QUERY`, so FalkorDB
+  refuses any write. The validator also reads strings and comments as
+  FalkorDB does, so it rejects these forms and the model is asked again.
+- **A PDF is limited to 10,000 pages and 50,000,000 characters of text**, in
+  `PdfLoader` and in the toolkit's `ingest(files=...)`. A small PDF whose
+  pages all draw one shared content stream extracts to hundreds of times its
+  size (a 79 KB file to 30 million characters), all of it held in memory
+  before any limit applied; `max_file_bytes` bounds only the file. A PDF over
+  a limit now raises `LoaderError`: the page count is checked before any page
+  is read, and reading stops at the page that passes the text limit.
+  `PdfLoader(max_pages=..., max_chars=...)` sets the limits, and `None` lifts
+  one. **Breaking:** a PDF over either limit, which loaded before, is now
+  refused.
+- **The MCP server can serve HTTPS, and warns when it serves plain HTTP off
+  localhost.** Off localhost the bearer token is the only credential, and
+  the SSE server only spoke plain HTTP, so anyone on the network path could
+  read the token and replay it, with every tool served (the write tools
+  unless `--read-only`). `--ssl-certfile` / `--ssl-keyfile` (or
+  `GRAPHRAG_MCP_SSL_CERTFILE` / `GRAPHRAG_MCP_SSL_KEYFILE`, or `ssl_certfile=`
+  / `ssl_keyfile=` to `run("sse", ...)`) now serve HTTPS. Serving plain HTTP
+  off localhost still works, for a TLS-terminating proxy in front, but logs
+  a warning. A key file without a certificate, or a path that is not a
+  file, stops the server before it starts.
+- **On Windows, a file reached through a junction swapped in while it was
+  opened is refused.** Without `dir_fd`, the toolkit checks a file's path is
+  under `files_root` and then opens it by name, which follows a symlink or
+  junction swapped in between, so a file outside the root could be
+  previewed or ingested, or a hidden one inside it. The open file's own
+  path, from `GetFinalPathNameByHandleW`, must now be the path that was
+  validated, so a file reached through any link is refused. POSIX already
+  opened each folder without following links and is unchanged.
+
+- **The MCP server limits the tool calls it runs at once and its SSE
+  connections.** Every connection and call ran as soon as it came, so one
+  client holding the token, or any local one, could keep the database, the
+  model provider (and its bill) and the server busy for everyone. At most 16
+  tool calls now run at once across all clients; a call past that comes back
+  at once as a "busy" error the agent can retry; a cancelled call keeps its
+  place until the file work it started in worker threads ends, as a thread
+  cannot be stopped. At most 32 SSE connections
+  are served at once; one more is answered `503` with `Retry-After`. Set
+  them with `GraphRAGMCPServer(max_concurrent_calls=..., max_connections=...)`
+  (`None` lifts one), `--max-concurrent-calls` / `--max-connections` or
+  `GRAPHRAG_MCP_MAX_CONCURRENT_CALLS` / `GRAPHRAG_MCP_MAX_CONNECTIONS` (`0`
+  lifts one). A client that ran more calls at once than that now gets busy
+  errors for the extra ones.
+
+### Fixed
+
+- **Text-to-Cypher keeps a generated query's string values and `path`
+  properties.** The fixes applied before a generated query runs also
+  rewrote text inside strings: `'shortestPath(x)'` was searched for as
+  `'(x)'`, and `'path = joy'` as `'joy'`. A property named `path` lost its
+  name (`d.path = 'a.md'` became `d.'a.md'`, which fails), and a `LIMIT` in
+  a string or comment kept the default `LIMIT 25` from being added. Strings,
+  backticked names and comments are now kept as written. A query ending in
+  `;` and a comment (`RETURN n; // done`) got `LIMIT 25` after the `;`, a
+  second statement that fails; the `;` is now dropped first.
+- **`update()` no longer drops entities or relationships when two chunks of a
+  document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
+  The chunk cache rebuilt both from one of them, so what only the other had
+  extracted was lost. Such chunks are now extracted again.
+- **`update()` keeps the previous version when extraction is incomplete.** A
+  failed or skipped chunk used to be reported while the update still cut over,
+  deleting facts only the old chunks held. It now raises `ExtractionError`
+  before writing any entity or relationship.
+- **Chunker metadata no longer overwrites a Chunk's own fields**
+  ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
+  chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
+  stored passage, position or node id. The chunk's values are now kept.
+  The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
+  no longer replace the Document's own values.
 - **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
   overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
   of accepting it and silently dropping text between chunks.
 - **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
   configured encoding** instead of a bare `UnicodeDecodeError`, matching
   `TextLoader`.
+- **`ContextualChunking` counts tokens with its base chunker's tokenizer**
+  ([#445](https://github.com/FalkorDB/GraphRAG-SDK/issues/445)). With a
+  custom `base_chunker`, the `max_document_tokens` cut and the `token_count`
+  metadata always used `cl100k_base`, so a chunker on another encoding
+  (`SentenceTokenCapChunking(encoding_name="o200k_base")`) was measured in
+  the wrong tokens. The base chunker's `encoding_name` is now used, with
+  `cl100k_base` for a chunker that has none, and an `encoding_name` given
+  next to `base_chunker` is accepted as an override instead of refused.
+- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
+  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
+  password with a reserved character has to be percent-encoded in a URL, and
+  it was passed on still encoded:
+  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
+  user `user%40example.com` and the password `p%3Ass`, not the credentials
+  the URL stands for. Both are now decoded once, as redis-py's own
+  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
+  A `+` stays a `+`, and a `%` that does not start an escape is kept.
+  **Breaking:** a user or password that holds a literal `%` followed by two
+  hex digits must now be written with `%25` in the URL, or passed as the
+  `username` or `password` keyword argument, which is never decoded.
+
+## [1.7.1] - 2026-12-02
+
+### Fixed
+
 - **One edge whose embedding is not a vector no longer empties the relation
   walk** ([#413](https://github.com/FalkorDB/GraphRAG-SDK/issues/413),
   regression in 1.7.0). Since 1.7.0 the walk ranks edges by their embedding's
@@ -64,23 +191,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consume text after a `\r`. The mask now stops at either `\r` or `\n`,
   including when a backslash precedes the line break. A quoted value that
   closes is still masked whole, across a `\r` inside it.
-- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
-  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
-  password with a reserved character has to be percent-encoded in a URL, and
-  it was passed on still encoded:
-  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
-  user `user%40example.com` and the password `p%3Ass`, not the credentials
-  the URL stands for. Both are now decoded once, as redis-py's own
-  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
-  A `+` stays a `+`, and a `%` that does not start an escape is kept.
-  **Breaking:** a user or password that holds a literal `%` followed by two
-  hex digits must now be written with `%25` in the URL, or passed as the
-  `username` or `password` keyword argument, which is never decoded.
-
-## [1.7.1] - 2026-11-24
-
-### Fixed
-
+- **Dedup keeps both edges' text when a merge collapses two relationships**
+  ([#371](https://github.com/FalkorDB/GraphRAG-SDK/issues/371)). When two
+  merged entities each had a `RELATES` edge of the same type to the same
+  entity, the edges became one and the duplicate's `description` and `fact`
+  replaced the survivor's, so one side's evidence was lost, from relationship
+  search too (an edge's embedding is built from its `fact`). The collapsed
+  edge now keeps both descriptions, each once, joined with ` | `, and its
+  `fact` is rebuilt from them; `finalize()` embeds it again when it changed.
 - **The SDK imports on Python 3.10 under macOS 27.** scipy 1.15 is the last
   series for Python 3.10, and its macOS wheels include gfortran-built modules
   (PROPACK, three ODE solvers and COBYLA) that the macOS 27 loader refuses: "section
