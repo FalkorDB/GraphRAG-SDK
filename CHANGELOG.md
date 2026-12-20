@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`CsvRecordLoader.load_records()` no longer blocks the event loop**
+  ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
+  reads and checks the whole file now runs in a thread, as the text, Markdown
+  and PDF loaders already do, so other coroutines keep running meanwhile.
 - The cosine reranker rejects a negative `top_k` instead of silently slicing results.
 - Graph statistics count a node once under each label it carries.
 - DBpedia label lookups escape control characters in SPARQL string literals.
