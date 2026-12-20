@@ -2326,7 +2326,7 @@ class TestGraphRAGUpdate:
         )
         store = graphrag._graph_store
 
-        with pytest.raises(ExtractionError, match="extraction was incomplete"):
+        with pytest.raises(ExtractionError, match="extraction incomplete"):
             await graphrag.update(text=text, document_id="my-doc", extractor=extractor)
 
         # No entity or RELATES edge was written, and nothing of the live document

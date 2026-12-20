@@ -4791,7 +4791,6 @@ class GraphRAG:
                 text=loaded_text if text is not None else None,
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
-                reject_incomplete_extraction=True,
             )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
@@ -4808,7 +4807,6 @@ class GraphRAG:
             raise
 
         result_metadata = dict(pipeline_result.metadata)
-
         if cache_wrapper is not None:
             result_metadata["cache_stats"] = {
                 "cached_chunks": cache_wrapper.cached_chunk_count,

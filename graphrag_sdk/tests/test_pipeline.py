@@ -477,7 +477,7 @@ class TestExtractionReportReachesCaller:
         assert len(set(report["failed_chunks"])) == 3
         assert report["extraction_failed"] is True
 
-    async def test_reject_incomplete_extraction_writes_no_graph_data(
+    async def test_require_complete_extraction_writes_no_graph_data(
         self, ctx, mock_graph_store, mock_vector_store
     ):
         """Failed chunks reject the run right after extraction, so no entity or
@@ -486,8 +486,9 @@ class TestExtractionReportReachesCaller:
         from graphrag_sdk.core.exceptions import ExtractionError
 
         pipeline = self._pipeline(self._ReportingExtractor(), mock_graph_store, mock_vector_store)
-        with pytest.raises(ExtractionError, match="1 chunk\\(s\\) \\(entities\\)"):
-            await pipeline.run("doc.txt", ctx, reject_incomplete_extraction=True)
+        pipeline.require_complete_extraction = True
+        with pytest.raises(ExtractionError, match="extraction incomplete: 1 chunk\\(s\\) failed"):
+            await pipeline.run("doc.txt", ctx)
         written_labels = {
             n.label for call in mock_graph_store.upsert_nodes.await_args_list for n in call.args[0]
         }
@@ -500,7 +501,7 @@ class TestExtractionReportReachesCaller:
         assert written_types <= {"PART_OF", "NEXT_CHUNK"}
         mock_vector_store.index_chunks.assert_not_awaited()
 
-    async def test_reject_incomplete_extraction_passes_a_complete_run(
+    async def test_require_complete_extraction_passes_a_complete_run(
         self, ctx, mock_graph_store, mock_vector_store
     ):
         class _Clean(ExtractionStrategy):
@@ -511,7 +512,8 @@ class TestExtractionReportReachesCaller:
                 )
 
         pipeline = self._pipeline(_Clean(), mock_graph_store, mock_vector_store)
-        result = await pipeline.run("doc.txt", ctx, reject_incomplete_extraction=True)
+        pipeline.require_complete_extraction = True
+        result = await pipeline.run("doc.txt", ctx)
         assert result.nodes_created == 1
         written_labels = {
             n.label for call in mock_graph_store.upsert_nodes.await_args_list for n in call.args[0]

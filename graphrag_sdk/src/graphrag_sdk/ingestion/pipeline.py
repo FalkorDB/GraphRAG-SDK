@@ -259,7 +259,6 @@ class IngestionPipeline(LexicalGraphWriter):
         text: str | None = None,
         loaded_document: DocumentOutput | None = None,
         document_info: DocumentInfo | None = None,
-        reject_incomplete_extraction: bool = False,
     ) -> IngestionResult:
         """Execute the full ingestion pipeline.
 
@@ -276,10 +275,6 @@ class IngestionPipeline(LexicalGraphWriter):
             loaded_document: Optional pre-loaded document, including structural
                 elements. Mutually exclusive with ``text``.
             document_info: Optional pre-built document metadata.
-            reject_incomplete_extraction: Raise ``ExtractionError`` right
-                after extraction if any chunk failed its entity or relationship
-                step, before any entity or relationship is written. The default
-                keeps the partial result and withholds the content hash instead.
 
         Returns:
             IngestionResult with statistics about the pipeline run.
@@ -428,17 +423,6 @@ class IngestionPipeline(LexicalGraphWriter):
                     f"extraction incomplete: {len(graph_data.failed_chunks)} chunk(s) failed, "
                     f"relations failed for {len(graph_data.relation_failed_chunks)}, "
                     f"{graph_data.chunks_skipped} skipped"
-                )
-
-            # Only the lexical layer (Document and Chunk nodes) is written so
-            # far, so the caller can drop it and leave the graph as it was.
-            if reject_incomplete_extraction and (
-                graph_data.failed_chunks or graph_data.relation_failed_chunks
-            ):
-                raise ExtractionError(
-                    f"extraction was incomplete for {len(graph_data.failed_chunks)} chunk(s) "
-                    f"(entities) and {len(graph_data.relation_failed_chunks)} chunk(s) "
-                    "(relationships); no entities or relationships were written"
                 )
 
             # Step 4b: Quality filter — remove empty-ID and invalid nodes
