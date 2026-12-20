@@ -2047,7 +2047,12 @@ class GraphRAG:
                 )
                 filled += 1
             if new_edges:
-                await self._graph_store.upsert_relationships(new_edges)
+                written = await self._graph_store.upsert_relationships(new_edges)
+                if _reported_short(written, len(new_edges)):
+                    raise DatabaseError(
+                        f"backfill wrote {written} of {len(new_edges)} {rel_label} edges "
+                        f"for chunk {ctx.chunk_id}"
+                    )
             return BackfillMergeStats(values_filled=filled, values_skipped=skipped)
 
         executor = BackfillExecutor(self.llm, self._graph_store, concurrency=concurrency)
@@ -4401,7 +4406,8 @@ class GraphRAG:
                 chunks pay for extraction, and so does an unchanged
                 chunk whose mention edges an earlier SDK version wrote:
                 those never recorded what the chunk said, so it is
-                extracted again. Cache effectiveness is
+                extracted again, as is text that more than one stored
+                chunk of this document holds. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
                 (``cached_chunks`` / ``extracted_chunks``). Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
@@ -4448,6 +4454,8 @@ class GraphRAG:
             ValueError: Invalid argument combination, or the resolved id
                 refers to text-mode without an explicit ``document_id``.
             DocumentNotFoundError: Id unknown and ``if_missing="error"``.
+            ExtractionError: A chunk failed extraction (entities or
+                relations) or was skipped. The previous version stays live.
         """
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
         if source is None and text is None:
@@ -4742,6 +4750,8 @@ class GraphRAG:
             graph_store=self._graph_store,
             vector_store=self._vector_store,
             ontology=self._global_ontology,
+            # The cutover deletes the old chunks and their facts.
+            require_complete_extraction=True,
         )
 
         try:
@@ -5775,15 +5785,15 @@ class GraphRAG:
         text = re.sub(
             r"^(?:According to|Based on|From) (?:the )?(?:provided |given )?"
             r"(?:context|passages?|texts?|narratives?|information|sources?"
-            r"|documents?|retrieved)[,.]?\s*",
+            r"|documents?|retrieved)\b(?:[,.:]\s*|\s+|$)",
             "",
             text,
             count=1,
             flags=re.IGNORECASE,
         )
         # Remove inline source citations: (Source: ...) or [Source: ...]
-        text = re.sub(r"\s*\(Source:?\s*[^)]*\)", "", text)
-        text = re.sub(r"\s*\[Source:?\s*[^\]]*\]", "", text)
+        text = re.sub(r"\s*\(Sources?(?:(?::|\s+)[^)]*)?\)", "", text)
+        text = re.sub(r"\s*\[Sources?(?:(?::|\s+)[^\]]*)?\]", "", text)
         return text.strip()
 
     # ── Post-ingestion Operations ────────────────────────────────
