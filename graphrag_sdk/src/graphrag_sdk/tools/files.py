@@ -2,8 +2,8 @@
 # The ingestion tools read only files below one root the server operator
 # chose. Paths from the agent are relative; absolute paths, ".." and symlinks
 # that leave the root are refused, and hidden files and folders are skipped.
-# That a file is read from under the root even if the folder changes during
-# the read is guaranteed on POSIX only (see open_confined).
+# A file is read from under the root even if the folder changes during the
+# read (see open_confined).
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from typing import BinaryIO
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.ingestion_planner import match_path
+from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
 from graphrag_sdk.tools.errors import ToolError
 
 #: File types the ingestion tools read (tables have their own path).
@@ -83,8 +84,9 @@ def resolve_root_with_id(root: str | os.PathLike[str]) -> tuple[Path, tuple[int,
 
 def _check_relative(entry: str) -> str:
     """``entry`` as a forward-slash relative path or glob, or a ToolError."""
-    text = entry.strip().replace("\\", "/")
-    if not text:
+    # Surrounding spaces are part of a file name: " a.md" and "a.md" differ.
+    text = entry.replace("\\", "/")
+    if not text.strip():
         raise ToolError("An empty path was given.", hint="Pass paths relative to the files root.")
     pure = PurePosixPath(text)
     if pure.is_absolute() or (len(text) > 1 and text[1] == ":") or ".." in pure.parts:
@@ -386,15 +388,18 @@ def open_confined(
     cannot block) within ``max_bytes``. The caller reads that same open file.
     ``rel`` must be canonical (see :func:`canonical_file`).
 
-    Without ``dir_fd`` support (Windows) the path is resolved, checked to be
-    under the root and then reopened by name, so a symlink or junction
-    swapped in between the check and the open is followed: there, the
-    guarantee that nothing outside the root is read does not hold against a
-    folder changed during the read. Blocking: call it from a worker thread.
+    Without ``dir_fd`` support (Windows) the path is checked to be under the
+    root and opened by name, which follows a symlink or junction swapped in
+    since ``rel`` was validated. So the open file's own path, as the system
+    names it now (:func:`_opened_path`), must then be ``root / rel`` itself:
+    a file reached through any link is refused, even one to a file under the
+    root (a hidden one, say), just as ``O_NOFOLLOW`` refuses it on POSIX.
+    Blocking: call it from a worker thread.
     """
     pure = PurePosixPath(rel)
     if pure.is_absolute() or not pure.parts or ".." in pure.parts:
         raise _gone(rel)
+    by_name: Path | None = None  # the path opened by name, without dir_fd
     try:
         if _FD_WALK:
             folder = _open_root(root, root_id)
@@ -406,14 +411,16 @@ def open_confined(
                 fd = os.open(pure.parts[-1], os.O_RDONLY | _NOFOLLOW | _NONBLOCK, dir_fd=folder)
             finally:
                 os.close(folder)
-        else:  # no dir_fd (Windows): check the resolved path, then open it
-            real = (root / rel).resolve()
-            if not _inside(root, real):
+        else:  # no dir_fd (Windows): check the path, open it, then check the file
+            by_name = root / rel
+            if not _inside(root, by_name):
                 raise _gone(rel)
-            fd = os.open(real, os.O_RDONLY | _BINARY | _NONBLOCK)
+            fd = os.open(by_name, os.O_RDONLY | _BINARY | _NONBLOCK)
     except OSError as exc:
         raise _open_failed(rel, exc) from None
     try:
+        if by_name is not None and not _opened_as(fd, by_name):
+            raise _gone(rel)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise _gone(rel)
@@ -423,6 +430,53 @@ def open_confined(
     except BaseException:
         os.close(fd)
         raise
+
+
+def _opened_as(fd: int, checked: Path) -> bool:
+    """Whether the open file ``fd`` is the file at ``checked`` by its own path
+    now. Fails closed when the path cannot be read; ``True`` where the system
+    gives no path (a platform without ``dir_fd`` other than Windows)."""
+    try:
+        opened = _opened_path(fd)
+    except OSError:
+        return False
+    return opened is None or opened == Path(_strip_extended_prefix(str(checked)))
+
+
+def _opened_path(fd: int) -> Path | None:  # pragma: no cover - Windows only
+    """The path of the open file ``fd`` as Windows names it now (junctions and
+    symlinks resolved, case as stored), from ``GetFinalPathNameByHandleW``,
+    as ``Path.resolve`` spells it; ``None`` on any other system."""
+    if os.name != "nt":
+        return None
+    import ctypes.wintypes
+    import msvcrt
+
+    win = ctypes.wintypes
+    final_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+    final_path.argtypes = (win.HANDLE, win.LPWSTR, win.DWORD, win.DWORD)
+    final_path.restype = win.DWORD
+    handle = msvcrt.get_osfhandle(fd)
+    size = 512
+    while True:
+        buf = ctypes.create_unicode_buffer(size)
+        # FILE_NAME_NORMALIZED | VOLUME_NAME_DOS (0), as Path.resolve asks.
+        length = final_path(handle, buf, size, 0)
+        if not length:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if length < size:
+            return Path(_strip_extended_prefix(buf.value))
+        size = length  # too small: the size needed, the closing null included
+
+
+def _strip_extended_prefix(path: str) -> str:
+    r"""``path`` without Windows' extended-length prefix: ``\\?\C:\x`` as
+    ``C:\x``, ``\\?\UNC\server\share`` as ``\\server\share``."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\" + path[7:]
+    if path.startswith("\\\\?\\"):
+        return path[4:]
+    return path
 
 
 def _too_large(rel: str, size: int, max_bytes: int) -> ToolError:
@@ -487,6 +541,8 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
 
 
 def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
+    """``data`` parsed as a PDF, within :class:`PdfLoader`'s default page and
+    text limits (:func:`read_pdf_pages`)."""
     try:
         import fitz  # PyMuPDF
     except ImportError:
@@ -494,9 +550,9 @@ def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
     try:
         if fitz is not None:
             with fitz.open(stream=data, filetype="pdf") as doc:
-                pages = [page.get_text(sort=True) for page in doc]
                 count, backend = len(doc), "pymupdf"
-            pages = [t for t in pages if t and t.strip()]
+                pages = read_pdf_pages(doc, count, lambda p: p.get_text(sort=True), name=rel)
+            pages = [t for t in pages if t.strip()]
         else:
             try:
                 from pypdf import PdfReader
@@ -507,9 +563,10 @@ def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
                     "  pip install graphrag-sdk[pdf-fast]  # PyMuPDF, AGPL-3.0"
                 ) from None
             reader = PdfReader(io.BytesIO(data))
-            pages = [t for t in (page.extract_text() for page in reader.pages) if t]
             count, backend = len(reader.pages), "pypdf"
-    except ImportError:
+            texts = read_pdf_pages(reader.pages, count, lambda p: p.extract_text(), name=rel)
+            pages = [t for t in texts if t]
+    except (ImportError, LoaderError):
         raise
     except Exception as exc:
         raise LoaderError(f"Failed to read PDF {rel!r}: {exc}") from exc
