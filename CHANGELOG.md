@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Grounded discovery skips the relation lookup when no entity type is detected.
 - **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
   ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
   A negative size made batch embedding return `[]` without calling the

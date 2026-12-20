@@ -1968,6 +1968,33 @@ class TestDiscoverGrounded:
         assert "Person" in labels
 
     @pytest.mark.asyncio
+    async def test_no_mentions_returns_empty_ontology_without_a_relation_lookup(
+        self, tmp_path: Path, tiny_catalog
+    ) -> None:
+        """A corpus with no mentions yields the empty ontology instead of
+        asking the catalog for relations the filter would drop anyway."""
+        from graphrag_sdk.discovery.pipeline import discover_grounded
+
+        def _unreachable(names):
+            raise AssertionError("relations_among must not be called")
+
+        tiny_catalog.relations_among = _unreachable
+        src = tmp_path / "doc.txt"
+        src.write_text("nothing to link here")
+        extractor = self._FakeExtractor([[]])
+        ontology = await discover_grounded(
+            str(src),
+            catalog=tiny_catalog,
+            entity_extractor=extractor,
+            sample_chunks_per_doc=1,
+            concurrency=1,
+            chunker=FixedChunker(["nothing to link here"]),
+            seed=42,
+        )
+        assert ontology.entities == []
+        assert ontology.relations == []
+
+    @pytest.mark.asyncio
     async def test_from_sources_dispatches_to_grounded(self, tmp_path: Path, tiny_catalog) -> None:
         """Public API: from_sources(method='grounded') routes to grounded path."""
         src = tmp_path / "doc.txt"
