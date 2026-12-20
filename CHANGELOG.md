@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed" while FalkorDB is down, gets the advice of the outage or timeout it
   was raised from ("check that FalkorDB is running"), not "retry once"; one
   raised from the server's own reply is still a rejected query.
+- **An uppercase planner correction now wins over the draft before it**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
+  `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
+  `sentence`, because the object was chosen before its values were lowercased.
 - **`CsvRecordLoader.load_records()` no longer blocks the event loop**
   ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
   reads and checks the whole file now runs in a thread, as the text, Markdown
