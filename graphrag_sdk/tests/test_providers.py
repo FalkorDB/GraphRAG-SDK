@@ -971,6 +971,11 @@ class TestOpenRouterLearnsRejectedParams:
 
 
 class TestLiteLLMEmbedder:
+    @pytest.mark.parametrize("bad", [0, -1])
+    def test_rejects_non_positive_batch_size(self, bad):
+        with pytest.raises(ValueError, match="batch_size"):
+            LiteLLMEmbedder(model="text-embedding-ada-002", batch_size=bad)
+
     def test_embed_query(self):
         vec = [0.1, 0.2, 0.3]
         mock_litellm = MagicMock()
@@ -1158,6 +1163,11 @@ class TestOpenRouterLLM:
 
 
 class TestOpenRouterEmbedder:
+    @pytest.mark.parametrize("bad", [0, -1])
+    def test_rejects_non_positive_batch_size(self, bad):
+        with pytest.raises(ValueError, match="batch_size"):
+            OpenRouterEmbedder(model="openai/text-embedding-ada-002", api_key="k", batch_size=bad)
+
     def test_embed_query(self):
         vec = [0.1, 0.2, 0.3]
         mock_openai = MagicMock()
