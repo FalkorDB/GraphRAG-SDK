@@ -968,16 +968,16 @@ async def _run_generated_query(graph_store: Any, cypher: str) -> Any:
     """Run a generated query read-only, within :func:`_generated_query_timeout`.
 
     A server whose ``TIMEOUT_MAX`` is below that refuses the query. When the
-    connection sets no timeout of its own, the cap is all that was sent, so
-    the query runs again without one: ``TIMEOUT_MAX`` then bounds it, and it
-    is shorter than the cap.
+    connection sets no timeout of its own (``None`` or ``0``), the cap is all
+    that was sent, so the query runs again as the connection's own queries
+    do: ``TIMEOUT_MAX`` then bounds it, and it is shorter than the cap.
     """
     try:
         return await graph_store.query_raw(
             cypher, read_only=True, timeout=_generated_query_timeout(graph_store)
         )
     except Exception as exc:
-        if _OVER_TIMEOUT_MAX not in str(exc) or _connection_timeout(graph_store) is not None:
+        if _OVER_TIMEOUT_MAX not in str(exc) or _connection_timeout(graph_store):
             raise
     return await graph_store.query_raw(cypher, read_only=True)
 

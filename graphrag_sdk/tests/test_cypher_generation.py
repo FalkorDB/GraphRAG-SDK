@@ -1021,10 +1021,11 @@ class TestGeneratedQueryTimeout:
         config = SimpleNamespace(query_timeout_ms=own)
         return SimpleNamespace(query_raw=query_raw, _conn=SimpleNamespace(config=config)), calls
 
-    async def test_with_no_timeout_of_its_own_the_query_runs_under_the_server_max(self):
+    @pytest.mark.parametrize("own", [None, 0])  # 0 sets no timeout, as for its own queries
+    async def test_with_no_timeout_of_its_own_the_query_runs_under_the_server_max(self, own):
         from graphrag_sdk.retrieval.strategies.cypher_generation import _run_generated_query
 
-        store, calls = self.store(own=None, server_max=5_000)
+        store, calls = self.store(own=own, server_max=5_000)
         assert (await _run_generated_query(store, "RETURN 1")).result_set == [[1]]
         assert calls == [(True, 10_000), (True, None)]  # no TIMEOUT: TIMEOUT_MAX bounds it
 
