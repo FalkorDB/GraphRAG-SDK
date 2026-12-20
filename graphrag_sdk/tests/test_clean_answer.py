@@ -24,6 +24,7 @@ def test_clean_answer_preserves_ordinary_text(text: str) -> None:
     ("raw", "expected"),
     [
         ("Answer: Alice works at Acme Corp.", "Alice works at Acme Corp."),
+        ("Based on the context: Alice works at Acme Corp.", "Alice works at Acme Corp."),
         (
             "Based on the document, Alice works at Acme Corp.",
             "Alice works at Acme Corp.",

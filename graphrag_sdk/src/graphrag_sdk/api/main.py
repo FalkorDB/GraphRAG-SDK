@@ -5780,7 +5780,7 @@ class GraphRAG:
         text = re.sub(
             r"^(?:According to|Based on|From) (?:the )?(?:provided |given )?"
             r"(?:context|passages?|texts?|narratives?|information|sources?"
-            r"|documents?|retrieved)\b(?:[,.]\s*|\s+|$)",
+            r"|documents?|retrieved)\b(?:[,.:]\s*|\s+|$)",
             "",
             text,
             count=1,
