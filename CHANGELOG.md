@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Coreference no longer rewrites object `her` as a possessive pronoun.
+- **A `.markdown` file is parsed as Markdown, like `.md`**
+  ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
+  loaders for ingestion and ontology discovery and the files tool only checked
+  `.md`, so a `.markdown` file was read as plain text with no headers or
+  sections. As with `.md`, loading a `.markdown` file now needs the optional
+  `markdown-it-py` parser (`pip install graphrag-sdk[markdown]`); without it,
+  the load fails instead of falling back to plain text.
 - **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.
 - **`ingest(files=...)` takes a file path as given**
   ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
