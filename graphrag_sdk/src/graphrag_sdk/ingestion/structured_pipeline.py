@@ -1037,7 +1037,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         blank: dict[tuple[str, str], list[str]] = {}
         for node in nodes:
             for prop, value in node.properties.items():
-                if value is None:
+                if value is None or (
+                    isinstance(value, list)
+                    and not any(isinstance(item, str | int | float | bool) for item in value)
+                ):
                     blank.setdefault((node.label, prop), []).append(node.id)
         removed = 0
         for (label, prop), ids in blank.items():
