@@ -53,8 +53,10 @@ Extracts text from PDF files. Requires `pip install graphrag-sdk[pdf]` (pypdf), 
 ```python
 from graphrag_sdk.ingestion.loaders.pdf_loader import PdfLoader
 
-loader = PdfLoader()
+loader = PdfLoader()  # max_pages=10_000, max_chars=50_000_000
 ```
+
+A PDF of more than `max_pages` pages is refused with `LoaderError` before any page is read. Every character of text a page yields counts toward `max_chars`, and reading stops with `LoaderError` at the page that passes it, so the text of a small file that expands to far more (many pages drawing one shared content stream) cannot pile up. This bounds the text kept, not the memory to extract one page: a page's text is read whole before it is counted. `None` lifts either limit.
 
 ### Built-in: MarkdownLoader
 
