@@ -579,6 +579,36 @@ class TestWrappedErrors:
     def test_the_cause_decides_when_it_says_what_went_wrong(self, outer, cause, expected):
         assert expected in describe_error("retrieve", self._raised_from(outer, cause))
 
+    @staticmethod
+    def _redis_error(name: str, base: type = Exception) -> Exception:
+        return type(name, (base,), {"__module__": "redis.exceptions"})("detail")
+
+    def test_a_query_failure_raised_from_an_outage_says_the_database_is_down(self):
+        """``GraphStore`` wraps any failed upsert as "Node upsert failed",
+        an outage too, so the advice comes from what it was raised from."""
+        redis_down = self._redis_error("ConnectionError")
+        unavailable = self._raised_from(DatabaseUnavailableError("3 attempts"), redis_down)
+        upsert = self._raised_from(DatabaseError("Node upsert failed"), unavailable)
+        wrapped = self._raised_from(IngestionError("Pipeline failed"), upsert)
+        for exc in (upsert, wrapped):
+            text = describe_error("ingest", exc)
+            assert "could not be reached (DatabaseUnavailableError)" in text
+            assert "Retry once" not in text
+        direct = self._raised_from(DatabaseError("FalkorDB query failed"), redis_down)
+        assert "could not be reached (ConnectionError)" in describe_error("ingest", direct)
+        slow = self._raised_from(DatabaseError("Node upsert failed"), TimeoutError())
+        assert "ran out of time (TimeoutError)" in describe_error("ingest", slow)
+
+    def test_a_query_the_server_rejected_is_not_reported_as_an_outage(self):
+        rejected = self._raised_from(
+            DatabaseError("FalkorDB query failed"), self._redis_error("ResponseError")
+        )
+        upsert = self._raised_from(DatabaseError("Node upsert failed"), rejected)
+        for exc in (rejected, upsert):
+            text = describe_error("ingest", exc)
+            assert "rejected a query (DatabaseError)" in text
+            assert "could not be reached" not in text
+
     def test_a_cause_two_wraps_deep_is_found(self):
         middle = self._raised_from(LLMError("x"), self._provider_error())
         outer = self._raised_from(RetrieverError("x"), self._raised_from(ValueError("x"), middle))

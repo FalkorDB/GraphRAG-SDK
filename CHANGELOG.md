@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extraction model can't load gets the install hint instead of "internal
   error". An embedding call that times out (`EmbeddingTimeoutError`) gets the
   timeout hint, as an LLM call that times out already did, not the API-key one.
+  A `DatabaseError` that only says a query failed, such as "Node upsert
+  failed" while FalkorDB is down, gets the advice of the outage or timeout it
+  was raised from ("check that FalkorDB is running"), not "retry once"; one
+  raised from the server's own reply is still a rejected query.
 - **`CsvRecordLoader.load_records()` no longer blocks the event loop**
   ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
   reads and checks the whole file now runs in a thread, as the text, Markdown

@@ -454,6 +454,21 @@ def _cause_advice(name: str, exc: BaseException) -> tuple[str, str] | None:
     return None
 
 
+def _says_only_a_query_failed(exc: BaseException) -> bool:
+    """A ``DatabaseError`` that is not about reaching the database: it says a
+    query failed, and what it was raised from may say why."""
+    return isinstance(exc, DatabaseError) and not isinstance(exc, DatabaseUnavailableError)
+
+
+def _server_reply(exc: BaseException) -> bool:
+    """A redis or falkordb error that is the server's answer to a query, not a
+    lost connection or a socket timeout."""
+    root = (type(exc).__module__ or "").split(".")[0]
+    return root in _DATABASE_MODULES and not any(
+        cls.__name__ in ("ConnectionError", "TimeoutError") for cls in type(exc).__mro__
+    )
+
+
 def describe_error(name: str, exc: BaseException) -> str:
     """A tool-error message with a next step for an unexpected exception.
 
@@ -465,11 +480,23 @@ def describe_error(name: str, exc: BaseException) -> str:
     no such cause get theirs. The exception's own message is never included
     (a provider's error can quote an API key); the server log has it.
     """
+    query_failed: tuple[str, str] | None = None
     for link in _raised_from(exc):
         advice = _cause_advice(name, link)
-        if advice is not None:
-            message, hint = advice
-            return f"{message} Hint: {hint}"
+        # Under a DatabaseError, the server's own reply is the rejection that
+        # error already reports, not a sign the database is down.
+        if advice is None or (query_failed is not None and _server_reply(link)):
+            continue
+        if _says_only_a_query_failed(link):
+            # A wrapper such as "Node upsert failed" can be raised from an
+            # outage or a timeout: that cause, if any, says what to do.
+            query_failed = query_failed or advice
+            continue
+        message, hint = advice
+        return f"{message} Hint: {hint}"
+    if query_failed is not None:
+        message, hint = query_failed
+        return f"{message} Hint: {hint}"
     kind = type(exc).__name__
     if isinstance(exc, RetrieverError):
         message = f"{name} failed during retrieval ({kind})."
