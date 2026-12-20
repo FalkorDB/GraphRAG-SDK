@@ -932,6 +932,22 @@ class TestMarkdownLimits:
         many = "| a | b |\n|---|---|\n| 1 | 2 |\n" + "# h\n" * 30_000
         assert len(self.parse(many)) == 30_001
 
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            "| a | b |\n|---|---|\n",
+            "a | b\n--- | :-:\n",
+            "|a|b|c\n| :-- |---:|  ---  |\n",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |\n",
+        ],
+    )
+    def test_a_tables_tokens_are_counted_as_the_parser_makes_them(self, rows):
+        from markdown_it import MarkdownIt
+
+        made = len(MarkdownIt("commonmark").enable("table").disable("inline").parse(rows))
+        assert [e.type for e in self.parse(rows, max_tokens=made)] == ["table"]
+        assert self.parse(rows, max_tokens=made - 1) == []
+
     def test_rejected_table_candidates_are_read_once(self):
         # Each "| x | y" + "---" pair looks like a table to a scan but is a
         # heading to the parser: rescanning the rest of the file at each one

@@ -43,6 +43,8 @@ class _OverBudget(Exception):
 
 #: Line endings as the parser reads them: ``\r\n`` and a bare ``\r`` end a line.
 _LINE_ENDINGS = re.compile(r"\r\n?")
+#: A run of text between pipes: a table cell when it is not only spaces.
+_CELL = re.compile(r"[^|]+")
 #: The other rules' checks for whether a block ends, which run between its
 #: lines and items: an item with nothing in it starts no block, so a list of
 #: empty items reaches the budget rule only here.
@@ -92,7 +94,8 @@ def _bounded_table(table: Any, max_tokens: int) -> Any:
         line = start_line + 1
         delimiter = state.src[state.bMarks[line] + state.tShift[line] : state.eMarks[line]]
         # As the rule counts them: the cells between pipes, none of them empty.
-        per_row = 3 * sum(1 for cell in delimiter.split("|") if cell.strip()) + 2
+        # One at a time: a split holds every cell of a wide row at once.
+        per_row = 3 * sum(1 for cell in _CELL.finditer(delimiter) if cell.group().strip()) + 2
         left = max_tokens - len(state.tokens)
         if 4 + per_row > left:
             raise _OverBudget
