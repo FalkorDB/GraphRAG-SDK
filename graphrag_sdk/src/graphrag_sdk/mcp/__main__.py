@@ -1,14 +1,16 @@
 # GraphRAG SDK — MCP server CLI
 # Usage:
 #   python -m graphrag_sdk.mcp --transport stdio --files-root ./docs
-#   GRAPHRAG_MCP_TOKEN=... python -m graphrag_sdk.mcp --transport sse --host 0.0.0.0
+#   GRAPHRAG_MCP_TOKEN=... python -m graphrag_sdk.mcp --transport sse --host 0.0.0.0 \
+#       --ssl-certfile cert.pem --ssl-keyfile key.pem
 #
 # Connection and model are read from environment variables / CLI flags so
 # the server can be launched by an MCP client without code:
 #   FALKOR_HOST / FALKOR_PORT / FALKOR_USERNAME / FALKOR_PASSWORD, GRAPHRAG_GRAPH,
 #   GRAPHRAG_MODEL, GRAPHRAG_EMBED_MODEL, GRAPHRAG_EMBED_DIM,
 #   GRAPHRAG_EMBED_SEND_DIMENSIONS, GRAPHRAG_MCP_TOKEN, GRAPHRAG_MCP_READ_ONLY,
-#   GRAPHRAG_MCP_FILES_ROOT.
+#   GRAPHRAG_MCP_FILES_ROOT, GRAPHRAG_MCP_SSL_CERTFILE, GRAPHRAG_MCP_SSL_KEYFILE,
+#   GRAPHRAG_MCP_MAX_CONNECTIONS, GRAPHRAG_MCP_MAX_CONCURRENT_CALLS.
 
 from __future__ import annotations
 
@@ -22,6 +24,17 @@ _TRUE_VALUES = {"1", "true", "t", "yes", "y", "on"}
 
 def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in _TRUE_VALUES
+
+
+def _limit(text: str) -> int:
+    """A limit from the command line or the environment: a whole number, 0 for none."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is negative; 0 sets no limit")
+    return value
 
 
 def _quiet_litellm() -> None:
@@ -89,6 +102,23 @@ def main() -> None:
         help="SSE bearer token (default: $GRAPHRAG_MCP_TOKEN). Required off localhost.",
     )
     parser.add_argument(
+        "--ssl-certfile",
+        default=os.getenv("GRAPHRAG_MCP_SSL_CERTFILE") or None,
+        help=(
+            "SSE: serve HTTPS with this PEM certificate (default: "
+            "$GRAPHRAG_MCP_SSL_CERTFILE). Off localhost, plain HTTP sends the "
+            "bearer token unencrypted."
+        ),
+    )
+    parser.add_argument(
+        "--ssl-keyfile",
+        default=os.getenv("GRAPHRAG_MCP_SSL_KEYFILE") or None,
+        help=(
+            "SSE: the certificate's PEM private key (default: "
+            "$GRAPHRAG_MCP_SSL_KEYFILE); not needed when the certificate file holds it."
+        ),
+    )
+    parser.add_argument(
         "--read-only",
         action=argparse.BooleanOptionalAction,
         default=_env_flag("GRAPHRAG_MCP_READ_ONLY"),
@@ -105,6 +135,25 @@ def main() -> None:
             "ingest(files=...)); nothing outside it is read. Default: "
             "$GRAPHRAG_MCP_FILES_ROOT, else none (text ingestion only). The "
             "filesystem root and the home folder are refused."
+        ),
+    )
+    parser.add_argument(
+        "--max-connections",
+        type=_limit,
+        default=os.getenv("GRAPHRAG_MCP_MAX_CONNECTIONS") or None,
+        help=(
+            "SSE: most connections served at once; one more is answered 503. "
+            "Default: $GRAPHRAG_MCP_MAX_CONNECTIONS, else 32; 0 sets no limit."
+        ),
+    )
+    parser.add_argument(
+        "--max-concurrent-calls",
+        type=_limit,
+        default=os.getenv("GRAPHRAG_MCP_MAX_CONCURRENT_CALLS") or None,
+        help=(
+            "Most tool calls run at once across all clients; one more gets a "
+            "'busy' error to retry. Default: $GRAPHRAG_MCP_MAX_CONCURRENT_CALLS, "
+            "else 16; 0 sets no limit."
         ),
     )
     parser.add_argument(
@@ -125,10 +174,11 @@ def main() -> None:
         ) from exc
 
     if args.transport == "sse":
-        from graphrag_sdk.mcp.server import check_sse_binding
+        from graphrag_sdk.mcp.server import check_sse_binding, check_sse_tls
 
         try:
             check_sse_binding(args.host, args.token)
+            check_sse_tls(args.ssl_certfile, args.ssl_keyfile)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
 
@@ -143,15 +193,30 @@ def main() -> None:
         except ValueError as exc:
             raise SystemExit(f"--files-root: {exc}.") from exc
 
+    # A limit left unset keeps the server's default; 0 lifts it.
+    limits = {
+        name: value or None
+        for name, value in (
+            ("max_connections", args.max_connections),
+            ("max_concurrent_calls", args.max_concurrent_calls),
+        )
+        if value is not None
+    }
     rag = _build_rag()
     server = GraphRAGMCPServer(
-        rag, auth_token=args.token, read_only=args.read_only, files_root=files_root
+        rag, auth_token=args.token, read_only=args.read_only, files_root=files_root, **limits
     )
 
     async def _serve() -> None:
         async with rag:  # type: ignore[attr-defined]
             if args.transport == "sse":
-                await server.run("sse", host=args.host, port=args.port)
+                await server.run(
+                    "sse",
+                    host=args.host,
+                    port=args.port,
+                    ssl_certfile=args.ssl_certfile,
+                    ssl_keyfile=args.ssl_keyfile,
+                )
             else:
                 await server.run("stdio")
 
