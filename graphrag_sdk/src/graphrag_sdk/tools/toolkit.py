@@ -491,12 +491,13 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     not enough on its own: with an LLM extractor the same model answered the
     entity step. The cause itself is in the server log.
 
-    A document stored incompletely has no content hash, so ingesting it again
-    extracts it in full without ``reextract``. Text is retried with the same
-    input, which takes the same path (in place, or replacing with
-    ``reextract``). A batch of files is retried with only its incomplete
-    files: repeating the whole batch with ``reextract`` would extract the
-    files that completed again and could leave them short in turn.
+    A document stored incompletely has no content hash for this input (an
+    update removes it; an in-place ingest of new text may keep the earlier
+    text's), so ingesting it again extracts it in full without ``reextract``.
+    Text is retried with the same input, which takes the same path (in place,
+    or replacing with ``reextract``). A batch of files is retried with only
+    its incomplete files: repeating the whole batch with ``reextract`` would
+    extract the files that completed again and could leave them short in turn.
     """
     stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
     if out.incomplete is not None:

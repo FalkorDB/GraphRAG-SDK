@@ -40,7 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other writes were made. `GraphRAG.ingest()` still returns without raising;
   its result gains `metadata["chunks_embedded"]`, the chunks this run
   embedded, beside `chunks_indexed`, which counts the chunks written to the
-  graph.
+  graph. The key is absent when the document was skipped as unchanged, when
+  the chunker produced no chunks, or when there is no embedder; read it with
+  `.get()`.
 
 ## [1.8.0] - 2026-12-16
 
