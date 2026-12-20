@@ -113,6 +113,31 @@ class TestFiles:
         (corpus / "notes" / "draft [v2].md").write_text("Draft.")
         assert fs.resolve_files(root, ["notes/draft [v2].md"]) == ["notes/draft [v2].md"]
 
+    def test_listed_names_with_surrounding_spaces_are_taken_as_given(self, tmp_path):
+        folder = tmp_path / "root"
+        folder.mkdir()
+        (folder / "report.txt").write_text("Plain.")
+        (folder / " report.txt").write_text("Spaced.")
+        root = fs.resolve_root(folder)
+        assert fs.list_files(root) == [" report.txt", "report.txt"]
+        assert fs.resolve_files(root, [" report.txt"]) == [" report.txt"]
+        assert fs.read_confined(root, " report.txt") == b"Spaced."
+        (folder / " report.txt").unlink()
+        with pytest.raises(ToolError, match="No file"):
+            fs.resolve_files(root, [" report.txt"])
+
+    def test_globs_keep_surrounding_spaces(self, tmp_path):
+        folder = tmp_path / "root"
+        folder.mkdir()
+        (folder / "report.txt").write_text("Plain.")
+        (folder / " report.txt").write_text("Spaced.")
+        root = fs.resolve_root(folder)
+        assert fs.list_files(root, " report*.txt") == [" report.txt"]
+        assert fs.resolve_files(root, [" report*.txt"]) == [" report.txt"]
+        (folder / " report.txt").unlink()
+        with pytest.raises(ToolError, match="No supported file matches"):
+            fs.resolve_files(root, [" report*.txt"])
+
     def test_resolve_root(self, corpus, tmp_path):
         assert fs.resolve_root(corpus) == corpus.resolve()
         with pytest.raises(ValueError, match="not a directory"):
@@ -312,6 +337,7 @@ class TestRulePlanner:
         assert rule.match == "*.md" and rule.plan.chunker == "structural"
         assert rule.plan.extractor == planner_mod.DEFAULT_EXTRACTOR
         assert PlanRule.from_dict({}).match == "*"
+        assert PlanRule.from_dict({"match": " *.md "}).match == "*.md"
         with pytest.raises(ValueError, match="unknown plan rule key"):
             PlanRule.from_dict({"match": "*", "chunk": "fixed"})
         with pytest.raises(ValueError, match="unknown chunker"):

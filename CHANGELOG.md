@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extraction model can't load gets the install hint instead of "internal
   error". An embedding call that times out (`EmbeddingTimeoutError`) gets the
   timeout hint, as an LLM call that times out already did, not the API-key one.
+- **`ingest(files=...)` takes a file path as given**
+  ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
+  trailing spaces were stripped, so the listed ` report.txt` read its sibling
+  `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
 - **A `datetime` in a `DATE` column is stored as the day**, not with its time of
   day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
   as a date written as text.
