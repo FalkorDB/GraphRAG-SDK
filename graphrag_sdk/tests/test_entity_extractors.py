@@ -91,6 +91,23 @@ class TestLLMExtractor:
         assert len(entities) == 1
         assert entities[0].name == "Alice"
 
+    async def test_null_fields_are_not_the_text_none(self):
+        llm = MockLLM(
+            responses=[
+                json.dumps(
+                    [
+                        {"name": "Alice", "type": "Person", "description": None},
+                        {"name": None, "type": "Person", "description": "No name"},
+                    ]
+                )
+            ]
+        )
+        extractor = LLMExtractor(llm)
+        entities = await extractor.extract_entities(
+            text="Alice", entity_types=["Person"], source_chunk_id="c0"
+        )
+        assert [(e.name, e.description) for e in entities] == [("Alice", "")]
+
     async def test_markdown_fences_stripped(self):
         response = '```json\n[{"name": "Alice", "type": "Person", "description": "desc"}]\n```'
         extractor = LLMExtractor(MockLLM(responses=[response]))
