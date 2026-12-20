@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
+  A negative size made batch embedding return `[]` without calling the
+  provider, and zero raised a `range()` error on the first batch call. Both now
+  raise `ValueError` when constructed.
 - **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
   cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
   item 14). The caller and the cache shared one list; each call now returns a copy.
