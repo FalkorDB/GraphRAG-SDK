@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Grounded discovery skips the relation lookup when no entity type is detected.
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
+  A negative size made batch embedding return `[]` without calling the
+  provider, and zero raised a `range()` error on the first batch call. Both now
+  raise `ValueError` when constructed.
+- **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
+  cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
+  item 14). The caller and the cache shared one list; each call now returns a copy.
+- **An uppercase planner correction now wins over the draft before it**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
+  `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
+  `sentence`, because the object was chosen before its values were lowercased.
+- **`CsvRecordLoader.load_records()` no longer blocks the event loop**
+  ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
+  reads and checks the whole file now runs in a thread, as the text, Markdown
+  and PDF loaders already do, so other coroutines keep running meanwhile.
+- The cosine reranker rejects a negative `top_k` instead of silently slicing results.
 - Graph statistics count a node once under each label it carries.
 - DBpedia label lookups escape control characters in SPARQL string literals.
 - Coreference no longer rewrites object `her` as a possessive pronoun.
@@ -39,7 +57,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no attribute 'script'`) and ingestion with the default extractor failed. The
   SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
   `"torch<2.16"` to work around it.
-- Grounded discovery skips the relation lookup when no entity type is detected.
 
 ## [1.8.0] - 2026-12-16
 
