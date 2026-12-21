@@ -142,8 +142,8 @@ class TestNothingIsDeletedWithoutSaying:
         )
         # Each row falls back to its key, and keeps it exactly.
         assert rows == [
-            [key_entity_id("E1", "Person", beside_names=True), "E1", "John Smith"],
-            [key_entity_id("E2", "Person", beside_names=True), "E2", "John_Smith"],
+            [key_entity_id("E1", "Person"), "E1", "John Smith"],
+            [key_entity_id("E2", "Person"), "E2", "John_Smith"],
         ]
         await rag.close()
 
@@ -239,8 +239,8 @@ class TestNothingIsDeletedWithoutSaying:
         )
         assert rows == [
             ["alice_smith__person", None, "Presented the plan"],
-            [key_entity_id("E-1", "Person", beside_names=True), "E-1", None],
-            [key_entity_id("E-2", "Person", beside_names=True), "E-2", None],
+            [key_entity_id("E-1", "Person"), "E-1", None],
+            [key_entity_id("E-2", "Person"), "E-2", None],
         ], "three nodes in, three nodes out; the note is nobody's until something says whose"
         assert summary.entities_deduplicated == 0
         assert llm._call_index == 1, "extraction only: the pairs were never put to the model"

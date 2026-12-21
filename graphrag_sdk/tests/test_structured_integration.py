@@ -2118,3 +2118,57 @@ class TestDistinctKeysStayDistinctInTheGraph:
             ["o3", "x y", 30, False],
         ]
         assert await _rows(rag, "MATCH (p:Part) RETURN count(p)") == [[4]]
+
+    async def _legacy_ab1(self, rag, tmp_path):
+        """A graph the pre-#420 writer left: key ``AB-1`` stored under the id
+        the canonical key ``ab-1`` now derives."""
+        parts = tmp_path / "parts.csv"
+        parts.write_text("part_no,price\nAB-1,20\n", encoding="utf-8")
+        await rag.ingest(str(parts))
+        await _rows(rag, "MATCH (p:Part {entity_key: 'AB-1'}) SET p.id = 'ab-1__part'")
+        return parts
+
+    async def test_a_new_foreign_key_does_not_land_on_a_legacy_node_of_another_key(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, self.ORDERS)
+        )
+        parts = await self._legacy_ab1(rag, tmp_path)
+        orders = tmp_path / "orders.csv"
+        orders.write_text("order_id,part_no\no1,ab-1\n", encoding="utf-8")
+        await rag.ingest(str(orders))
+        contains = (
+            "MATCH (o:Order)-[:RELATES {rel_type:'CONTAINS'}]->(p:Part) "
+            "RETURN o.entity_key, p.entity_key, p.parts__price"
+        )
+        assert await _rows(rag, contains) == [["o1", "ab-1", None]]
+
+        # The part ab-1 arriving later claims the link; AB-1 keeps its price.
+        parts.write_text("part_no,price\nAB-1,20\nab-1,10\n", encoding="utf-8")
+        await rag.update(str(parts))
+        assert await _rows(rag, contains) == [["o1", "ab-1", 10]]
+        rows = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price")
+        assert sorted(rows) == [["AB-1", 20], ["ab-1", 10]]
+
+    async def test_another_tables_row_does_not_land_on_a_legacy_node_of_another_key(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        catalog = TableMapping(
+            source="catalog.csv",
+            label="Part",
+            key="part_no",
+            properties={"colour": Column("colour")},
+            standalone=True,
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, catalog)
+        )
+        await self._legacy_ab1(rag, tmp_path)
+        path = tmp_path / "catalog.csv"
+        path.write_text("part_no,colour\nab-1,red\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price, p.catalog__colour"
+        )
+        assert sorted(rows, key=str) == [["AB-1", 20, None], ["ab-1", None, "red"]]

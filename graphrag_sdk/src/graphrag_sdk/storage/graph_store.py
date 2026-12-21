@@ -576,6 +576,33 @@ class GraphStore:
             if row[1]
         }
 
+    async def keys_held_at(
+        self, label: str, ids: Sequence[str], signed_key: str | None = None
+    ) -> dict[str, tuple[Any, Any]]:
+        """``id -> (entity_key, signed key)`` of each real node under ``label`` at ``ids``.
+
+        Placeholders are left out: they hold a key only until its row arrives.
+        ``signed_key`` names one table's key property, read back as the second
+        value -- ``None`` when not asked for or not set. One batched query.
+        """
+        if not ids:
+            return {}
+        await self._ensure_label_id_index(label)
+        safe_label = sanitize_cypher_label(label)
+        signed = f"n.`{sanitize_cypher_label(signed_key)}`" if signed_key else "null"
+        held: dict[str, tuple[Any, Any]] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), self._BATCH_SIZE):
+            found = await self.query_raw(
+                f"UNWIND $ids AS i MATCH (n:`{safe_label}` {{id: i}}) "
+                f"WHERE NOT coalesce(n.is_stub, false) "
+                f"RETURN n.id, n.entity_key, {signed}",
+                {"ids": unique[start : start + self._BATCH_SIZE]},
+            )
+            for row in getattr(found, "result_set", None) or []:
+                held[row[0]] = (row[1], row[2])
+        return held
+
     async def resolve_by_property(
         self, label: str, property_name: str, keys: Sequence[str]
     ) -> dict[str, list[str]]:

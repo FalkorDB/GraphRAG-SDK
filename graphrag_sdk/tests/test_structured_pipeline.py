@@ -66,6 +66,9 @@ class RecordingGraphStore:
     async def reconcile_keyed_identity(self, label, signed_key, rows):
         return {}
 
+    async def keys_held_at(self, label, ids, signed_key=None):
+        return {}
+
     def __getattr__(self, name):
         # The lexical writer touches more of the store than this test needs.
         return AsyncMock(return_value=0)
@@ -790,3 +793,48 @@ class TestDistinctKeysStayDistinct:
         # sentence about it share one node.
         k3 = next(n for n in parts if n.properties["entity_key"] == "K3")
         assert k3.id == compute_entity_id("AB-1", "Part")
+
+    async def test_a_bare_foreign_key_never_lands_on_a_row_another_key_names(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        """``e2`` is named ``E1`` and reports to ``e1``, whose name is blank. The
+        bare foreign key ``e1`` must reach row ``e1``, not the id the name ``E1``
+        gives ``e2``: that dropped the edge as a self loop, and folding the
+        reference into row ``e1`` then moved ``e2``'s mention there too."""
+        mapping = record_mapping_for(
+            TableMapping(
+                source="employees.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+            )
+        )
+        path = tmp_path / "employees.csv"
+        path.write_text("employee_id,full_name,manager_id\ne1,,\ne2,E1,e1\n", encoding="utf-8")
+        pipe, store = pipeline
+        await pipe.run(str(path), mapping, ctx)
+        ids = {n.properties["entity_key"]: n.id for n in store.entity_nodes()}
+        assert ids["e1"] != ids["e2"]
+        reports = [
+            (r.start_node_id, r.end_node_id)
+            for r in store.relationships
+            if r.properties.get("rel_type") == "REPORTS_TO"
+        ]
+        assert reports == [(ids["e2"], ids["e1"])]
+        mentions = [r.start_node_id for r in store.relationships if r.type == "MENTIONED_IN"]
+        assert mentions.count(ids["e2"]) == 1
+
+    async def test_a_canonical_key_standing_in_for_a_blank_name_still_joins_other_tables(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        """Nothing else in the batch claims ``ab-1``'s id, so it keeps the one a
+        key-only table derives for the same key, and the two share a node."""
+        mapping = record_mapping_for(
+            TableMapping(source="titled.csv", label="Part", key="part_no", name="title")
+        )
+        path = tmp_path / "titled.csv"
+        path.write_text("part_no,title\nab-1,\n", encoding="utf-8")
+        pipe, store = pipeline
+        await pipe.run(str(path), mapping, ctx)
+        assert [n.id for n in store.entity_nodes()] == [compute_entity_id("ab-1", "Part")]
