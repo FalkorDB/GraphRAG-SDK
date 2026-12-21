@@ -8,6 +8,7 @@ header the mapping cannot address.
 from __future__ import annotations
 
 import asyncio
+import csv
 import os
 import threading
 
@@ -211,6 +212,25 @@ class TestCsvRecordLoader:
         path.write_text('id,name\n1,Ann\n2,"Al"ice\n', encoding="utf-8")
         with pytest.raises(ValueError, match=r"line 3"):
             await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+
+    async def test_an_oversized_cell_is_not_reported_as_bad_quoting(self, tmp_path, ctx: Context):
+        path = tmp_path / "long.csv"
+        path.write_text('id,name\n1,"' + "x" * 40 + '"\n', encoding="utf-8")
+        old_limit = csv.field_size_limit(20)
+        try:
+            with pytest.raises(ValueError, match=r"line 2.*field_size_limit") as info:
+                await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+        finally:
+            csv.field_size_limit(old_limit)
+        assert "closing quote" not in str(info.value)
+
+    async def test_a_file_broken_after_the_scan_fails_with_the_line(self, tmp_path, ctx: Context):
+        path = tmp_path / "edited.csv"
+        path.write_text("id,name\n1,Ann\n", encoding="utf-8")
+        batch = await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+        path.write_text('id,name\n1,Ann\n2,"Bob\n', encoding="utf-8")
+        with pytest.raises(ValueError, match=r"line 3.*closing quote"):
+            list(batch)
 
     async def test_well_formed_quoting_still_loads(self, tmp_path, ctx: Context):
         path = tmp_path / "quoted.csv"

@@ -204,10 +204,20 @@ class CsvRecordLoader(RecordLoaderStrategy):
 
         def open_records() -> Iterator[dict[str, Any]]:
             with path.open("r", encoding=self._encoding, newline="") as fresh:
-                for row in csv.DictReader(fresh, delimiter=delimiter, strict=True):
-                    # csv gives None for short rows; normalise so a mapping sees
-                    # a missing cell rather than the string "None".
-                    yield {k: ("" if v is None else v) for k, v in row.items() if k}
+                # Read through _next_row like the scan, so a file edited since
+                # the scan still fails with the record's line, not a bare
+                # csv.Error.
+                reader = csv.reader(fresh, delimiter=delimiter, strict=True)
+                header = _next_row(reader, source) or []
+                while (row := _next_row(reader, source)) is not None:
+                    if not row:
+                        continue
+                    # A short row is a missing cell, not the string "None".
+                    yield {
+                        name: (row[i] if i < len(row) else "")
+                        for i, name in enumerate(header)
+                        if name
+                    }
 
         ctx.log(
             f"Loaded {record_count} records from {path.name} "
@@ -228,9 +238,9 @@ class CsvRecordLoader(RecordLoaderStrategy):
 def _next_row(reader: Any, source: str) -> list[str] | None:
     """Read the next row of a strict ``csv.reader``, or ``None`` at the end.
 
-    A quoting error is raised as ``ValueError`` naming the line the record
-    starts on; ``csv`` reports only where it gave up, which for an unclosed
-    quote is the end of the file.
+    A parse error is raised as ``ValueError`` naming the line the record starts
+    on; ``csv`` reports only where it gave up, which for an unclosed quote is
+    the end of the file.
     """
     start = reader.line_num + 1
     try:
@@ -238,8 +248,15 @@ def _next_row(reader: Any, source: str) -> list[str] | None:
     except StopIteration:
         return None
     except csv.Error as exc:
+        message = f"{source} could not be parsed in the record starting on line {start}: {exc}"
+        if "field limit" in str(exc):
+            # A well-formed cell longer than csv.field_size_limit(); quoting
+            # advice would send the user looking for a problem that is not there.
+            raise ValueError(
+                f"{message}. Raise the limit with csv.field_size_limit() if the "
+                "cell is meant to be that long"
+            ) from exc
         raise ValueError(
-            f"{source} has malformed quoting in the record starting on line {start} "
-            f"({exc}); a quoted cell must end with a closing quote followed by the "
-            'delimiter or line end, and a quote inside it is written twice ("")'
+            f"{message}. A quoted cell must end with a closing quote followed by "
+            'the delimiter or line end, and a quote inside it is written twice ("")'
         ) from exc
