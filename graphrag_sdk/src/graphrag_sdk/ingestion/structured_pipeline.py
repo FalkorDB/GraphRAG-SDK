@@ -177,6 +177,8 @@ def _named_ids(batch: RecordBatch, mapping: RecordMapping) -> dict[str, set[str]
     if not named:
         return keys
     for record in batch:
+        if not cell_text(record, mapping.anchor.key):
+            continue  # skipped by _walk_records: it writes nothing to collide with
         for label, key_column, name_column in named:
             display = cell_text(record, name_column)
             key = record.get(key_column)
@@ -1084,6 +1086,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         canonical: dict[tuple[str, str | None], set[str]] = {}
         owned: dict[tuple[str, str | None], set[str]] = {}
         for record in batch:
+            if not cell_text(record, mapping.anchor.key):
+                continue  # skipped by _walk_records: nothing of it is mapped
             for node in mapping.nodes:
                 key = cell_text(record, node.key)
                 if not key:

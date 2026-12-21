@@ -825,6 +825,23 @@ class TestDistinctKeysStayDistinct:
         mentions = [r.start_node_id for r in store.relationships if r.type == "MENTIONED_IN"]
         assert mentions.count(ids["e2"]) == 1
 
+    async def test_a_skipped_row_reserves_no_id(self, pipeline, tmp_path, ctx: Context):
+        """A row with no key is dropped before mapping; the name it carries must
+        not push an accepted key off the id it derives."""
+        mapping = record_mapping_for(
+            TableMapping(
+                source="staff.csv",
+                label="Person",
+                key="employee_id",
+                links=[Link("REPORTS_TO", to="Person", by="manager_id", name="manager_name")],
+            )
+        )
+        path = tmp_path / "staff.csv"
+        path.write_text("employee_id,manager_id,manager_name\ne1,,\n,e2,E1\n", encoding="utf-8")
+        pipe, store = pipeline
+        await pipe.run(str(path), mapping, ctx)
+        assert [n.id for n in store.entity_nodes()] == [compute_entity_id("e1", "Person")]
+
     async def test_a_canonical_key_standing_in_for_a_blank_name_still_joins_other_tables(
         self, pipeline, tmp_path, ctx: Context
     ):
