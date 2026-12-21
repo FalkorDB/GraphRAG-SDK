@@ -7,8 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1]
+
+This patch release restores the default GLiNER extractor on fresh installs
+with `torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security.
+
 ### Fixed
 
+- **An empty structured `LIST` cell clears the previous property value**
+  ([#526](https://github.com/FalkorDB/GraphRAG-SDK/pull/526)). Lists with
+  no supported items are also treated as empty.
+- **Answer cleanup preserves ordinary text**
+  ([#527](https://github.com/FalkorDB/GraphRAG-SDK/pull/527)). It no longer
+  strips partial words such as `documentation` or phrases such as
+  `(Sourced from Brazil)` as preambles or source citations.
+- **Extraction drops non-finite numeric attributes**
+  ([#488](https://github.com/FalkorDB/GraphRAG-SDK/pull/488)). `INTEGER`
+  and `FLOAT` fields containing NaN or infinity are omitted without
+  discarding the rest of the entity.
+- **Extraction treats `null` text fields as absent**
+  ([#523](https://github.com/FalkorDB/GraphRAG-SDK/pull/523)) rather than
+  turning them into the string `"None"`.
+- **Contextual chunking preserves whole characters when truncating the
+  document reference** ([#520](https://github.com/FalkorDB/GraphRAG-SDK/pull/520))
+  instead of inserting a replacement character at the token boundary.
+- **Ingestion reports the number of relationships the store wrote**
+  ([#529](https://github.com/FalkorDB/GraphRAG-SDK/pull/529)) when the store
+  reports a count; otherwise it falls back to the attempted count.
+- **Evidence checking recognizes a thousands separator next to a unit**
+  ([#531](https://github.com/FalkorDB/GraphRAG-SDK/pull/531)), so `10,000km`
+  is compared the same way as `10,000 km`.
 - **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
   special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
   instead of raising `ValueError` on text such as `<|endoftext|>`, as
