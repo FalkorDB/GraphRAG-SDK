@@ -7,6 +7,7 @@ import math
 import re
 
 import pytest
+import tiktoken
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.models import (
@@ -23,6 +24,7 @@ from graphrag_sdk.ingestion.resolution_strategies.base import (
 from graphrag_sdk.ingestion.resolution_strategies.llm_verified_resolution import (
     _RULES,
     LLMVerifiedResolution,
+    _count_tokens,
     _is_acronym,
     _name_tokens,
     _pair_distance,
@@ -749,8 +751,11 @@ class TestPacking:
         assert windows == [(0, 1), (1, 2)]
 
     def test_special_token_text_is_counted_as_text(self):
-        """A pair block holding a literal tiktoken marker must not raise."""
-        blocks = ["1. <|endoftext|> vs <|fim_prefix|> | rule: 3"] * 3
+        """Pair blocks count literal tiktoken markers as ordinary text."""
+        block = "1. <|endoftext|> vs <|fim_prefix|> | rule: 3"
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert _count_tokens(block) == len(enc.encode_ordinary(block))
+        blocks = [block] * 3
         assert self._resolver(20000)._pack(blocks) == [(0, 3)]
 
     def test_tiny_budget_gives_one_pair_per_call(self):

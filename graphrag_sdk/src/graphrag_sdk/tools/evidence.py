@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -25,8 +26,15 @@ _CITE = r"\d{1,6}(?:\s*[-–]\s*\d{1,6})?"
 _MARKER_RE = re.compile(rf"\[(\s*{_CITE}(?:\s*[,;]\s*{_CITE})*\s*)\]")
 #: Longest range read as citations; ``[1-200]`` is a page span, not 200 cites.
 _MAX_RANGE = 50
-#: Fenced code blocks (an unclosed fence runs to the end) and inline code.
-_CODE_RE = re.compile(r"```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]*`")
+#: An inline code span (one line) closes on a backtick run of exactly the
+#: length that opened it, so ``a ` b`` is one span. An opener is tried only at
+#: the start of a run and a closer only at a run start, so matching stays
+#: near-linear in the line length.
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)")
+_LINE_END_RE = re.compile(r"\r\n|\r|\n")
+#: Block starts, matched on a line whose tabs are expanded to columns.
+_LIST_MARKER_RE = re.compile(r"(?:[-+*]|\d{1,9}[.)])(?= |$)")
+_HEADING_RE = re.compile(r"#{1,6}(?= |$)")
 #: Stands in for a removed marker until the whitespace around it is tidied.
 _REMOVED = "\x00"
 
@@ -317,6 +325,225 @@ def _names_a_year(body: str, valid: set[int] | EvidenceLedger | None) -> bool:
     return bool(numbers) and all(unissued(n) for n in numbers)
 
 
+def _lines(text: str) -> list[tuple[int, int]]:
+    """Start and end of each line, without its line ending (LF, CRLF or CR)."""
+    out: list[tuple[int, int]] = []
+    start = 0
+    for end in _LINE_END_RE.finditer(text):
+        out.append((start, end.start()))
+        start = end.end()
+    out.append((start, len(text)))
+    return out
+
+
+def _indent(s: str, i: int) -> int:
+    """Index of the first non-space character of ``s`` at or after ``i``."""
+    n = len(s)
+    while i < n and s[i] == " ":
+        i += 1
+    return i
+
+
+def _fence_open(s: str, i: int, limit: int) -> tuple[str, int, int] | None:
+    """The fence character, run length and indent when ``s`` opens a fence at ``i``."""
+    j = _indent(s, i)
+    if j - i > limit or j >= len(s) or s[j] not in "`~":
+        return None
+    char = s[j]
+    k = j
+    while k < len(s) and s[k] == char:
+        k += 1
+    if k - j < 3 or (char == "`" and s.find("`", k) != -1):
+        return None
+    return char, k - j, j - i
+
+
+def _tab_in(raw: str, start: int, end: int) -> bool:
+    """Whether a tab of ``raw`` covers any of its expanded columns ``start``-``end``."""
+    col = 0
+    for ch in raw:
+        if col >= end:
+            break
+        stop = col + 4 - col % 4 if ch == "\t" else col + 1
+        if ch == "\t" and stop > start:
+            return True
+        col = stop
+    return False
+
+
+def _paragraph_fence_limit(raw: str, s: str, i: int) -> int:
+    """Indent a fence may have to interrupt a paragraph: three columns, or one tab."""
+    j = _indent(s, i)
+    return 4 if j - i == 4 and _tab_in(raw, i, j) else 3
+
+
+def _list_interrupts(s: str, marker: re.Match[str], last: int) -> bool:
+    """Whether a list item may interrupt a paragraph: it is not empty, and an
+    ordered one starts at 1."""
+    token = marker.group()
+    return _indent(s, marker.end()) < last and (token in "-+*" or int(token[:-1]) == 1)
+
+
+def _starts_block(s: str, raw: str, i: int, last: int, tail: int) -> bool:
+    """Whether the rest of ``s`` from ``i`` interrupts a paragraph."""
+    j = _indent(s, i)
+    if j >= last or _fence_open(s, i, _paragraph_fence_limit(raw, s, i)) is not None:
+        return True
+    if j - i > 3:
+        return False
+    marker = _LIST_MARKER_RE.match(s, j)
+    return (
+        s[j] == ">"
+        or _is_thematic_break(s, j, tail)
+        or (marker is not None and _list_interrupts(s, marker, last))
+        or _HEADING_RE.match(s, j) is not None
+    )
+
+
+def _is_thematic_break(s: str, j: int, tail: int) -> bool:
+    """Whether ``s`` from ``j`` is a thematic break (``- - -``, ``***``).
+
+    ``tail`` starts the line's longest suffix made of its last non-space
+    character and spaces, so a position before it is never a break.
+    """
+    return j >= tail and s[j] in "-*_" and s.count(s[j], j) >= 3
+
+
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """Start and end of each fenced code block and inline code span.
+
+    Lines are read once, keeping the open blockquotes and list items as
+    CommonMark does. A fence opens at the start of a line's content (after its
+    container markers) and closes on a line holding only a run of the same
+    character at least as long as the opener, so a ```` block may hold ```
+    lines and a run in the middle of a line opens or closes nothing. A
+    backtick fence has no backtick on its opening line; ```code``` is an inline
+    span. A fence also ends where its blockquote or list item ends, else at the
+    end of the text. Tabs count to the next multiple of four columns.
+    """
+    fences: list[tuple[int, int]] = []
+    # Open containers, outermost first: -1 for a blockquote, else the columns
+    # from a list item's parent content to its own (marker and spaces).
+    containers: list[int] = []
+    quotes: list[int] = []  # indexes of the blockquotes in ``containers``
+    paragraph = False  # whether the innermost open block is a paragraph
+    fence: tuple[int, str, int, int] | None = None  # depth, char, length, closer indent
+    fence_start = prev_end = 0
+    for line_start, line_end in _lines(text):
+        raw = text[line_start:line_end]
+        s = raw.expandtabs(4)
+        last = len(s.rstrip(" "))  # the rest of the line from i is blank iff i >= last
+        tail = last
+        while tail > 0 and s[tail - 1] in (s[last - 1], " "):
+            tail -= 1
+
+        # Match the open containers: a blank line continues list items but
+        # ends blockquotes.
+        p = matched = 0
+        if last == 0:
+            matched = quotes[0] if quotes else len(containers)
+        else:
+            nb = _indent(s, 0)
+            for index, column in enumerate(containers):
+                if column < 0:
+                    if nb - p > 3 or nb >= len(s) or s[nb] != ">":
+                        break
+                    p = nb + 1
+                    if p < len(s) and s[p] == " ":
+                        p += 1
+                    nb = _indent(s, p)
+                    if nb >= last:
+                        # Blank after the marker: list items continue up to
+                        # the next blockquote, found without walking them.
+                        after = bisect.bisect_right(quotes, index)
+                        matched = quotes[after] if after < len(quotes) else len(containers)
+                        break
+                elif nb - p >= column:
+                    p += column
+                else:
+                    break
+                matched += 1
+
+        if fence is not None:
+            depth, char, length, limit = fence
+            if matched >= depth:
+                j = _indent(s, p)
+                k = j
+                while k < len(s) and s[k] == char:
+                    k += 1
+                if j - p <= limit and k - j >= length and k >= last:
+                    fences.append((fence_start, line_end))
+                    fence = None
+                prev_end = line_end
+                continue
+            fences.append((fence_start, prev_end))
+            fence = None
+            paragraph = False
+
+        if matched < len(containers):
+            if paragraph and p < last and not _starts_block(s, raw, p, last, tail):
+                prev_end = line_end  # a lazy continuation of the open paragraph
+                continue
+            del containers[matched:]
+            while quotes and quotes[-1] >= matched:
+                quotes.pop()
+            paragraph = False
+
+        # Open new containers.
+        while True:
+            j = _indent(s, p)
+            if j >= last or j - p > 3 or _is_thematic_break(s, j, tail):
+                break
+            if s[j] == ">":
+                quotes.append(len(containers))
+                containers.append(-1)
+                p = j + 1
+                if p < len(s) and s[p] == " ":
+                    p += 1
+            else:
+                marker = _LIST_MARKER_RE.match(s, j)
+                if marker is None or (paragraph and not _list_interrupts(s, marker, last)):
+                    break
+                e = marker.end()
+                k = _indent(s, e)
+                content = e + 1 if k >= last or k - e >= 5 else k
+                containers.append(content - p)
+                p = content
+            paragraph = False
+
+        j = _indent(s, p)
+        # Fences are read leniently, as the earlier patterns did: indented by
+        # four or more columns when no paragraph is open, and by one tab right
+        # after a paragraph line.
+        limit = _paragraph_fence_limit(raw, s, p) if paragraph else len(s)
+        opener = _fence_open(s, p, limit)
+        if opener is not None:
+            char, length, indent = opener
+            fence = (len(containers), char, length, max(3, indent))
+            fence_start = line_start
+            paragraph = False
+        elif j >= last or (
+            j - p <= 3 and (_HEADING_RE.match(s, j) or _is_thematic_break(s, j, tail))
+        ):
+            paragraph = False
+        elif j - p > 3 and not paragraph:
+            paragraph = False  # an indented code line
+        else:
+            paragraph = True
+        prev_end = line_end
+    if fence is not None:
+        fences.append((fence_start, len(text)))
+
+    spans: list[tuple[int, int]] = []
+    prose_start = 0
+    for fence_start, fence_end in [*fences, (len(text), len(text))]:
+        spans.extend(m.span() for m in _INLINE_CODE_RE.finditer(text, prose_start, fence_start))
+        spans.append((fence_start, fence_end))
+        prose_start = fence_end
+    spans.pop()
+    return spans
+
+
 def _clean_markers(text: str, valid: set[int] | EvidenceLedger) -> tuple[str, list[int], list[int]]:
     cited: dict[int, None] = {}
     invalid: dict[int, None] = {}
@@ -338,8 +565,14 @@ def _clean_markers(text: str, valid: set[int] | EvidenceLedger) -> tuple[str, li
 
     # Code (fenced blocks, inline spans) is kept verbatim: odd pieces of the
     # split are code, even pieces are prose.
-    pieces = _CODE_RE.split(text)
-    codes = _CODE_RE.findall(text)
+    pieces: list[str] = []
+    codes: list[str] = []
+    start = 0
+    for code_start, code_end in _code_spans(text):
+        pieces.append(text[start:code_start])
+        codes.append(text[code_start:code_end])
+        start = code_end
+    pieces.append(text[start:])
     out: list[str] = []
     for i, prose in enumerate(pieces):
         out.append(_MARKER_RE.sub(replace, prose.replace(_REMOVED, "")))
@@ -394,8 +627,14 @@ def _sentences(text: str) -> list[str]:
     A marker written after the full stop (``x. [1]``) stays with its sentence.
     Code is blanked out first: it is neither a claim nor a citation.
     """
+    prose: list[str] = []
+    prose_start = 0
+    for code_start, code_end in _code_spans(text):
+        prose.extend((text[prose_start:code_start], " "))
+        prose_start = code_end
+    prose.append(text[prose_start:])
     out: list[str] = []
-    for line in _CODE_RE.sub(" ", text).splitlines():
+    for line in "".join(prose).splitlines():
         line = _LINE_PREFIX_RE.sub("", line).replace("**", "").replace("__", "").strip()
         line = _GLUED_END_RE.sub(r"\1 \2 ", line)
         pieces: list[str] = []
@@ -466,7 +705,10 @@ def _normalise_evidence(content: str) -> str:
     """Evidence text as :func:`_in_evidence` reads it: lower-case, straight
     quotes, no thousands separators, no trailing zeros on decimals."""
     text = content.lower().translate(_QUOTES)
-    return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+    # A thousands separator is dropped even when a unit follows it at once
+    # ("10,000km"): a word boundary after the group is not required, only that
+    # the group is exactly three digits ("1,2345" keeps its comma).
+    return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text))
 
 
 def _in_evidence(term: str, text: str) -> bool:

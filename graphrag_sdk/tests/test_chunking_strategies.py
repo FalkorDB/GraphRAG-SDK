@@ -179,12 +179,14 @@ class TestSentenceTokenCapChunking:
 
         tiktoken's default encode() raises ValueError for it.
         """
-        text = f"GPT-2 marks document boundaries with the token {marker}. It ends the text."
+        text = f"GPT-2 marks document boundaries with the token {marker}."
         chunker = SentenceTokenCapChunking(max_tokens=512, overlap_sentences=0)
         result = await chunker.chunk(text, ctx)
         assert len(result.chunks) == 1
-        assert marker in result.chunks[0].text
-        assert result.chunks[0].metadata["token_count"] > 0
+        chunk = result.chunks[0]
+        assert marker in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
 
 
 # ---------------------------------------------------------------------------

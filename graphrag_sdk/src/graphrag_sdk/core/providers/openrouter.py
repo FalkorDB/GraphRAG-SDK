@@ -293,6 +293,8 @@ class OpenRouterEmbedder(Embedder):
         batch_size: int = 2048,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         self.model = model
         self._api_key = api_key or os.environ.get("OPENROUTER_API_KEY", "")
         self.batch_size = batch_size

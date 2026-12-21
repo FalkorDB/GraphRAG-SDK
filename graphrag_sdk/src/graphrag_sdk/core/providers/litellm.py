@@ -301,6 +301,8 @@ class LiteLLMEmbedder(Embedder):
         batch_size: int = 2048,
         **kwargs: Any,
     ) -> None:
+        if batch_size < 1:
+            raise ValueError("batch_size must be >= 1")
         self.model = model
         self._api_key = api_key
         self._api_base = api_base
