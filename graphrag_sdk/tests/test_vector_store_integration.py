@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -165,9 +166,15 @@ class TestFulltextPunctuation:
         store = VectorStore(conn, embedding_dimension=8)
         await store.ensure_indices()
 
-        for query in ["&&", "-", "   ", "", "()|~*%", "@name:{x}"]:
-            assert await store.fulltext_search_chunks(query) == []
-            assert await store.fulltext_search_entities(query) == []
+        # Nothing searchable is left, so the server is never asked.
+        with patch.object(conn, "query", wraps=conn.query) as spy:
+            for query in ["&&", "-", "   ", "", "()|~*%", "?", "`?`", "\\"]:
+                assert await store.fulltext_search_chunks(query) == []
+                assert await store.fulltext_search_entities(query) == []
+            assert spy.await_count == 0
+        assert await store.fulltext_search_chunks("@name:{x}") == []
+        assert await store.fulltext_search_entities("@name:{x}") == []
+        assert [r["id"] for r in await store.fulltext_search_chunks("plain?")] == ["c1"]
         # RediSearch operators in the query are taken literally, not as syntax.
         assert [r["id"] for r in await store.fulltext_search_chunks("-plain text")] == ["c1"]
         assert [r["id"] for r in await store.fulltext_search_chunks("plain|text")] == ["c1"]

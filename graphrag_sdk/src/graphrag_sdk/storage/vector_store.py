@@ -41,8 +41,9 @@ _MISSING_VECTOR_INDEX_MARKERS = (
     "attempted to access undefined attribute",
 )
 
-# Characters that RediSearch treats as syntax in fulltext queries.
-_REDISEARCH_SPECIAL = set(r""",./<>{}[]\"':;!@#$%^&*()-+=~|""")
+# Characters that RediSearch treats as syntax in fulltext queries or splits
+# indexed text on. '?' and '`' are separators too, though not query syntax.
+_REDISEARCH_SPECIAL = set(r""",./<>{}[]\"':;!@#$%^&*()-+=~|?`""")
 
 
 # Upper bound on how many neighbours a vector search asks the index for while
