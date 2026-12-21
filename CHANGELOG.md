@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A citation inside a code fence longer than three backticks (or three
+  tildes) is no longer counted as a citation** ([#452](https://github.com/FalkorDB/GraphRAG-SDK/issues/452)).
+  A fence now closes only on a line holding just a run of the same character
+  at least as long as the one that opened it, so a ```` block may hold ```
+  lines and a run in the middle of a line does not end it.
 - **A failed coreference model load no longer leaves `transformers` patched**
   ([#461](https://github.com/FalkorDB/GraphRAG-SDK/issues/461)). The temporary
   `LongformerModel._sdpa_can_dispatch` override is now removed when the load
