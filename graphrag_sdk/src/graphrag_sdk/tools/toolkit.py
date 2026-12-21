@@ -128,6 +128,10 @@ _ALL_MULTIPATH_PATHS = frozenset(_MULTIPATH_PATH.values())
 _SEED_PATHS = frozenset({"facts", "exact_names", "fuzzy_names"})
 
 
+#: Returned for a new file another write stored before its ingest began.
+_STORED = object()
+
+
 class _IngestLock:
     """Ingests share it; an update holds it alone.
 
@@ -1361,31 +1365,33 @@ class GraphRAGToolkit:
             # Text would replace a file's document, whether by reextract or by a
             # plain ingest of changed text: refused either way.
             await self._refuse_file_document(inp.document_id)
-            if inp.reextract:
-                async with self._ingest_lock().exclusive():
-                    result = await self._rag.update(
-                        text=inp.text,
-                        document_id=inp.document_id,
-                        force=True,
-                        if_missing="ingest",
-                        ctx=ctx,
-                    )
-                status = "reextracted" if result.replaced_existing else "ingested"
-            else:
-                # A stored document with new text is replaced through update(),
-                # so it holds the lock alone, as an update does.
-                stored = (
-                    inp.document_id is not None
-                    and await self._rag._graph_store.get_document_record(inp.document_id)
-                    is not None
-                )
-                hold = self._ingest_lock().exclusive() if stored else self._ingest_lock().shared()
-                async with hold:
-                    result = await self._rag.ingest(
-                        text=inp.text, document_id=inp.document_id, ctx=ctx
-                    )
-                unchanged = (result.metadata or {}).get("skipped_unchanged")
-                status = "unchanged" if unchanged else "ingested"
+            from graphrag_sdk.api.main import GraphRAG
+
+            # The id the SDK stores the text under, derived from the text
+            # when none is given.
+            doc_id = GraphRAG._resolve_document_id(None, inp.text, inp.document_id)
+            async with self._hold_document(doc_id):
+                if inp.reextract:
+                    async with self._ingest_lock().exclusive():
+                        result = await self._rag.update(
+                            text=inp.text,
+                            document_id=inp.document_id,
+                            force=True,
+                            if_missing="ingest",
+                            ctx=ctx,
+                        )
+                    status = "reextracted" if result.replaced_existing else "ingested"
+                else:
+                    # A stored document with new text is replaced through
+                    # update(), so it holds the lock alone, as an update does.
+                    lock = self._ingest_lock()
+                    hold = lock.exclusive() if await self._is_stored(doc_id) else lock.shared()
+                    async with hold:
+                        result = await self._rag.ingest(
+                            text=inp.text, document_id=inp.document_id, ctx=ctx
+                        )
+                    unchanged = (result.metadata or {}).get("skipped_unchanged")
+                    status = "unchanged" if unchanged else "ingested"
             out = IngestResult(
                 document_id=result.document_info.uid,
                 status=status,
@@ -1492,6 +1498,34 @@ class GraphRAGToolkit:
             self._shared["ingest_lock"] = held
         return held[1]
 
+    @contextlib.asynccontextmanager
+    async def _hold_document(self, document_id: str) -> AsyncIterator[None]:
+        """Held, across every session copy, by a write to ``document_id``.
+
+        Taken before a write decides whether the document is stored, and kept
+        through the write: an ingest of a stored document is a replacement,
+        which must hold :meth:`_ingest_lock` alone, so no other toolkit write
+        may create the document between that check and the write.
+        """
+        loop = asyncio.get_running_loop()
+        held = self._shared.get("document_locks")
+        if held is None or held[0] is not loop:
+            held = (loop, {})
+            self._shared["document_locks"] = held
+        locks: dict[str, list[Any]] = held[1]
+        entry = locks.setdefault(document_id, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if not entry[1]:
+                del locks[document_id]
+
+    async def _is_stored(self, document_id: str) -> bool:
+        return await self._rag._graph_store.get_document_record(document_id) is not None
+
     def _remember_plan(self, path: str, plan: Mapping[str, Any]) -> None:
         plans: dict[str, dict[str, Any]] = self._shared.setdefault("file_plans", {})
         plans.pop(path, None)
@@ -1567,20 +1601,28 @@ class GraphRAGToolkit:
         lock = self._ingest_lock()
 
         async def first(rel: str) -> Any:
-            async with gate, lock.shared():
-                try:
-                    return await self._rag.ingest(
-                        rel,
-                        document_id=_file_id(rel),
-                        planner=planner,
-                        loader=loader,
-                        ctx=ctx.child(),
-                    )
-                except Exception as exc:  # one bad file must not fail the batch
-                    logger.warning("ingest of a file failed (%s)", type(exc).__name__)
-                    return exc
+            try:
+                async with self._hold_document(_file_id(rel)), gate:
+                    # Stored by another write since it was classified: it is
+                    # replaced with the stored files instead.
+                    if await self._is_stored(_file_id(rel)):
+                        return _STORED
+                    async with lock.shared():
+                        return await self._rag.ingest(
+                            rel,
+                            document_id=_file_id(rel),
+                            planner=planner,
+                            loader=loader,
+                            ctx=ctx.child(),
+                        )
+            except Exception as exc:  # one bad file must not fail the batch
+                logger.warning("ingest of a file failed (%s)", type(exc).__name__)
+                return exc
 
         for rel, res in zip(fresh, await asyncio.gather(*(first(rel) for rel in fresh))):
+            if res is _STORED:
+                stored.append(rel)
+                continue
             if isinstance(res, BaseException):
                 errors.append(res)
                 found[rel] = _failed(rel, res)
@@ -1601,42 +1643,43 @@ class GraphRAGToolkit:
 
         async def redo(rel: str) -> IngestedDocument:
             try:
-                async with gate:
-                    # Planned like a first ingest (the same Markdown parsing
-                    # of a .txt, per-slot fallback and chunk budget), with
-                    # the file's last plan unless rules were passed.
-                    document = await loader.load(rel, ctx)
-                    last = None if rules else self._last_plan(rel)
-                    active = planner if last is None else _SamePlan(last, planner.max_chunks)
-                    report: dict[str, Any] = {}
-                    (
-                        chunker,
-                        extractor,
-                        resolver,
-                        document,
-                    ) = await self._rag._plan_ingestion_strategies(
-                        text=None,
-                        source=rel,
-                        chunker=None,
-                        extractor=None,
-                        resolver=None,
-                        planner=active,
-                        ctx=ctx,
-                        report=report,
-                        loaded_document=document,
-                    )
-                async with lock.exclusive():
-                    res = await self._rag.update(
-                        rel,
-                        document_id=_file_id(rel),
-                        force=reextract,
-                        if_missing="ingest",
-                        loader=_Loaded(document) if document is not None else loader,
-                        chunker=chunker,
-                        extractor=extractor,
-                        resolver=resolver,
-                        ctx=ctx,
-                    )
+                async with self._hold_document(_file_id(rel)):
+                    async with gate:
+                        # Planned like a first ingest (the same Markdown parsing
+                        # of a .txt, per-slot fallback and chunk budget), with
+                        # the file's last plan unless rules were passed.
+                        document = await loader.load(rel, ctx)
+                        last = None if rules else self._last_plan(rel)
+                        active = planner if last is None else _SamePlan(last, planner.max_chunks)
+                        report: dict[str, Any] = {}
+                        (
+                            chunker,
+                            extractor,
+                            resolver,
+                            document,
+                        ) = await self._rag._plan_ingestion_strategies(
+                            text=None,
+                            source=rel,
+                            chunker=None,
+                            extractor=None,
+                            resolver=None,
+                            planner=active,
+                            ctx=ctx,
+                            report=report,
+                            loaded_document=document,
+                        )
+                    async with lock.exclusive():
+                        res = await self._rag.update(
+                            rel,
+                            document_id=_file_id(rel),
+                            force=reextract,
+                            if_missing="ingest",
+                            loader=_Loaded(document) if document is not None else loader,
+                            chunker=chunker,
+                            extractor=extractor,
+                            resolver=resolver,
+                            ctx=ctx,
+                        )
             except Exception as exc:  # one bad file must not fail the batch
                 errors.append(exc)
                 return _failed(rel, exc)
