@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import os
+import sys
+import textwrap
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -149,6 +151,24 @@ class MockLLMWithGraphExtraction(MockLLM):
 def ctx() -> Context:
     """A fresh Context with default settings."""
     return Context(tenant_id="test-tenant", latency_budget_ms=5000.0)
+
+
+@pytest.fixture
+def fake_pdf_library(tmp_path, monkeypatch):
+    """Write fake PDF libraries first on ``sys.path``: ``write(fitz=source)``.
+
+    ``read_pdf_isolated`` gives its reader process this ``sys.path``, so the
+    reader imports the fakes; this process imports neither.
+    """
+    lib = tmp_path / "fake_pdf_library"
+    lib.mkdir()
+    monkeypatch.setattr(sys, "path", [str(lib), *sys.path])
+
+    def write(**modules: str) -> None:
+        for name, source in modules.items():
+            (lib / f"{name}.py").write_text(textwrap.dedent(source))
+
+    return write
 
 
 @pytest.fixture

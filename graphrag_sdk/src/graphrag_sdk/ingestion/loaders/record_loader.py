@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import os
 from abc import ABC, abstractmethod
@@ -140,7 +141,8 @@ class CsvRecordLoader(RecordLoaderStrategy):
         except csv.Error:
             return ","
 
-    async def load_records(self, source: str, ctx: Context) -> RecordBatch:
+    def _scan(self, source: str) -> tuple[str, list[str], int]:
+        """Check the file and count its records; blocking, so run in a thread."""
         path = Path(source)
         if not path.is_file():
             raise FileNotFoundError(f"structured source not found: {source}")
@@ -189,6 +191,13 @@ class CsvRecordLoader(RecordLoaderStrategy):
                 f"{source} has duplicate column names {repeated}; a mapping reads a "
                 "column by name, so two columns cannot share one"
             )
+        return delimiter, columns, record_count
+
+    async def load_records(self, source: str, ctx: Context) -> RecordBatch:
+        # The scan reads the whole file, so it runs in a thread like the text,
+        # Markdown and PDF loaders, and other coroutines keep running meanwhile.
+        delimiter, columns, record_count = await asyncio.to_thread(self._scan, source)
+        path = Path(source)
 
         def open_records() -> Iterator[dict[str, Any]]:
             with path.open("r", encoding=self._encoding, newline="") as fresh:

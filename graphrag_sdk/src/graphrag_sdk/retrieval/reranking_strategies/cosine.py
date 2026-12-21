@@ -27,6 +27,9 @@ class CosineReranker(RerankingStrategy):
     """
 
     def __init__(self, embedder: Embedder, top_k: int = 15) -> None:
+        if top_k < 0:
+            # A negative limit slices from the end: -1 returned every item but the last.
+            raise ValueError(f"top_k must be zero or more, got {top_k}")
         self._embedder = embedder
         self._top_k = top_k
 
