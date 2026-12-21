@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 17).
   Zero fell back to the instance default, so calls ran concurrently; a zero or
   negative override is now rejected like it is in the constructor.
+  `GraphExtraction(max_concurrency=...)` rejects a value below 1 when it is
+  constructed, so invalid config fails before ingestion starts.
 - **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
   special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
   instead of raising `ValueError` on text such as `<|endoftext|>`, as

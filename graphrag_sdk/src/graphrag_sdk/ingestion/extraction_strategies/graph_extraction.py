@@ -614,7 +614,8 @@ class GraphExtraction(ExtractionStrategy):
             declared, and that path *does* restrict the prompt and prune
             non-conforming edges. Pass ``[]`` to restore the old
             open-vocabulary behaviour where the model invents every label.
-        max_concurrency: Maximum parallel LLM calls.
+        max_concurrency: Maximum parallel LLM calls. ``None`` uses the
+            default; a value below 1 is rejected.
     """
 
     def __init__(
@@ -636,6 +637,8 @@ class GraphExtraction(ExtractionStrategy):
         self.relation_types = _clean_relation_labels(
             list(DEFAULT_RELATION_TYPES) if relation_types is None else list(relation_types)
         )
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         self._max_concurrency = max_concurrency
 
     async def prepare(self) -> None:

@@ -342,6 +342,25 @@ class TestGraphExtractionConcurrency:
         result = await extractor.extract(chunks, Ontology(), ctx)
         assert len(result.nodes) > 0
 
+    @pytest.mark.parametrize("bad", [0, -1, -5, False])
+    def test_rejects_non_positive_max_concurrency(self, bad):
+        llm = _mock_hybrid_llm()
+        with pytest.raises(ValueError, match="max_concurrency must be >= 1"):
+            GraphExtraction(
+                llm=llm,
+                entity_extractor=LLMExtractor(llm),
+                max_concurrency=bad,
+            )
+
+    def test_max_concurrency_none_keeps_default(self):
+        llm = _mock_hybrid_llm()
+        extractor = GraphExtraction(
+            llm=llm,
+            entity_extractor=LLMExtractor(llm),
+            max_concurrency=None,
+        )
+        assert extractor._max_concurrency is None
+
 
 class TestGraphExtractionDefaults:
     def test_default_entity_types(self):
