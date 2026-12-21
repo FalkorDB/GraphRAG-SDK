@@ -209,15 +209,6 @@ class TestCsvRecordLoader:
         assert batch.columns == ["a\tb", "c"]
         assert list(batch) == [{"a\tb": "1", "c": ""}, {"a\tb": long_cell, "c": "2"}]
 
-    async def test_a_tsv_row_cut_by_the_sample_does_not_tip_it_to_comma(
-        self, tmp_path, ctx: Context
-    ):
-        path = tmp_path / "cut.tsv"
-        path.write_text("id,code\tname\n1\tAlice\n2," + "x" * 1001 + "\tBob\n3\n", encoding="utf-8")
-        batch = await CsvRecordLoader().load_records(str(path), ctx)
-        assert batch.columns == ["id,code", "name"]
-        assert list(batch)[0] == {"id,code": "1", "name": "Alice"}
-
     async def test_a_row_ending_just_past_the_sample_still_counts(self, tmp_path, ctx: Context):
         """The 1024-character sample ends right before this row's line break."""
         text = "a\tb,c\n1\tv\n0\n2," + "x" * 1010 + "\n3\n"
@@ -226,6 +217,27 @@ class TestCsvRecordLoader:
         path.write_text(text, encoding="utf-8", newline="")
         batch = await CsvRecordLoader().load_records(str(path), ctx)
         assert batch.columns == ["a\tb", "c"]
+
+    async def test_a_literal_quote_at_the_sample_end_keeps_a_csv_comma_separated(
+        self, tmp_path, ctx: Context
+    ):
+        """A comma-separated file whose header and some cells hold a tab, and
+        whose last row inside the 1024-character sample has a literal quote
+        in an unquoted cell. csv.Sniffer gives up on the short rows."""
+        head = "a\tb,c\n"
+        rows = "x\ty,1\n" * 2 + "p\tq\n"
+        last = '5,6" pipe\n'
+        filler = "n" * (1024 - len(head) - len(rows) - len(last) - 1) + "\n"
+        text = head + rows + filler + last
+        assert len(text) == 1024
+        path = tmp_path / "pipes.csv"
+        path.write_text(text + "7,8\n", encoding="utf-8", newline="")
+        batch = await CsvRecordLoader().load_records(str(path), ctx)
+        assert batch.columns == ["a\tb", "c"]
+        records = list(batch)
+        assert records[0] == {"a\tb": "x\ty", "c": "1"}
+        assert records[4] == {"a\tb": "5", "c": '6" pipe'}
+        assert records[5] == {"a\tb": "7", "c": "8"}
 
     async def test_explicit_delimiter_wins_over_sniffing(self, tmp_path, ctx: Context):
         path = tmp_path / "semi.csv"
@@ -318,12 +330,14 @@ class TestFallbackDelimiter:
             ('"a,b"\tc\n1\t2\n3\n', "\t"),
             # A complete row ended by a lone CR still counts.
             ("id\tname\n1\n2\tAlice\r3\n", "\t"),
-            # Header splits on both: tab must fit more rows than comma.
+            # A header that splits on comma keeps comma, whatever the rows hold.
             ("a,b\tc\n1,2\n3\n", ","),
-            ("a,b\tc\n1\t2\n3\n", "\t"),
-            # A reading with a row wider than its header loses to one without.
+            ("a,b\tc\n1\t2\n3\n", ","),
             ("a\tb,c\n1\t2\n3\t4\t5\n6\n", ","),
-            ("a,b\tc\n1,2\n3,4,5\n6\n", "\t"),
+            ("a,b\tc\n1,2\n3,4,5\n6\n", ","),
+            # Only the header decides, so a literal quote later on cannot.
+            ('a\tb,c\nx\ty,1\np\tq\n5,6" pipe\n', ","),
+            ('id\tname\n1\t5" pipe\n2\n', "\t"),
             # Semicolon and pipe are not chosen here; comma stays as before.
             ("a;b\n1;2\n3\n", ","),
             ("a|b\n1|2\n3\n", ","),
@@ -332,24 +346,6 @@ class TestFallbackDelimiter:
     )
     def test_choice(self, sample, expected):
         assert _fallback_delimiter(sample) == expected
-
-    def test_a_record_cut_by_the_sample_is_not_scored(self):
-        # Whole, the last row would tie tab with comma; it is only a fragment.
-        sample = "id,code\tname\n1\tAlice\n2,xxxx"
-        assert _fallback_delimiter(sample) == ","
-        assert _fallback_delimiter(sample, rest="x") == "\t"
-
-    def test_a_cut_sample_ending_at_a_row_end_keeps_that_row(self):
-        assert _fallback_delimiter("a,b\tc\n1\t2\n", rest="3") == "\t"
-        assert _fallback_delimiter("a,b\tc\n1\t2\r", rest="3") == "\t"
-        # The row's line break is the first character after the sample.
-        assert _fallback_delimiter("a,b\tc\n1\t2", rest="\n3") == "\t"
-
-    def test_a_sample_cut_inside_a_quoted_cell_drops_that_row(self):
-        # The line break after "x is inside the quotes, so the row goes on.
-        sample = 'a,b\tc\n1\t2\n5,"x\n'
-        assert _fallback_delimiter(sample) == ","
-        assert _fallback_delimiter(sample, rest='y"\t9\n') == "\t"
 
 
 class TestRecordBatch:
