@@ -1131,7 +1131,7 @@ class CsvRecordLoader(RecordLoaderStrategy):
     def __init__(self, *, delimiter: str | None = None, encoding: str = "utf-8-sig", document_id: str | None = None): ...
 ```
 
-`CsvRecordLoader` is the default; `delimiter=None` sniffs comma, semicolon, tab or pipe, and the default encoding reads UTF-8 with or without the byte-order mark Excel writes. The file is read once before anything is written: a row with more fields than the header is refused with its row number rather than loaded shifted. Implement `RecordLoaderStrategy` for another format and pass it as `ingest(..., record_loader=...)`.
+`CsvRecordLoader` is the default; `delimiter=None` sniffs comma, semicolon, tab or pipe, and the default encoding reads UTF-8 with or without the byte-order mark Excel writes. The file is read once before anything is written: a row with more fields than the header is refused with its row number rather than loaded shifted. Malformed quoting, such as an unclosed quote or text after a closing quote, is refused with the line its record starts on rather than read leniently, which would fold every later row into one cell. Implement `RecordLoaderStrategy` for another format and pass it as `ingest(..., record_loader=...)`.
 
 ### StructuredIngestionResult
 

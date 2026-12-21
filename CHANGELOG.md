@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`CsvRecordLoader` refuses malformed quoting**
+  ([#430](https://github.com/FalkorDB/GraphRAG-SDK/issues/430)). An unclosed
+  quote no longer folds every later row into one cell while the load reports
+  success, and text after a closing quote is no longer glued onto the cell.
+  Both now raise `ValueError` naming the line the record starts on.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs
