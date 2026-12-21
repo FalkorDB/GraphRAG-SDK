@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
@@ -70,6 +71,45 @@ _POSSESSIVE_PRONOUNS: set[str] = {
     "my",
     "hers",
 }
+
+# "her" is a possessive only before a noun. At the end of a sentence or clause
+# ("Bob thanked her.") it is the object pronoun and takes no 's.
+_AT_CLAUSE_END = re.compile(r"\s*(?:$|[.,;:!?)\]}\u201d\u2019]|[\"'](?!\w))")
+# A bracketed aside ends the clause only when a clause end follows it, so
+# "thanked her (again)." is an object while "met her (late) sister" keeps the
+# possessive. Nested brackets are skipped by counting, not by a regex, so
+# "thanked her (see note (1))." is an object too.
+_BRACKET_OPENERS = {"(": ")", "[": "]"}
+
+
+def _after_bracket_group(text: str, start: int) -> int | None:
+    """Index just past the balanced bracket group that starts at ``start``."""
+    opener = text[start]
+    closer = _BRACKET_OPENERS[opener]
+    depth = 0
+    for pos in range(start, len(text)):
+        char = text[pos]
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return pos + 1
+    return None
+
+
+def _ends_clause(text: str, end: int) -> bool:
+    """True when a clause end starts at ``end``, a bracketed aside included."""
+    if _AT_CLAUSE_END.match(text, end):
+        return True
+    pos = end
+    while pos < len(text) and text[pos].isspace():
+        pos += 1
+    if pos < len(text) and text[pos] in _BRACKET_OPENERS:
+        after = _after_bracket_group(text, pos)
+        if after is not None:
+            return _ends_clause(text, after)
+    return False
 
 
 # Loading patches a class shared by the whole process, so one thread loads at a time.
@@ -179,7 +219,9 @@ class FastCorefResolver(CorefResolver):
                     continue
 
                 # Handle possessive: "her" -> "Voss's"
-                if mention_lower in _POSSESSIVE_PRONOUNS:
+                if mention_lower in _POSSESSIVE_PRONOUNS and not (
+                    mention_lower == "her" and _ends_clause(text, end)
+                ):
                     if canonical_text.endswith("s"):
                         replacement = f"{canonical_text}'"
                     else:
