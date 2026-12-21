@@ -2053,3 +2053,68 @@ class TestTheFinalizeReminderCountsTables:
 
         assert result.relationships_written == 1
         assert rag._docs_since_dedup == 0
+
+
+class TestDistinctKeysStayDistinctInTheGraph:
+    """Issue #420, against a real graph: keys that only differ once normalised
+    as a name (case, a space for an underscore) are separate entities."""
+
+    PARTS = TableMapping(
+        source="parts.csv",
+        label="Part",
+        key="part_no",
+        properties={"price": Column("price", "INTEGER")},
+        standalone=True,
+    )
+    ORDERS = TableMapping(
+        source="orders.csv",
+        label="Order",
+        key="order_id",
+        links=[Link("CONTAINS", to="Part", by="part_no")],
+    )
+    KEYS = {"ab-1": 10, "AB-1": 20, "x y": 30, "x_y": 40}
+
+    def _parts(self, tmp_path):
+        path = tmp_path / "parts.csv"
+        rows = "".join(f"{key},{price}\n" for key, price in self.KEYS.items())
+        path.write_text("part_no,price\n" + rows, encoding="utf-8")
+        return str(path)
+
+    async def test_each_key_is_its_own_node_with_its_own_price(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(self.PARTS))
+        parts = self._parts(tmp_path)
+        await rag.ingest(parts)
+        rows = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price, p.id")
+        assert {key: price for key, price, _ in rows} == self.KEYS
+        assert len({node_id for _, _, node_id in rows}) == 4
+
+        # A re-sync of the same export lands on the same four nodes.
+        await rag.update(parts)
+        again = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price")
+        assert sorted(again) == sorted(self.KEYS.items())
+
+    async def test_links_reach_the_part_with_the_exact_key(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, self.ORDERS)
+        )
+        orders = tmp_path / "orders.csv"
+        orders.write_text("order_id,part_no\no1,ab-1\no2,AB-1\no3,x y\n", encoding="utf-8")
+        # Orders first: the links are parked on placeholders, which the parts
+        # table must then claim one for one.
+        await rag.ingest(str(orders))
+        await rag.ingest(self._parts(tmp_path))
+        rows = await _rows(
+            rag,
+            "MATCH (o:Order)-[r:RELATES {rel_type:'CONTAINS'}]->(p:Part) "
+            "RETURN o.entity_key, p.entity_key, p.parts__price, p.is_stub",
+        )
+        assert sorted(rows) == [
+            ["o1", "ab-1", 10, False],
+            ["o2", "AB-1", 20, False],
+            ["o3", "x y", 30, False],
+        ]
+        assert await _rows(rag, "MATCH (p:Part) RETURN count(p)") == [[4]]

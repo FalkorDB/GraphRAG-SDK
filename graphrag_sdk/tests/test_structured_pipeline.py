@@ -639,3 +639,117 @@ class TestATypedZeroIsAKey:
         zed = store.node(compute_entity_id("Zed Null", "Person"))
         assert zed.properties["entity_key"] == "0"
         assert sorted(r.properties["entity_key"] for r in store.references) == ["0", "7"]
+
+
+class TestDistinctKeysStayDistinct:
+    """Issue #420: a key is an exact identifier, not a name to normalise.
+
+    The id derivation for names lowercases and turns spaces into underscores,
+    so ``AB-1`` and ``ab-1`` -- or ``x y`` and ``x_y`` -- derived one id when the
+    key had to stand in for a name, and the second row overwrote the first.
+    """
+
+    PARTS = record_mapping_for(
+        TableMapping(
+            source="parts.csv",
+            label="Part",
+            key="part_no",
+            properties={"price": Column("price", "INTEGER")},
+        )
+    )
+    KEYS = {"ab-1": 10, "AB-1": 20, "x y": 30, "x_y": 40}
+
+    @pytest.fixture
+    def parts_csv(self, tmp_path):
+        path = tmp_path / "parts.csv"
+        rows = "".join(f"{key},{price}\n" for key, price in self.KEYS.items())
+        path.write_text("part_no,price\n" + rows, encoding="utf-8")
+        return path
+
+    async def test_keys_differing_only_in_case_or_separator_are_four_entities(
+        self, pipeline, parts_csv, ctx: Context
+    ):
+        pipe, store = pipeline
+        result = await pipe.run(str(parts_csv), self.PARTS, ctx)
+        parts = store.entity_nodes()
+        assert result.entities == 4
+        assert len({n.id for n in parts}) == 4, [n.id for n in parts]
+        assert {n.properties["entity_key"]: n.properties["parts__price"] for n in parts} == (
+            self.KEYS
+        )
+
+    async def test_a_canonical_key_keeps_the_id_it_always_had(
+        self, pipeline, parts_csv, ctx: Context
+    ):
+        """A key the name normalisation leaves unchanged derives exactly the id
+        it did before, so existing graphs keyed that way are undisturbed."""
+        pipe, store = pipeline
+        await pipe.run(str(parts_csv), self.PARTS, ctx)
+        by_key = {n.properties["entity_key"]: n.id for n in store.entity_nodes()}
+        assert by_key["ab-1"] == compute_entity_id("ab-1", "Part")
+        assert by_key["x_y"] == compute_entity_id("x_y", "Part")
+
+    async def test_a_name_column_that_is_the_key_does_not_collapse_them_either(
+        self, pipeline, parts_csv, ctx: Context
+    ):
+        """``key`` defaults to ``name``: the names collide once normalised, so
+        the rows fall back to their keys -- which must then keep them apart."""
+        mapping = record_mapping_for(
+            TableMapping(
+                source="parts.csv",
+                label="Part",
+                name="part_no",
+                properties={"price": Column("price", "INTEGER")},
+            )
+        )
+        pipe, store = pipeline
+        await pipe.run(str(parts_csv), mapping, ctx)
+        parts = store.entity_nodes()
+        assert len({n.id for n in parts}) == 4, [n.id for n in parts]
+        assert {n.properties["name"]: n.properties["parts__price"] for n in parts} == self.KEYS
+
+    async def test_foreign_keys_differing_only_in_case_point_at_different_entities(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        orders = record_mapping_for(
+            TableMapping(
+                source="orders.csv",
+                label="Order",
+                key="order_id",
+                links=[Link("CONTAINS", to="Part", by="part_no")],
+            )
+        )
+        path = tmp_path / "orders.csv"
+        path.write_text("order_id,part_no\no1,ab-1\no2,AB-1\n", encoding="utf-8")
+        pipe, store = pipeline
+        await pipe.run(str(path), orders, ctx)
+        placeholders = {r.properties["entity_key"]: r.id for r in store.references}
+        assert set(placeholders) == {"ab-1", "AB-1"}
+        assert placeholders["ab-1"] != placeholders["AB-1"]
+        contains = {
+            r.start_node_id: r.end_node_id
+            for r in store.relationships
+            if r.properties.get("rel_type") == "CONTAINS"
+        }
+        assert sorted(contains.values()) == sorted(placeholders.values())
+
+    async def test_a_row_and_a_foreign_key_with_one_exact_key_still_meet(
+        self, pipeline, parts_csv, tmp_path, ctx: Context
+    ):
+        """The key-derived id is the same however the key arrives, so a
+        placeholder and the row it stands for share it outright."""
+        orders = record_mapping_for(
+            TableMapping(
+                source="orders.csv",
+                label="Order",
+                key="order_id",
+                links=[Link("CONTAINS", to="Part", by="part_no")],
+            )
+        )
+        path = tmp_path / "orders.csv"
+        path.write_text("order_id,part_no\no1, AB-1 \n", encoding="utf-8")
+        pipe, store = pipeline
+        await pipe.run(str(parts_csv), self.PARTS, ctx)
+        await pipe.run(str(path), orders, ctx)
+        row = next(n for n in store.entity_nodes() if n.properties["entity_key"] == "AB-1")
+        assert [r.id for r in store.references] == [row.id]
