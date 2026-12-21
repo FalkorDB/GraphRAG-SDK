@@ -2238,6 +2238,12 @@ class GraphRAG:
         unchanged content under a new ontology, chunker or extractor use
         ``update(..., force=True)``.
 
+        Re-ingesting a document whose text *changed* replaces it: the call
+        is routed through :meth:`update`, so the old chunks, and the
+        entities and facts only they supported, are removed rather than
+        kept beside the new version. The result is then an
+        :class:`UpdateResult` (``replaced_existing=True``).
+
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
             cross-document deduplication, entity/relationship embeddings,
@@ -3549,11 +3555,14 @@ class GraphRAG:
         plan_report: dict[str, Any] | None = None
         needs_plan = auto and (chunker is None or extractor is None or resolver is None)
         unchanged = False
-        if needs_plan and existing is not None and existing.content_hash:
+        changed = False
+        if existing is not None and existing.content_hash:
             # Re-ingest of content the graph already holds is a no-op in the
             # pipeline (no provider calls), so check it before planning: the
             # planner would otherwise spend an LLM call on a skipped document.
-            # The file is loaded here once and reused by the pipeline.
+            # Changed content is a replacement, which only update() does: the
+            # pipeline would write the new chunks beside the old ones. The file
+            # is loaded here once and reused by whichever path runs.
             if text is not None:
                 current_text = text
             else:
@@ -3568,6 +3577,7 @@ class GraphRAG:
                     # repeats the failure.
                     _raise_load_failure(exc)
             unchanged = content_hash(current_text) == existing.content_hash
+            changed = not unchanged
         if needs_plan and not unchanged:
             plan_report = {}
             (
@@ -3598,6 +3608,24 @@ class GraphRAG:
             }
             chunker = self._chunk_budget(planner, chunker, plan_report)
 
+        if changed:
+            result: IngestionResult = await self._update(
+                source if text is None else None,
+                text=text,
+                document_id=resolved_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                ctx=ctx,
+                loaded_document=preloaded_document,
+            )
+            if plan_report is not None:
+                result.metadata["plan"] = plan_report
+            if not _skip_post:
+                await self._write_graph_config()
+            return result
+
         pipeline = IngestionPipeline(
             loader=loader or TextLoader(),
             chunker=chunker or SentenceTokenCapChunking(),
@@ -3622,7 +3650,7 @@ class GraphRAG:
             result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
         if plan_report is not None:
             result.metadata["plan"] = plan_report
-        elif unchanged:
+        elif unchanged and needs_plan:
             given = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
             result.metadata["plan"] = {
                 "planner": None,
@@ -4457,6 +4485,47 @@ class GraphRAG:
             ExtractionError: A chunk failed extraction (entities or
                 relations) or was skipped. The previous version stays live.
         """
+        return await self._update(
+            source,
+            text=text,
+            document_id=document_id,
+            loader=loader,
+            chunker=chunker,
+            extractor=extractor,
+            resolver=resolver,
+            cache_unchanged_chunks=cache_unchanged_chunks,
+            if_missing=if_missing,
+            force=force,
+            record_loader=record_loader,
+            strict_mapping=strict_mapping,
+            ctx=ctx,
+        )
+
+    async def _update(
+        self,
+        source: str | None = None,
+        *,
+        text: str | None = None,
+        document_id: str | None = None,
+        loader: LoaderStrategy | None = None,
+        chunker: ChunkingStrategy | None = None,
+        extractor: ExtractionStrategy | None = None,
+        resolver: ResolutionStrategy | None = None,
+        cache_unchanged_chunks: bool = False,
+        if_missing: Literal["error", "ingest"] = "error",
+        force: bool = False,
+        record_loader: RecordLoaderStrategy | None = None,
+        strict_mapping: bool = False,
+        ctx: Context | None = None,
+        loaded_document: DocumentOutput | None = None,
+    ) -> UpdateResult:
+        """:meth:`update`, optionally given the document already loaded.
+
+        ``loaded_document`` is what ``ingest()`` loaded (and, for a structural
+        plan, parsed) before it found the content changed and routed the
+        document here, so it is not loaded a second time.
+        """
+        preloaded_document = loaded_document
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
         if source is None and text is None:
             raise ValueError("Either 'source' (file path) or 'text' must be provided")
@@ -4557,10 +4626,16 @@ class GraphRAG:
             loaded_text = text
             doc_path = resolved_id
             new_hash = content_hash(loaded_text)
+            # A preloaded text-mode document carries the Markdown elements a
+            # structural plan parsed from this same text.
+            loaded_document = preloaded_document
         else:
             assert source is not None  # guaranteed by validation above
-            active_loader = loader or self._default_loader_for(source)
-            loaded = await active_loader.load(source, ctx)
+            if preloaded_document is not None:
+                loaded = preloaded_document
+            else:
+                active_loader = loader or self._default_loader_for(source)
+                loaded = await active_loader.load(source, ctx)
             loaded_document = loaded
             loaded_text = loaded.text
             doc_path = source
@@ -4758,7 +4833,7 @@ class GraphRAG:
             pipeline_result = await pipeline.run(
                 doc_path,
                 ctx,
-                text=loaded_text if text is not None else None,
+                text=loaded_text if text is not None and loaded_document is None else None,
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
