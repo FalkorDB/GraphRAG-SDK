@@ -51,18 +51,14 @@ _MAX_TIE_FETCH = 1024
 
 
 def _escape_fulltext_query(text: str) -> str:
-    """Escape special characters for RediSearch fulltext queries.
+    """Turn free text into a RediSearch fulltext query of plain terms.
 
-    Prepends a backslash to every character that RediSearch treats as
-    a separator or operator so the term is searched literally.
+    The index splits indexed text on these characters, so ``AT&T`` is stored
+    as the terms ``at`` and ``t``. Escaping them instead would search for the
+    single term ``at&t``, which the index never holds. Replacing each with a
+    space splits the query the same way and drops any operator meaning.
     """
-    escaped: list[str] = []
-    for ch in text:
-        if ch in _REDISEARCH_SPECIAL:
-            escaped.append(f"\\{ch}")
-        else:
-            escaped.append(ch)
-    return "".join(escaped)
+    return " ".join("".join(" " if ch in _REDISEARCH_SPECIAL else ch for ch in text).split())
 
 
 # Columns of a RELATES search hit, given the edge as ``r`` and its endpoints
@@ -707,6 +703,8 @@ class VectorStore:
             List of dicts with id, text, score.
         """
         escaped_text = _escape_fulltext_query(query_text)
+        if not escaped_text:
+            return []
         query = (
             "CALL db.idx.fulltext.queryNodes('Chunk', $query_text) "
             "YIELD node, score "
@@ -752,6 +750,8 @@ class VectorStore:
             List of dicts with id, text (name), score.
         """
         escaped_text = _escape_fulltext_query(query_text)
+        if not escaped_text:
+            return []
         # The index covers name and description alike, so an entity named by the
         # query scores no higher than every entity whose description mentions
         # it — and a term most descriptions contain scores 0 for all of them.

@@ -120,6 +120,59 @@ class TestFulltextIndexes:
         assert await conn._breaker.allow_request()
 
 
+class TestFulltextPunctuation:
+    """The index splits indexed text on punctuation, so a query must too (#419)."""
+
+    async def test_entity_names_with_punctuation_are_found(self, conn):
+        await conn.query(
+            "CREATE (:__Entity__ {id: 'att', name: 'AT&T', description: 'A telecom company'}), "
+            "(:__Entity__ {id: 'email', name: 'e-mail', description: 'Electronic mail'}), "
+            "(:__Entity__ {id: 'node', name: 'Node.js', description: 'A JS runtime'}), "
+            "(:__Entity__ {id: 'obrien', name: \"O'Brien\", description: 'A surname'}), "
+            "(:__Entity__ {id: 'cpp', name: 'C++', description: 'A language'}), "
+            "(:__Entity__ {id: 'other', name: 'Mail Room', description: 'A room'})"
+        )
+        store = VectorStore(conn, embedding_dimension=8)
+        await store.ensure_indices()
+
+        for name, expected in [
+            ("AT&T", "att"),
+            ("e-mail", "email"),
+            ("E-Mail", "email"),
+            ("Node.js", "node"),
+            ("O'Brien", "obrien"),
+            ("C++", "cpp"),
+        ]:
+            hits = await store.fulltext_search_entities(name, top_k=3)
+            assert hits and hits[0]["id"] == expected, (name, hits)
+
+    async def test_chunk_text_with_punctuation_is_found(self, conn):
+        await conn.query(
+            "CREATE (:Chunk {id: 'c1', text: 'Our e-mail policy forbids attachments.'}), "
+            "(:Chunk {id: 'c2', text: 'The cafeteria menu changes weekly.'})"
+        )
+        store = VectorStore(conn, embedding_dimension=8)
+        await store.ensure_indices()
+
+        assert [r["id"] for r in await store.fulltext_search_chunks("e-mail policy")] == ["c1"]
+        assert [r["id"] for r in await store.fulltext_search_chunks("(e-mail)?")] == ["c1"]
+
+    async def test_queries_of_only_punctuation_or_operators_do_not_fail(self, conn):
+        await conn.query(
+            "CREATE (:Chunk {id: 'c1', text: 'plain text'}), "
+            "(:__Entity__ {id: 'e1', name: 'Plain', description: 'text'})"
+        )
+        store = VectorStore(conn, embedding_dimension=8)
+        await store.ensure_indices()
+
+        for query in ["&&", "-", "   ", "", "()|~*%", "@name:{x}"]:
+            assert await store.fulltext_search_chunks(query) == []
+            assert await store.fulltext_search_entities(query) == []
+        # RediSearch operators in the query are taken literally, not as syntax.
+        assert [r["id"] for r in await store.fulltext_search_chunks("-plain text")] == ["c1"]
+        assert [r["id"] for r in await store.fulltext_search_chunks("plain|text")] == ["c1"]
+
+
 class TestServerRejections:
     async def test_rejected_statements_fail_once_and_keep_the_breaker_closed(self, conn):
         from graphrag_sdk.core.exceptions import DatabaseError, DatabaseUnavailableError
