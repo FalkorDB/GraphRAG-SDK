@@ -247,6 +247,29 @@ class TestGroundAnswer:
         g = ground_answer("```\r\ncode [9]\r\n```\r\nthen [1].", ledger(1))
         assert g.grounded and g.cited == [1] and g.invalid == []
 
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "Use ````x```\nReal [1].",
+            "Text ~~~text~~~ [1].",
+        ],
+    )
+    def test_mid_line_fence_runs_do_not_hide_citations(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_fenced_code_in_a_blockquote_closes_before_following_citation(self, fence):
+        answer = f"> {fence}\n> code [9]\n> {fence}\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_closing_fence_with_cr_only_line_ends(self, fence):
+        answer = f"{fence}\rcode [9]\r{fence}{fence[0]}\rReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
     def test_closing_fence_with_text_after_it_does_not_close(self):
         g = ground_answer("```\ncode [9]\n``` then [1].", ledger(1))
         assert not g.grounded and g.cited == []
@@ -274,11 +297,16 @@ class TestGroundAnswer:
         g = ground_answer("Use ``x` [1] here.", ledger(1))
         assert g.grounded and g.cited == [1]
 
+    def test_unmatched_backtick_runs_do_not_hide_following_citation(self):
+        answer = "`" * 4 + "x" + "`" * 3 + "\n[1]"
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
     def test_long_backtick_runs_are_matched_in_linear_time(self):
-        # A fence opened by N backticks and a following run of N-1 once cost
-        # O(N^2) and held the event loop; the bound is far above the linear time.
+        # A valid, unclosed fence with a shorter candidate closer once cost
+        # O(N^2) and held the event loop; the bound is far above linear time.
         n = 100_000
-        answer = "`" * n + "x" + "`" * (n - 1) + "\n[1]"
+        answer = "`" * n + " x\n" + "`" * (n - 1) + "\n[1]"
         start = time.perf_counter()
         g = ground_answer(answer, ledger(1))
         assert time.perf_counter() - start < 2.0

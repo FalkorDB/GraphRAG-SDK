@@ -35,9 +35,12 @@ _MAX_RANGE = 50
 #: tried only at the start of a run and a closer only at a line start (fence)
 #: or a run start (span), so matching stays near-linear in the text length.
 _CODE_RE = re.compile(
-    r"(?<!`)(`{3,})(?=[^`\n]*$)[\s\S]*?(?:^[^\S\n]*\1`*[^\S\n]*$|\Z)"
-    r"|(?<!~)(~{3,})[\s\S]*?(?:^[^\S\n]*\2~*[^\S\n]*$|\Z)"
-    r"|(?<!`)(`+)(?!`)[^\n]*?(?<!`)\3(?!`)",
+    r"(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}((?:[ \t]{0,3}>[ \t]?)*)[ \t]{0,3}"
+    r"(`{3,})(?=[^`\r\n]*(?:\r\n|\r|\n|\Z))[\s\S]*?"
+    r"(?:(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}\1[ \t]{0,3}\2`*[ \t]*(?=\r\n|\r|\n|\Z)|\Z)"
+    r"|(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}((?:[ \t]{0,3}>[ \t]?)*)[ \t]{0,3}"
+    r"(~{3,})[\s\S]*?(?:(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}\3[ \t]{0,3}\4~*[ \t]*(?=\r\n|\r|\n|\Z)|\Z)"
+    r"|(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\5(?!`)",
     re.MULTILINE,
 )
 #: Stands in for a removed marker until the whitespace around it is tidied.
