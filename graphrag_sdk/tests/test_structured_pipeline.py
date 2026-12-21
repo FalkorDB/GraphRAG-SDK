@@ -203,6 +203,43 @@ class TestStructuredIngest:
             ("Person", "employees__age", (compute_entity_id("Bob Jones", "Person"),)),
         }
 
+    async def test_an_empty_list_cell_takes_the_column_off_the_row(self, ctx: Context):
+        """``_clean_properties`` omits empty lists, so ``_retract_blank_cells``
+        must drop them too; otherwise updating a LIST column to ``[]`` leaves
+        the previous value on the node."""
+        mapping = record_mapping_for(
+            TableMapping(
+                source="items",
+                label="Item",
+                key="item_id",
+                name="item_name",
+                properties={"tags": Column("tags", "LIST")},
+            )
+        )
+        rows = [
+            {"item_id": "I-1", "item_name": "Alpha", "tags": []},
+            {"item_id": "I-2", "item_name": "Beta", "tags": ["red"]},
+        ]
+
+        class ListLoader(CsvRecordLoader):
+            async def load_records(self, source, ctx):
+                return RecordBatch(
+                    open_records=lambda: iter(rows),
+                    columns=list(rows[0]),
+                    document_info=DocumentInfo(uid="items", path=source),
+                )
+
+        store = RecordingGraphStore()
+        removed = AsyncMock(return_value=1)
+        store.drop_node_property = removed
+        pipe = StructuredIngestionPipeline(loader=ListLoader(), graph_store=store)
+        await pipe.run("items", mapping, ctx)
+
+        calls = {(c.args[0], c.args[1], tuple(c.kwargs["ids"])) for c in removed.call_args_list}
+        assert calls == {
+            ("Item", "items__tags", (compute_entity_id("Alpha", "Item"),)),
+        }
+
     async def test_identity_comes_from_the_name(self, pipeline, employees_csv, ctx: Context):
         """One identity scheme for both halves. A row's id is derived from its
         name exactly as a prose mention's is, so "Alice Smith" in a PDF and

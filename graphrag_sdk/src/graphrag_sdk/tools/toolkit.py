@@ -41,6 +41,7 @@ from graphrag_sdk.core.models import (
 from graphrag_sdk.core.providers import Embedder, LLMInterface
 from graphrag_sdk.ingestion.loaders.base import LoaderStrategy
 from graphrag_sdk.retrieval.strategies.multi_path import MultiPathRetrieval
+from graphrag_sdk.storage.ontology_store import OntologyStore
 from graphrag_sdk.tools import files as fs
 from graphrag_sdk.tools import graph_ops as ops
 from graphrag_sdk.tools.errors import ToolError
@@ -718,17 +719,30 @@ class GraphRAGToolkit:
         Derives ``graph_name = f"{base_config.graph_name}__{tenant_id}"`` and
         constructs a dedicated GraphRAG the toolkit owns (closed by
         :meth:`aclose` / ``async with``).
+
+        A tenant ID of ``ontology``, or one ending in ``__ontology``, is
+        refused: its graph name would be another graph's ontology graph
+        (``<graph>__ontology``): tenant ``acme__ontology`` would read and
+        write tenant ``acme``'s ontology, and tenant ``ontology`` the base
+        graph's.
         """
         if not _TENANT_RE.fullmatch(tenant_id):
             raise ValueError(
                 "tenant_id must match ^[A-Za-z0-9_-]{1,64}$ (it becomes part "
                 f"of the graph name); got {tenant_id!r}"
             )
+        graph_name = f"{base_config.graph_name}__{tenant_id}"
+        suffix = OntologyStore.ONTOLOGY_GRAPH_SUFFIX
+        if graph_name.endswith(suffix):
+            owner = graph_name[: -len(suffix)]
+            raise ValueError(
+                f"tenant_id {tenant_id!r} would name the graph {graph_name!r}, which "
+                f"holds the ontology of the graph {owner!r}. A tenant ID may not be "
+                f"{suffix.lstrip('_')!r} or end in {suffix!r}."
+            )
         from graphrag_sdk.api.main import GraphRAG  # local import: avoid cycle
 
-        config = dataclasses.replace(
-            base_config, graph_name=f"{base_config.graph_name}__{tenant_id}"
-        )
+        config = dataclasses.replace(base_config, graph_name=graph_name)
         rag = GraphRAG(
             connection=config,
             llm=llm,

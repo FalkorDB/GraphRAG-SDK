@@ -1292,6 +1292,38 @@ class TestContentHashRequiresCompleteWrites:
         # The run itself still reports what it attempted.
         assert result.chunks_indexed == 3
 
+    async def test_short_relationship_count_is_not_reported_as_created(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """An edge the store dropped must not appear in relationships_created (#472 item 8)."""
+
+        class RelExtractor(StubExtractor):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[
+                        GraphNode(id="e1", label="Entity", properties={"name": "Test"}),
+                        GraphNode(id="e2", label="Entity", properties={"name": "Other"}),
+                    ],
+                    relationships=[
+                        GraphRelationship(start_node_id="e1", end_node_id="e2", type="RELATED_TO")
+                    ],
+                )
+
+        def _write(rels):
+            # Drop the extracted relationship; leave the lexical edges and the
+            # mention edges alone.
+            if any(getattr(rel, "type", None) == "RELATED_TO" for rel in rels):
+                return 0
+            return len(rels)
+
+        mock_graph_store.upsert_relationships = AsyncMock(side_effect=_write)
+        result = await self._pipeline(
+            mock_graph_store, mock_vector_store, extractor=RelExtractor()
+        ).run("r.txt", ctx)
+
+        assert any(s.startswith("relationships 0/") for s in result.metadata["incomplete_writes"])
+        assert result.relationships_created == result.metadata["mention_edges_created"]
+
     async def test_short_mention_count_withholds_the_hash(
         self, ctx, mock_graph_store, mock_vector_store
     ):
@@ -1315,6 +1347,32 @@ class TestContentHashRequiresCompleteWrites:
 
         assert not self._hash_written(mock_graph_store)
         assert result.metadata["incomplete_writes"] == ["mentions 2/3"]
+
+    async def test_short_mention_count_is_not_reported_as_created(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """A mention edge the store dropped must not appear in relationships_created."""
+        from graphrag_sdk.core.models import EntityMention
+
+        class MentionExtractor(StubExtractor):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[GraphNode(id="e1", label="Entity", properties={"name": "Alice"})],
+                    relationships=[],
+                    mentions=[EntityMention(entity_id="e1", chunk_id=c.uid) for c in chunks.chunks],
+                )
+
+        def _drop_one_mention(rels):
+            return len(rels) - 1 if rels and rels[0].type == "MENTIONED_IN" else len(rels)
+
+        mock_graph_store.upsert_relationships = AsyncMock(side_effect=_drop_one_mention)
+        result = await self._pipeline(
+            mock_graph_store, mock_vector_store, extractor=MentionExtractor()
+        ).run("r.txt", ctx)
+
+        assert result.metadata["incomplete_writes"] == ["mentions 2/3"]
+        assert result.metadata["mention_edges_created"] == 2
+        assert result.relationships_created == 2
 
     @pytest.mark.parametrize(
         "dropped",

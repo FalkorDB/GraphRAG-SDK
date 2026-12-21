@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 from datetime import date, datetime
 from typing import Any
 
@@ -44,6 +45,7 @@ from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
     GLiNERExtractor,
     LLMExtractor,
     _build_spans,
+    _json_text,
     _strip_markdown_fences,
     compute_entity_id,
     is_valid_entity_name,
@@ -382,16 +384,29 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
         if pt == "INTEGER":
             if isinstance(value, bool):
                 return False, None
-            return True, int(float(value))
+            number = float(value)
+            # int() of inf raises OverflowError, which used to fail the whole
+            # ingest (#421); NaN raises ValueError. Drop both like any bad value.
+            if not math.isfinite(number):
+                return False, None
+            return True, int(number)
         if pt == "FLOAT":
             if isinstance(value, bool):
                 return False, None
-            return True, float(value)
+            number = float(value)
+            # "NaN" and "inf" parse as floats but are not values (#436).
+            if not math.isfinite(number):
+                return False, None
+            return True, number
         if pt == "BOOLEAN":
             if isinstance(value, bool):
                 return True, value
             if isinstance(value, (int, float)):
-                return True, bool(value)
+                # Only 0 and 1 mean false and true, as for the strings
+                # "0" and "1"; bool() would read 2 or -1 as true.
+                if value in (0, 1):
+                    return True, bool(value)
+                return False, None
             if isinstance(value, str):
                 v = value.strip().lower()
                 if v in {"true", "yes", "y", "1"}:
@@ -423,7 +438,7 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
             if isinstance(value, (list, tuple, set)):
                 return True, list(value)
             return True, [value]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, None
     return False, None
 
@@ -1093,14 +1108,14 @@ class GraphExtraction(ExtractionStrategy):
         for item in data.get("entities", []):
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name", "")).strip()
+            name = _json_text(item, "name")
             if not is_valid_entity_name(name, entity_types):
                 continue
-            raw_type = str(item.get("type", "")).strip()
+            raw_type = _json_text(item, "type")
             if "/" in raw_type or "(" in raw_type or ")" in raw_type:
                 continue
             etype = label_for_type(raw_type, entity_types)
-            description = str(item.get("description", "")).strip()
+            description = _json_text(item, "description")
 
             declared = ent_props_by_label.get(etype, {})
             attributes: dict[str, Any] = {}
@@ -1124,9 +1139,9 @@ class GraphExtraction(ExtractionStrategy):
         for item in data.get("relationships", []):
             if not isinstance(item, dict):
                 continue
-            source = str(item.get("source", "")).strip()
-            target = str(item.get("target", "")).strip()
-            rel_type = str(item.get("type", "")).strip()
+            source = _json_text(item, "source")
+            target = _json_text(item, "target")
+            rel_type = _json_text(item, "type")
             if not source or not target or not rel_type:
                 continue
             if not is_valid_entity_name(source, entity_types) or not is_valid_entity_name(
@@ -1134,7 +1149,7 @@ class GraphExtraction(ExtractionStrategy):
             ):
                 continue
 
-            description = str(item.get("description", "")).strip()
+            description = _json_text(item, "description")
 
             extra: dict[str, Any] = {}
             spans = _build_spans(item, source_chunk_id, "span_start", "span_end")
