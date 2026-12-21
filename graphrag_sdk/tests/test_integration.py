@@ -7,6 +7,7 @@ import os
 import pytest
 
 from graphrag_sdk.core.providers import Embedder
+from graphrag_sdk.ingestion.pipeline import content_hash
 
 from .conftest import falkordb_test_server
 from .dedup_sim import SameSpellingJudge
@@ -1339,3 +1340,127 @@ class TestIncrementalUpdateInvariants:
         assert result.result_set[0][0] == 1, (
             "writing the same fact twice must still MERGE onto one edge"
         )
+
+
+async def _document_chunk_texts(rag, document_id: str) -> list[str]:
+    result = await rag._graph_store.query_raw(
+        "MATCH (:Document {id: $id})-[]-(c:Chunk) RETURN c.text ORDER BY c.text",
+        {"id": document_id},
+    )
+    return [row[0] for row in result.result_set]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+class TestIngestOfChangedDocument:
+    """``ingest()`` of changed content under an existing id replaces it (#370).
+
+    Before the fix the new chunks were written beside the old ones, so the
+    Document held both versions and the old version's entities stayed.
+    """
+
+    async def test_changed_text_replaces_old_chunks_and_entities(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        from graphrag_sdk.core.models import UpdateResult
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Old Auditor", "Person", "v1 only")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp reported revenue of 5 million dollars in 2024."
+        v2 = "Acme Corp reported revenue of 6 million dollars in 2024."
+
+        await rag.ingest(text=v1, document_id="report")
+        assert await _document_chunk_texts(rag, "report") == [v1]
+
+        result = await rag.ingest(text=v2, document_id="report")
+
+        assert await _document_chunk_texts(rag, "report") == [v2]
+        assert await _entity_count(rag, "Old Auditor") == 0
+        assert await _entity_count(rag, "Acme Corp") == 1
+        assert isinstance(result, UpdateResult)
+        assert result.replaced_existing and not result.no_op
+        assert result.chunks_deleted == 1
+        record = await rag._graph_store.get_document_record("report")
+        assert record.content_hash == content_hash(v2)
+
+        # Unchanged content is still the ingest no-op, not an update.
+        again = await rag.ingest(text=v2, document_id="report")
+        assert again.metadata.get("skipped_unchanged") is True
+        assert await _document_chunk_texts(rag, "report") == [v2]
+
+    async def test_changed_file_replaces_old_chunks(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.loaders.text_loader import TextLoader
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        path = tmp_path / "report.txt"
+        path.write_text("Acme Corp opened an office in Paris.")
+        await rag.ingest(str(path))
+
+        loads: list[str] = []
+        original_load = TextLoader.load
+
+        async def counting_load(self_loader, source, ctx):
+            loads.append(source)
+            return await original_load(self_loader, source, ctx)
+
+        monkeypatch.setattr(TextLoader, "load", counting_load)
+        path.write_text("Acme Corp opened an office in Berlin.")
+        result = await rag.ingest(str(path))
+
+        assert len(loads) == 1, "the edited file must be loaded once, not again by update()"
+
+        doc_id = result.document_info.uid
+        assert await _document_chunk_texts(rag, doc_id) == ["Acme Corp opened an office in Berlin."]
+        record = await rag._graph_store.get_document_record(doc_id)
+        assert os.path.normpath(record.path) == os.path.normpath(str(path))
+
+    async def test_changed_text_with_auto_plan_replaces_old_chunks(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        from graphrag_sdk.ingestion.ingestion_planner import HeuristicIngestionPlanner
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        planner = HeuristicIngestionPlanner()
+        await rag.ingest(
+            text="Acme Corp hired Alice.", document_id="memo", auto=True, planner=planner
+        )
+
+        result = await rag.ingest(
+            text="Acme Corp hired Bob.", document_id="memo", auto=True, planner=planner
+        )
+
+        assert await _document_chunk_texts(rag, "memo") == ["Acme Corp hired Bob."]
+        assert result.metadata["plan"]["plan"] is not None
+
+    async def test_batch_ingest_of_changed_file_replaces_old_chunks(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path
+    ):
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        path = tmp_path / "notes.txt"
+        path.write_text("Acme Corp sells widgets.")
+        await rag.ingest([str(path)])
+
+        path.write_text("Acme Corp sells gadgets.")
+        [result] = await rag.ingest([str(path)])
+
+        assert not isinstance(result, Exception), result
+        assert await _document_chunk_texts(rag, result.document_info.uid) == [
+            "Acme Corp sells gadgets."
+        ]
