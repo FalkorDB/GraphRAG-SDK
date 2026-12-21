@@ -16,10 +16,20 @@ from graphrag_sdk.utils.cypher import cosine_distance, not_a_vector
 logger = logging.getLogger(__name__)
 
 #: Properties never returned to a caller: vectors and bulky bookkeeping —
-#: among it the description's piece count, and an earlier version's
+#: among it the description's piece count, an earlier version's
 #: ``descriptions`` list, the same text as the ``description`` every card
-#: already shows.
-_BULKY_PROPS = frozenset({"source_chunk_ids", "spans", "descriptions", "description_piece_count"})
+#: already shows, and a relationship's record of what each document said.
+_BULKY_PROPS = frozenset(
+    {
+        "source_chunk_ids",
+        "spans",
+        "descriptions",
+        "description_piece_count",
+        "said_chunk_ids",
+        "said_facts",
+        "said_descriptions",
+    }
+)
 #: An entity card's properties also leave out what the card already shows or
 #: what only the SDK reads: the bulky properties above, description, dedup
 #: and table bookkeeping, and the extracted ``type`` (the card's label).

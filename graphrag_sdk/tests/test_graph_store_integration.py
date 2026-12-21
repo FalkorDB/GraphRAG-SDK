@@ -172,3 +172,104 @@ class TestOneKeyTwiceInOneCall:
             )
         ).result_set
         assert rows == [[["c1", "c2"]], [["c3"]]]
+
+
+def _works_at(chunk: str, fact: str, description: str) -> GraphRelationship:
+    return GraphRelationship(
+        start_node_id="alice",
+        end_node_id="acme",
+        type="RELATES",
+        properties={
+            "rel_type": "WORKS_AT",
+            "fact": fact,
+            "description": description,
+            "src_name": "Alice",
+            "tgt_name": "Acme",
+            "source_chunk_ids": [chunk],
+        },
+    )
+
+
+class TestRemovingAChunkTakesItsTextOffASharedRelationship:
+    """A RELATES edge two documents support keeps the text of whichever wrote
+    last; removing that document's chunks puts back what the other said."""
+
+    @pytest.fixture
+    async def people(self, store):
+        await store.upsert_nodes(
+            [
+                GraphNode(id="alice", label="Person", properties={"name": "Alice"}),
+                GraphNode(id="acme", label="Organization", properties={"name": "Acme"}),
+            ]
+        )
+        return store
+
+    async def _edge(self, store):
+        result = await store._conn.query(
+            "MATCH ()-[r:RELATES]->() RETURN r.fact, r.description, r.source_chunk_ids, "
+            "r.embedding IS NULL"
+        )
+        return result.result_set
+
+    async def test_the_remaining_writers_text_comes_back(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
+    async def test_the_per_item_fallback_records_the_same(self, people, monkeypatch):
+        real = people._conn.query
+
+        async def batch_fails(query, params=None, **kw):
+            if query.startswith("UNWIND $batch") and "RELATES" in query:
+                raise RuntimeError("batch refused")
+            return await real(query, params, **kw)
+
+        monkeypatch.setattr(people._conn, "query", batch_fails)
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        monkeypatch.setattr(people._conn, "query", real)
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
+    async def test_rewriting_a_chunk_replaces_its_entry(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        await people.upsert_relationships([_works_at("c1", "manager", "d-manager")])
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [["CEO", "d-CEO", ["c2"], True]]
+
+    async def test_text_a_remaining_writer_still_says_keeps_its_embedding(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        await people._conn.query("MATCH ()-[r:RELATES]->() SET r.embedding = vecf32([0.5, 0.5])")
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [["CEO", "d-CEO", ["c2"], False]]
+
+    async def test_an_edge_left_to_a_table_gets_the_bare_fact(self, people):
+        await people.upsert_relationships([_works_at("c1", "CEO", "d-CEO")])
+        await people._conn.query("MATCH ()-[r:RELATES]->() SET r.structured_sources = ['table-a']")
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [["(Alice, WORKS_AT, Acme)", "", [], True]]
+
+    async def test_an_edge_written_before_the_record_is_left_as_it_was(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        await people._conn.query(
+            "MATCH ()-[r:RELATES]->() "
+            "SET r.said_chunk_ids = null, r.said_facts = null, r.said_descriptions = null"
+        )
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["CEO", "d-CEO", ["c1"], True]]

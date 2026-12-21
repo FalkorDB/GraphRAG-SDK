@@ -500,6 +500,36 @@ async def test_relates_collapse_keeps_survivor_fact_when_duplicate_has_none(grap
     ]
 
 
+async def test_relates_collapse_keeps_what_each_document_said(graph):
+    await graph.query_raw(
+        "CREATE (s:__Entity__:Person {id: 's', name: 'Tim Cook'}), "
+        "(d:__Entity__:Person {id: 'd', name: 'Timothy Cook'}), "
+        "(apple:__Entity__:Organization {id: 'apple', name: 'Apple'}), "
+        "(s)-[:RELATES {rel_type: 'LEADS', fact: 'f1', description: 'd1', "
+        "  source_chunk_ids: ['c1'], said_chunk_ids: ['c1'], said_facts: ['f1'], "
+        "  said_descriptions: ['d1']}]->(apple), "
+        "(d)-[:RELATES {rel_type: 'LEADS', fact: 'f2', description: 'd2', "
+        "  source_chunk_ids: ['c2'], said_chunk_ids: ['c2'], said_facts: ['f2'], "
+        "  said_descriptions: ['d2']}]->(apple), "
+        "(s)-[:RELATES {rel_type: 'OWNS', source_chunk_ids: ['c1']}]->(apple), "
+        "(d)-[:RELATES {rel_type: 'OWNS', source_chunk_ids: ['c2']}]->(apple)"
+    )
+    store = await held(graph)
+    plan_run = await one_absorb_plan(store)
+    assert await absorb(store, graph, plan_run) == APPLIED
+
+    res = await rows(
+        graph,
+        "MATCH (:__Entity__ {id: 's'})-[r:RELATES]->(:__Entity__ {id: 'apple'}) "
+        "RETURN r.rel_type, r.said_chunk_ids, r.said_facts, r.said_descriptions "
+        "ORDER BY r.rel_type",
+    )
+    assert res == [
+        ["LEADS", ["c1", "c2"], ["f1", "f2"], ["d1", "d2"]],
+        ["OWNS", None, None, None],
+    ]
+
+
 async def test_a_relates_upsert_after_a_collapse_replaces_the_piece_count(graph):
     """A collapse stores a joined description with its piece count. An upsert
     that replaces the description replaces the count too; one without a

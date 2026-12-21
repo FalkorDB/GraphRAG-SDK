@@ -394,6 +394,19 @@ MAX_DESCRIPTION_MEMBERS = 20
 SAID_VERSION_KEY = "said_version"
 SAID_VERSION = 1
 
+#: On a RELATES edge, what each document's write said: three parallel lists,
+#: one entry per write that carried a fact and source chunks -- the write's
+#: first source chunk, and the fact and description it wrote. The edge's own
+#: ``fact`` and ``description`` are the last write's; when a delete or an
+#: update removes a document's chunks, its entries go and text only they
+#: supported is rebuilt from the entries left
+#: (``GraphStore.delete_stale_relationships``). An edge an earlier version
+#: wrote has none until its next write.
+SAID_CHUNKS_KEY = "said_chunk_ids"
+SAID_FACTS_KEY = "said_facts"
+SAID_DESCRIPTIONS_KEY = "said_descriptions"
+RELATES_SAID_KEYS = (SAID_CHUNKS_KEY, SAID_FACTS_KEY, SAID_DESCRIPTIONS_KEY)
+
 
 def _tidy(text: str) -> str:
     """Cypher for ``core.descriptions._tidy``: carriage returns, newlines and
@@ -588,13 +601,15 @@ def _move_block(rel_type: str, direction: str, carried: str = _CARRIED) -> str:
             f"coalesce(ex.structured_sources, []) AS old_sources, "
             f"{description_members('ex')} AS old_ds, ex IS NULL AS no_ex, "
             f"{_described_fact_head('ex')} AS old_dhead, {_fact_head('ex')} AS old_head, "
-            f"{_whole_text('ex')} AS old_whole, ex.fact AS old_fact, ex.embedding AS old_emb "
+            f"{_whole_text('ex')} AS old_whole, ex.fact AS old_fact, ex.embedding AS old_emb, "
+            f"[{', '.join(f'coalesce(ex.{k}, [])' for k in RELATES_SAID_KEYS)}] AS old_said "
             f"WITH {carried}, e, b, old, old_sources, no_ex, old_dhead, old_head, "
-            "old_whole, old_fact, old_emb, "
+            "old_whole, old_fact, old_emb, old_said, "
             f"{combined_descriptions('old_ds', 'e', cap=False)} AS all_ds "
-            f"WITH {carried}, e, b, old, old_sources, no_ex, all_ds, old_fact, old_emb, "
+            f"WITH {carried}, e, b, old, old_sources, no_ex, all_ds, old_fact, old_emb, old_said, "
             f"{all_text} AS all_text, {head} AS fact_head "
             f"WITH {carried}, e, b, old, old_sources, no_ex, all_ds, all_text, old_fact, old_emb, "
+            "old_said, "
             "CASE WHEN no_ex THEN e.fact "
             "WHEN fact_head IS NULL THEN coalesce(e.fact, old_fact) "
             "WHEN all_text IS NULL THEN fact_head "
@@ -614,6 +629,14 @@ def _move_block(rel_type: str, direction: str, carried: str = _CARRIED) -> str:
             f"ELSE {description_count_of('all_ds')} END, "
             "nr.descriptions = CASE WHEN no_ex THEN e.descriptions ELSE null END, "
             "nr.fact = new_fact, "
+            # Both edges' records of what each document said: a later delete
+            # of either's document rebuilds the text from what is left.
+            + "".join(
+                f"nr.{k} = CASE WHEN size(old_said[0]) + size(coalesce(e.{SAID_CHUNKS_KEY}, [])) "
+                f"= 0 THEN null ELSE old_said[{i}] + coalesce(e.{k}, []) END, "
+                for i, k in enumerate(RELATES_SAID_KEYS)
+            )
+            +
             # The embedding is of ``fact``: the duplicate's, or the survivor's
             # edge's, still matches when the fact is still that edge's. One
             # not embedded yet gives way to the other's.

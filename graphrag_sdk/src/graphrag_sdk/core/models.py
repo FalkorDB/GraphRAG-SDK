@@ -323,6 +323,10 @@ _RESERVED_ATTRIBUTE_NAMES: frozenset[str] = frozenset(
         # earlier version's list of the pieces.
         "description_piece_count",
         "descriptions",
+        # What each document's write of a relationship said.
+        "said_chunk_ids",
+        "said_facts",
+        "said_descriptions",
     }
 )
 

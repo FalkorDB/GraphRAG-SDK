@@ -37,6 +37,10 @@ from graphrag_sdk.core.models import (
 from graphrag_sdk.storage.deduplicator import properties_to_carry
 from graphrag_sdk.storage.merge_query import (
     MAX_DESCRIPTION_MEMBERS,
+    RELATES_SAID_KEYS,
+    SAID_CHUNKS_KEY,
+    SAID_DESCRIPTIONS_KEY,
+    SAID_FACTS_KEY,
     SAID_VERSION,
     SAID_VERSION_KEY,
     combined_descriptions,
@@ -173,6 +177,30 @@ _DESCRIPTION_SUMMARY_PROMPT = (
 # 500-key lookup on a 1M-node label scanned the label once per key and timed
 # out. A 1M-node range index builds in about 1.5 s.
 _INDEX_READY_WAIT_S = 60.0
+
+
+def _relates_said(incoming: str) -> tuple[str, str]:
+    """Cypher recording what one RELATES write said (``RELATES_SAID_KEYS``):
+    the old lists to read before the write, and the SET items that replace the
+    entry of the write's first source chunk, or add one. ``contrib`` is the
+    write's ``source_chunk_ids``; a write without a fact or chunks records
+    nothing."""
+    read = ", " + ", ".join(f"coalesce(r.{k}, []) AS old_{k}" for k in RELATES_SAID_KEYS)
+    has = f"{incoming}.fact IS NOT NULL AND size(contrib) > 0"
+    kept = (
+        f"[i IN range(0, size(old_{SAID_CHUNKS_KEY}) - 1) "
+        f"WHERE old_{SAID_CHUNKS_KEY}[i] <> contrib[0]]"
+    )
+    new = {
+        SAID_CHUNKS_KEY: "contrib[0]",
+        SAID_FACTS_KEY: f"{incoming}.fact",
+        SAID_DESCRIPTIONS_KEY: f"coalesce({incoming}.description, '')",
+    }
+    write = "".join(
+        f", r.{k} = CASE WHEN {has} THEN [i IN {kept} | old_{k}[i]] + [{new[k]}] ELSE r.{k} END"
+        for k in RELATES_SAID_KEYS
+    )
+    return read, write
 
 
 class GraphStore:
@@ -1234,6 +1262,11 @@ class GraphStore:
             for incoming in ("item.properties", "props")
         )
 
+        # What each document's write said, so removing one document's chunks
+        # can take its text off an edge another document still supports.
+        batch_said_read, batch_said_write = _relates_said("item.properties")
+        item_said_read, item_said_write = _relates_said("props")
+
         count = 0
         for rel_type, group in by_type.items():
             safe_rel_type = sanitize_cypher_label(rel_type)
@@ -1347,11 +1380,12 @@ class GraphStore:
                         f"     coalesce(item.properties.source_chunk_ids, []) AS contrib, "
                         f"     coalesce(r.structured_sources, []) AS old_sources, "
                         f"     coalesce(item.properties.structured_sources, []) AS sources"
-                        f"{old_snapshot} "
+                        f"{batch_said_read}{old_snapshot} "
                         f"SET r += item.properties "
                         f"SET r.source_chunk_ids = old + [c IN contrib WHERE NOT c IN old], "
                         f"    r.structured_sources = old_sources + "
                         f"[s IN sources WHERE NOT s IN old_sources]"
+                        f"{batch_said_write}"
                         f"{batch_piece_count}"
                         f"{batch_snapshot}"
                     )
@@ -1407,12 +1441,13 @@ class GraphStore:
                                 f"     coalesce($properties.source_chunk_ids, []) AS contrib, "
                                 f"     coalesce(r.structured_sources, []) AS old_sources, "
                                 f"     coalesce($properties.structured_sources, []) AS sources"
-                                f"{old_snapshot} "
+                                f"{item_said_read}{old_snapshot} "
                                 f"SET r += props "
                                 f"SET r.source_chunk_ids = old + "
                                 f"[c IN contrib WHERE NOT c IN old], "
                                 f"    r.structured_sources = old_sources + "
                                 f"[s IN sources WHERE NOT s IN old_sources]"
+                                f"{item_said_write}"
                                 f"{item_piece_count}"
                                 f"{item_snapshot}"
                             )
@@ -2458,6 +2493,7 @@ class GraphStore:
                 "RETURN count(r) AS n",
                 {"ids": batch},
             )
+            await self._rebuild_relationship_text(batch, old_chunk_ids)
             # An edge a relationship table still owns survives without its
             # last chunk; it is no longer embedded (see embed_relationships),
             # so its old vector goes too rather than keep taking search slots.
@@ -2474,6 +2510,51 @@ class GraphStore:
             )
             deleted += r.result_set[0][0] if r.result_set else 0
         return deleted
+
+    async def _rebuild_relationship_text(
+        self, candidate_ids: list[str], old_chunk_ids: list[str]
+    ) -> None:
+        """Take the removed chunks' entries off the surviving RELATES edges'
+        records of what each document said (``RELATES_SAID_KEYS``), and
+        rebuild a ``fact`` no entry left says.
+
+        The edge's text is the last write's, so once that write's document is
+        gone it is replaced by the latest remaining entry's fact and
+        description. With no entry left (the rest of its support is a
+        relationship table, or documents an earlier version wrote) it becomes
+        the bare ``(source, TYPE, target)``, the form a table writes. Text an
+        entry still says stays, embedding and all; a rebuilt edge loses its
+        embedding, so finalize() embeds the new fact.
+        """
+        c, f, d = RELATES_SAID_KEYS
+        await self._conn.query(
+            "UNWIND $ids AS eid "
+            "MATCH (e:__Entity__ {id: eid})-[r:RELATES]-(:__Entity__) "
+            f"WHERE any(x IN coalesce(r.{c}, []) WHERE x IN $old_chunks) "
+            "WITH DISTINCT r "
+            "MATCH (a)-[r]->(b) "
+            f"WITH a, b, r, coalesce(r.{c}, []) AS sc, coalesce(r.{f}, []) AS sf, "
+            f"coalesce(r.{d}, []) AS sd "
+            "WITH a, b, r, sf, sd, sc, "
+            "[i IN range(0, size(sc) - 1) WHERE NOT sc[i] IN $old_chunks] AS kept "
+            "WITH a, b, r, [i IN kept | sc[i]] AS ids, [i IN kept | sf[i]] AS facts, "
+            "[i IN kept | sd[i]] AS ds "
+            "WITH r, ids, facts, ds, NOT coalesce(r.fact, '') IN facts AS stale, "
+            "CASE WHEN size(facts) > 0 THEN facts[size(facts) - 1] "
+            "ELSE '(' + coalesce(r.src_name, a.name, a.id) + ', ' + "
+            "coalesce(r.rel_type, '') + ', ' + coalesce(r.tgt_name, b.name, b.id) + ')' "
+            "END AS rebuilt, "
+            "CASE WHEN size(ds) > 0 THEN ds[size(ds) - 1] ELSE '' END AS rebuilt_d "
+            f"SET r.{c} = ids, r.{f} = facts, r.{d} = ds, "
+            "r.embedding = CASE WHEN stale AND coalesce(r.fact, '') <> rebuilt "
+            "THEN null ELSE r.embedding END, "
+            "r.fact = CASE WHEN stale THEN rebuilt ELSE r.fact END, "
+            "r.description = CASE WHEN stale THEN rebuilt_d ELSE r.description END, "
+            f"r.{DESCRIPTION_COUNT_KEY} = CASE WHEN stale THEN null "
+            f"ELSE r.{DESCRIPTION_COUNT_KEY} END, "
+            "r.descriptions = CASE WHEN stale THEN null ELSE r.descriptions END",
+            {"ids": candidate_ids, "old_chunks": old_chunk_ids},
+        )
 
     async def strip_stale_provenance(
         self,

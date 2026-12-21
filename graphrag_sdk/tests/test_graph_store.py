@@ -1593,9 +1593,12 @@ class TestGraphStoreDocumentLifecycle:
         """
         mock_connection.query = AsyncMock(return_value=MagicMock(result_set=[[0]]))
         await graph_store.delete_stale_relationships(["unit-1"], ["chunk-1"])
-        strip, delete, unembed = (call[0][0] for call in mock_connection.query.call_args_list)
+        strip, delete, rebuild, unembed = (
+            call[0][0] for call in mock_connection.query.call_args_list
+        )
         assert "SET r.source_chunk_ids = remaining" in strip
         assert "DELETE r" in delete
+        assert "r.said_chunk_ids = ids" in rebuild
         assert "AND size(r.source_chunk_ids) = 0 " in delete
         assert "AND size(coalesce(r.structured_sources, [])) = 0 " in delete
         # The survivor a table still owns loses its document-era embedding:
