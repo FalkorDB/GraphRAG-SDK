@@ -128,6 +128,16 @@ class ScriptedExtractor(ExtractionStrategy):
         return GraphData(nodes=list(nodes.values()), relationships=rels, mentions=mentions)
 
 
+class _FailAliceExtractor(ScriptedExtractor):
+    """Reports the C_ALICE chunk as failed, as an unusable NER reply does."""
+
+    async def extract(self, chunks: TextChunks, ontology, ctx) -> GraphData:
+        ok = [c for c in chunks.chunks if c.text != C_ALICE]
+        data = await super().extract(TextChunks(chunks=ok), ontology, ctx)
+        data.failed_chunks = [c.uid for c in chunks.chunks if c.text == C_ALICE]
+        return data
+
+
 # ── Snapshot helpers ────────────────────────────────────────────────
 
 
@@ -580,6 +590,49 @@ class TestChunkCacheEdges:
         assert "cache_stats" not in result.metadata
         assert ex.seen_chunk_texts[before:] == []
 
+    async def test_incomplete_reingest_clears_previous_hash(self, make_rag):
+        """An incomplete ingest of changed text must not keep the old hash.
+
+        The old hash certified chunks that are no longer the only ones
+        stored, and a cached update would trust it and copy the failed
+        chunk's empty extraction as complete.
+        """
+        rag = make_rag()
+        await rag.ingest(
+            text=C_CAROL,
+            document_id="doc",
+            chunker=SepChunking(),
+            extractor=ScriptedExtractor(),
+            resolver=ExactMatchResolution(),
+        )
+        assert (await rag._graph_store.get_document_record("doc")).content_hash
+
+        text = SEP.join([C_ALICE, C_CAROL])
+        first = await rag.ingest(
+            text=text,
+            document_id="doc",
+            chunker=SepChunking(),
+            extractor=_FailAliceExtractor(),
+            resolver=ExactMatchResolution(),
+        )
+        assert first.metadata.get("incomplete_writes")
+        assert not (await rag._graph_store.get_document_record("doc")).content_hash
+
+        ex = ScriptedExtractor()
+        result = await rag.update(
+            text=text,
+            document_id="doc",
+            chunker=SepChunking(),
+            extractor=ex,
+            resolver=ExactMatchResolution(),
+            cache_unchanged_chunks=True,
+        )
+        assert C_ALICE in ex.seen_chunk_texts
+        assert result.metadata["cache_stats"]["cached_chunks"] == 0
+        assert {"Alice", "Acme"} <= {e[0] for e in (await _snapshot(rag))["entities"]}
+        assert (await rag._graph_store.get_document_record("doc")).content_hash
+        await _assert_no_dangling_provenance(rag)
+
     async def test_cache_not_trusted_after_incomplete_ingest(self, make_rag):
         """A document whose last write was incomplete has no content hash.
 
@@ -589,20 +642,13 @@ class TestChunkCacheEdges:
         hash on an empty chunk and the retry would never happen.
         """
 
-        class FailAliceExtractor(ScriptedExtractor):
-            async def extract(self, chunks: TextChunks, ontology, ctx) -> GraphData:
-                ok = [c for c in chunks.chunks if c.text != C_ALICE]
-                data = await super().extract(TextChunks(chunks=ok), ontology, ctx)
-                data.failed_chunks = [c.uid for c in chunks.chunks if c.text == C_ALICE]
-                return data
-
         text = SEP.join([C_ALICE, C_CAROL])
         rag = make_rag()
         first = await rag.ingest(
             text=text,
             document_id="doc",
             chunker=SepChunking(),
-            extractor=FailAliceExtractor(),
+            extractor=_FailAliceExtractor(),
             resolver=ExactMatchResolution(),
         )
         assert first.metadata.get("incomplete_writes")

@@ -2344,6 +2344,19 @@ class GraphStore:
             {"id": document_id},
         )
 
+    async def clear_document_content_hash(self, document_id: str) -> None:
+        """Remove ``content_hash`` from a Document, if it has one.
+
+        A run that writes new chunks onto a stored Document calls this first:
+        the hash certified the chunks of an earlier complete run, and kept
+        through a run that turns out incomplete, it would certify chunks
+        whose extraction failed.
+        """
+        await self._conn.query(
+            "MATCH (d:Document {id: $id}) REMOVE d.content_hash",
+            {"id": document_id},
+        )
+
     async def mark_document_pending_delete(
         self,
         document_id: str,
