@@ -7,6 +7,80 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
+  ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
+  returned for a BOOLEAN attribute went through `bool()`, so `2`, `-1` or
+  `0.5` was stored as `true`. Now only `0` and `1` (including `0.0` and
+  `1.0`) become `false` and `true`, like the strings `"0"` and `"1"`. Any
+  other number is dropped like any value that cannot be coerced: the property
+  is left out of the write, so a new entity has no value for it and an
+  existing entity keeps the value it already has.
+- Grounded discovery skips the relation lookup when no entity type is detected.
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
+  A negative size made batch embedding return `[]` without calling the
+  provider, and zero raised a `range()` error on the first batch call. Both now
+  raise `ValueError` when constructed.
+- **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
+  cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
+  item 14). The caller and the cache shared one list; each call now returns a copy.
+- **An uppercase planner correction now wins over the draft before it**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
+  `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
+  `sentence`, because the object was chosen before its values were lowercased.
+- **`CsvRecordLoader.load_records()` no longer blocks the event loop**
+  ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
+  reads and checks the whole file now runs in a thread, as the text, Markdown
+  and PDF loaders already do, so other coroutines keep running meanwhile.
+- The cosine reranker rejects a negative `top_k` instead of silently slicing results.
+- Graph statistics count a node once under each label it carries.
+- DBpedia label lookups escape control characters in SPARQL string literals.
+- Coreference no longer rewrites object `her` as a possessive pronoun.
+- **A `.markdown` file is parsed as Markdown, like `.md`**
+  ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
+  loaders for ingestion and ontology discovery and the files tool only checked
+  `.md`, so a `.markdown` file was read as plain text with no headers or
+  sections. As with `.md`, loading a `.markdown` file now needs the optional
+  `markdown-it-py` parser (`pip install graphrag-sdk[markdown]`); without it,
+  the load fails instead of falling back to plain text.
+- **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.
+- **`ingest(files=...)` takes a file path as given**
+  ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
+  trailing spaces were stripped, so the listed ` report.txt` read its sibling
+  `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
+- **A `datetime` in a `DATE` column is stored as the day**, not with its time of
+  day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
+  as a date written as text.
+  Values already stored keep their timestamp strings: refresh a node table with
+  `update(..., force=True)` and its original record loader, and ingest a
+  relationship table's source again.
+- **The default GLiNER entity extractor loads again on a fresh install.**
+  torch 2.16.0 (17 Dec 2026) removed `torch.jit.script`, and gliner holds
+  transformers below 5.23, whose DeBERTa module uses it at import, so
+  `GLiNER.from_pretrained()` raised `ModelLoadError` (`module 'torch.jit' has
+  no attribute 'script'`) and ingestion with the default extractor failed. The
+  SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
+  `"torch<2.16"` to work around it.
+
+## [1.8.0] - 2026-12-16
+
+Security fixes from a review of the SDK: text-to-Cypher runs its query
+read-only, a PDF is limited to 10,000 pages and 50,000,000 characters of
+text, the MCP server can serve HTTPS and limits the tool calls it runs at
+once (16) and its SSE connections (32), and on Windows a file reached through
+a link swapped into `files_root` is refused. Three changes can break a setup
+that worked before: a PDF over either limit is refused,
+`ConnectionConfig.from_url()` decodes percent-encoded credentials, and an MCP
+client that runs more than 16 tool calls at once gets busy errors for the
+extra ones. `update()` no longer loses facts when two chunks of a document
+repeat their text or when extraction is incomplete, a chunker's or document's
+metadata no longer overwrites their own fields, and `ContextualChunking`
+counts tokens with its base chunker's tokenizer.
+
 ### Security
 
 - **Text-to-Cypher runs the generated query read-only.** With
@@ -120,6 +194,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
   configured encoding** instead of a bare `UnicodeDecodeError`, matching
   `TextLoader`.
+- **`ContextualChunking` counts tokens with its base chunker's tokenizer**
+  ([#445](https://github.com/FalkorDB/GraphRAG-SDK/issues/445)). With a
+  custom `base_chunker`, the `max_document_tokens` cut and the `token_count`
+  metadata always used `cl100k_base`, so a chunker on another encoding
+  (`SentenceTokenCapChunking(encoding_name="o200k_base")`) was measured in
+  the wrong tokens. The base chunker's `encoding_name` is now used, with
+  `cl100k_base` for a chunker that has none, and an `encoding_name` given
+  next to `base_chunker` is accepted as an override instead of refused.
+- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
+  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
+  password with a reserved character has to be percent-encoded in a URL, and
+  it was passed on still encoded:
+  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
+  user `user%40example.com` and the password `p%3Ass`, not the credentials
+  the URL stands for. Both are now decoded once, as redis-py's own
+  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
+  A `+` stays a `+`, and a `%` that does not start an escape is kept.
+  **Breaking:** a user or password that holds a literal `%` followed by two
+  hex digits must now be written with `%25` in the URL, or passed as the
+  `username` or `password` keyword argument, which is never decoded.
+
+## [1.7.1] - 2026-12-02
+
+### Fixed
+
 - **One edge whose embedding is not a vector no longer empties the relation
   walk** ([#413](https://github.com/FalkorDB/GraphRAG-SDK/issues/413),
   regression in 1.7.0). Since 1.7.0 the walk ranks edges by their embedding's
@@ -169,23 +268,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   consume text after a `\r`. The mask now stops at either `\r` or `\n`,
   including when a backslash precedes the line break. A quoted value that
   closes is still masked whole, across a `\r` inside it.
-- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
-  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
-  password with a reserved character has to be percent-encoded in a URL, and
-  it was passed on still encoded:
-  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
-  user `user%40example.com` and the password `p%3Ass`, not the credentials
-  the URL stands for. Both are now decoded once, as redis-py's own
-  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
-  A `+` stays a `+`, and a `%` that does not start an escape is kept.
-  **Breaking:** a user or password that holds a literal `%` followed by two
-  hex digits must now be written with `%25` in the URL, or passed as the
-  `username` or `password` keyword argument, which is never decoded.
-
-## [1.7.1] - 2026-11-24
-
-### Fixed
-
+- **Dedup keeps both edges' text when a merge collapses two relationships**
+  ([#371](https://github.com/FalkorDB/GraphRAG-SDK/issues/371)). When two
+  merged entities each had a `RELATES` edge of the same type to the same
+  entity, the edges became one and the duplicate's `description` and `fact`
+  replaced the survivor's, so one side's evidence was lost, from relationship
+  search too (an edge's embedding is built from its `fact`). The collapsed
+  edge now keeps both descriptions, each once, joined with ` | `, and its
+  `fact` is rebuilt from them; `finalize()` embeds it again when it changed.
 - **The SDK imports on Python 3.10 under macOS 27.** scipy 1.15 is the last
   series for Python 3.10, and its macOS wheels include gfortran-built modules
   (PROPACK, three ODE solvers and COBYLA) that the macOS 27 loader refuses: "section

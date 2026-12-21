@@ -70,7 +70,7 @@ Steps 1-7 run **sequentially** (each depends on the previous). Steps 8-9 run **i
 
 **How:** The `LoaderStrategy` ABC handles this. When you pass no `loader=`, the SDK picks one from the file extension:
 - `.pdf` uses `PdfLoader` (PyMuPDF when it is installed via `graphrag-sdk[pdf-fast]`, otherwise `pypdf` from `graphrag-sdk[pdf]`)
-- `.md` uses `MarkdownLoader`, which also parses headers and paragraphs into structural elements (needs `graphrag-sdk[markdown]`)
+- `.md` and `.markdown` use `MarkdownLoader`, which also parses headers and paragraphs into structural elements (needs `graphrag-sdk[markdown]`)
 - `.csv`, `.tsv`, `.psv` and `.tab` leave this pipeline for the [record path](/structured-ingestion)
 - Everything else uses `TextLoader` (UTF-8 by default)
 - If you pass `text=` directly, the loader step is skipped entirely

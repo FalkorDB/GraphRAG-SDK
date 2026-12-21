@@ -2064,7 +2064,12 @@ class GraphRAG:
                 )
                 filled += 1
             if new_edges:
-                await self._graph_store.upsert_relationships(new_edges)
+                written = await self._graph_store.upsert_relationships(new_edges)
+                if _reported_short(written, len(new_edges)):
+                    raise DatabaseError(
+                        f"backfill wrote {written} of {len(new_edges)} {rel_label} edges "
+                        f"for chunk {ctx.chunk_id}"
+                    )
             return BackfillMergeStats(values_filled=filled, values_skipped=skipped)
 
         executor = BackfillExecutor(self.llm, self._graph_store, concurrency=concurrency)
@@ -4121,7 +4126,7 @@ class GraphRAG:
         lower = source.lower()
         if lower.endswith(".pdf"):
             return PdfLoader()
-        if lower.endswith(".md"):
+        if lower.endswith((".md", ".markdown")):
             return MarkdownLoader()
         return TextLoader()
 
@@ -5874,15 +5879,15 @@ class GraphRAG:
         text = re.sub(
             r"^(?:According to|Based on|From) (?:the )?(?:provided |given )?"
             r"(?:context|passages?|texts?|narratives?|information|sources?"
-            r"|documents?|retrieved)[,.]?\s*",
+            r"|documents?|retrieved)\b(?:[,.:]\s*|\s+|$)",
             "",
             text,
             count=1,
             flags=re.IGNORECASE,
         )
         # Remove inline source citations: (Source: ...) or [Source: ...]
-        text = re.sub(r"\s*\(Source:?\s*[^)]*\)", "", text)
-        text = re.sub(r"\s*\[Source:?\s*[^\]]*\]", "", text)
+        text = re.sub(r"\s*\(Sources?(?:(?::|\s+)[^)]*)?\)", "", text)
+        text = re.sub(r"\s*\[Sources?(?:(?::|\s+)[^\]]*)?\]", "", text)
         return text.strip()
 
     # ── Post-ingestion Operations ────────────────────────────────
