@@ -1917,10 +1917,8 @@ class EntityDeduplicator:
                 for miss in self._ambiguous_mentions
                 if miss.id_a in alive and miss.id_b in alive
             ]
-            found = find_near_misses(survivors)
-            if not self._dedup_all:
-                new = set(self._pending_ids)
-                found = [m for m in found if m.id_a in new or m.id_b in new]
+            involving = None if self._dedup_all else set(self._pending_ids)
+            found = find_near_misses(survivors, involving=involving)
             self.near_misses = open_mentions + found
         except Exception:
             # A report is never worth failing a finalize over.

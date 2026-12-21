@@ -14,7 +14,7 @@ from __future__ import annotations
 import logging
 import re
 import unicodedata
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -363,12 +363,17 @@ def find_near_misses(
     entities: Iterable[dict[str, Any]],
     *,
     limit: int = 50,
+    involving: Collection[str] | None = None,
 ) -> list[NearMiss]:
     """Pairs of same-label entities whose names probably denote one thing.
 
     ``entities`` are dicts with ``id``, ``name``, ``label`` and ``is_stub`` — the
     shape the deduplicator already fetches. Comparison is within a label, because
     across labels the pair is a different problem with its own report.
+
+    When ``involving`` is given, only pairs where at least one side's ``id`` is in
+    ``involving`` are considered, so ``limit`` caps relevant pairs rather than
+    pairs a caller would later discard.
 
     Linear in the number of entities, not quadratic. :func:`why_same` accepts a
     pair on one of three grounds, and each implies something the two names
@@ -384,6 +389,12 @@ def find_near_misses(
     quadratic, and it is skipped with a warning rather than allowed to dominate
     a finalize, so an empty report for it reads as "not checked", not "clean".
     """
+    if limit <= 0:
+        return []
+    required = set(involving) if involving is not None else None
+    if required is not None and not required:
+        return []
+
     by_label: dict[str, list[dict[str, Any]]] = {}
     for entity in entities:
         label = (entity.get("label") or "").strip()
@@ -393,7 +404,9 @@ def find_near_misses(
 
     found: list[NearMiss] = []
     for label, group in sorted(by_label.items()):
-        for left, right in _candidate_pairs(label, group):
+        if required is not None and not any(entity["id"] in required for entity in group):
+            continue
+        for left, right in _candidate_pairs(label, group, required=required):
             reason = why_same(left["name"], right["name"], label=label)
             if not reason:
                 continue
@@ -438,9 +451,17 @@ def _blocking_keys(core: list[str], *, initials: bool = True) -> list[tuple[str,
 
 
 def _candidate_pairs(
-    label: str, group: list[dict[str, Any]]
+    label: str,
+    group: list[dict[str, Any]],
+    *,
+    required: set[str] | None = None,
 ) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
-    """Pairs within ``group`` that share a blocking key, each pair once."""
+    """Pairs within ``group`` that share a blocking key, each pair once.
+
+    When ``required`` is provided, blocks containing no required entity ID are
+    skipped before any pairs are generated or stored in ``seen``, and only
+    pairs where at least one side's ``id`` is in ``required`` are emitted.
+    """
     blocks: dict[tuple[str, ...], list[int]] = {}
     initials = _may_name_a_person(label)
     for index, entity in enumerate(group):
@@ -454,6 +475,11 @@ def _candidate_pairs(
     for key, members in sorted(blocks.items()):
         if len(members) < 2:
             continue
+        required_members: set[int] | None = None
+        if required is not None:
+            required_members = {idx for idx in members if group[idx]["id"] in required}
+            if not required_members:
+                continue
         if len(members) > _MAX_PER_LABEL:
             logger.warning(
                 "%s: %d entities reduce to one comparable form (%s); no probable "
@@ -463,13 +489,26 @@ def _candidate_pairs(
                 " ".join(key[1:]),
             )
             continue
-        for position, left in enumerate(members):
-            for right in members[position + 1 :]:
-                pair = (left, right)
-                if pair in seen:
+        if required_members is None:
+            for position, left in enumerate(members):
+                for right in members[position + 1 :]:
+                    pair = (left, right)
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    yield group[left], group[right]
+        else:
+            for left in members:
+                if left not in required_members:
                     continue
-                seen.add(pair)
-                yield group[left], group[right]
+                for right in members:
+                    if right == left:
+                        continue
+                    pair = (left, right) if left < right else (right, left)
+                    if pair in seen:
+                        continue
+                    seen.add(pair)
+                    yield group[pair[0]], group[pair[1]]
 
 
 def _ranked(found: list[NearMiss]) -> list[NearMiss]:

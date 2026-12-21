@@ -186,6 +186,12 @@ def test_last_object_naming_a_strategy_wins():
     assert plan.chunker == "contextual"
 
 
+def test_uppercase_correction_wins():
+    # The correction counts however its value is cased, as "FIXED" alone does.
+    plan = parse_plan('{"chunker": "sentence"} then {"chunker": "FIXED"}')
+    assert plan.chunker == "fixed"
+
+
 # ── Heuristic planner: structural only where it can take effect ─
 
 

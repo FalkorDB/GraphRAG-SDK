@@ -499,8 +499,14 @@ mapping that also declares links.
 | `INTEGER` | `42`, `-7`, `1,234`, `1,234,567`, `12 345` — see [the comma](#numbers-and-the-comma) | anything with a fractional part, including `1,234.56` and a JSON export's `3.7` (never truncated to `3`) |
 | `FLOAT` | `3.14`, `1,234.56`, `1.234,56`, `880,5` | `nan`, `inf`, and the ambiguous `1,234` |
 | `BOOLEAN` | `1`/`0`, `true`/`false`, `t`/`f`, `yes`/`no`, `y`/`n`, `on`/`off` (any case) | anything else |
-| `DATE` | an ISO date or datetime, including a trailing `Z`; stored as an ISO date string (`2019-04-01`), which sorts and compares correctly; a native `datetime` from a custom loader is stored with its time and any offset, so convert it to a `date` first when you need date-only values | anything else |
+| `DATE` | an ISO date or datetime, including a trailing `Z`; stored as an ISO date string (`2019-04-01`), which sorts and compares correctly; a native `date` or `datetime` from a custom loader is stored the same way: a `datetime` keeps only its calendar day, and its time and offset are discarded without converting time zones | anything else |
 | `LIST` | a cell parsed as one CSV row, so a quoted element may contain a comma: `"a,b",c` is two items | — |
+
+Values stored before a `datetime` was written as its day keep their timestamp
+strings. For a node table, an unchanged source and mapping makes `ingest()` a
+no-op, so refresh it with `await rag.update(..., force=True, record_loader=...)`
+and the original record loader. A relationship table is rewritten on every ingest,
+so ingest the source again.
 
 A declared type is enforced when the source is read, so a cell that does not hold
 it fails the ingest with a `MappingError` naming the column and the value, instead

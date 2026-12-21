@@ -232,6 +232,13 @@ class TestClaimChecks:
         g = ground_answer("The penalty is 2% per week, capped at 20% [1].", contract())
         assert g.grounded and g.uncited == [] and g.unsupported == []
 
+    def test_a_thousands_group_with_a_unit_glued_on_is_the_same_figure(self):
+        """``10,000km`` in the evidence supports ``10,000km`` in the answer (#472 item 2)."""
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content="The wall is 10,000km long.")
+        g = ground_answer("The wall is 10,000km long [1].", led)
+        assert g.unsupported == []
+
     def test_figure_missing_from_the_cited_evidence(self):
         g = ground_answer("The penalty is 2% per week, capped at 25% [1].", contract())
         assert g.grounded and [u.missing for u in g.unsupported] == [["25"]]

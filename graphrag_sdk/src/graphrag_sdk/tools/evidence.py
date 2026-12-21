@@ -466,7 +466,10 @@ def _normalise_evidence(content: str) -> str:
     """Evidence text as :func:`_in_evidence` reads it: lower-case, straight
     quotes, no thousands separators, no trailing zeros on decimals."""
     text = content.lower().translate(_QUOTES)
-    return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+    # A thousands separator is dropped even when a unit follows it at once
+    # ("10,000km"): a word boundary after the group is not required, only that
+    # the group is exactly three digits ("1,2345" keeps its comma).
+    return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text))
 
 
 def _in_evidence(term: str, text: str) -> bool:
