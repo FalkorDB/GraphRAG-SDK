@@ -282,8 +282,9 @@ class TestChangedFactDropsItsEmbedding:
 
     async def test_empty_facts_do_not_fill_the_embedding_page(self, store, embedded):
         vectors, _ = embedded
-        # The fact to embed is written between two empty ones, so whichever
-        # order the engine lists them in, a one-edge page starts with one.
+        # The fact to embed is written between two empty ones, so a one-edge
+        # page starts with an empty fact if the engine lists edges oldest- or
+        # newest-first.
         await store.upsert_relationships([self._rel("", rel_type="A")])
         await store.upsert_relationships([self._rel("Alice leads Acme", rel_type="LEADS")])
         await store.upsert_relationships([self._rel("", rel_type="B")])
@@ -307,3 +308,21 @@ class TestChangedFactDropsItsEmbedding:
         fact, embedding = await self._edge(store)
         assert fact == "Alice is the CEO of Acme"
         assert embedding == pytest.approx(embedder.embed_query("Alice is the CEO of Acme"))
+
+    async def test_a_retried_vector_write_still_counts(self, store, embedded):
+        vectors, _ = embedded
+        await store.upsert_relationships([self._rel("Alice is the CEO of Acme")])
+        conn = vectors._conn
+        real_query = conn.query
+
+        async def query_writes_twice(cypher, params=None, **kwargs):
+            if "SET r.embedding = vecf32" in cypher:
+                # The first write commits but its response is lost.
+                await real_query(cypher, params, **kwargs)
+            return await real_query(cypher, params, **kwargs)
+
+        conn.query = query_writes_twice
+        try:
+            assert await vectors.embed_relationships() == 1
+        finally:
+            conn.query = real_query

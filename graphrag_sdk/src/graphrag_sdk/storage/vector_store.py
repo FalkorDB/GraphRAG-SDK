@@ -27,14 +27,14 @@ _INDEX_BUILD_WAIT_S = 600.0
 # IS-NULL filter (e.g. server bug, persistent embedding failures).
 _MAX_PAGINATION_ITERATIONS = 10_000
 
-# A RELATES edge ``embed_relationships`` embeds: no vector yet and a non-empty
-# fact (an empty one, filtered after the LIMIT, filled whole pages and stopped
-# the pass). Not an edge only relationship tables own: each carries its
-# mapping's one template fact and no endpoint names, so it took
+# A RELATES edge ``embed_relationships`` embeds, given it has no vector yet:
+# a non-empty fact (an empty one, filtered after the LIMIT, filled whole pages
+# and stopped the pass). Not an edge only relationship tables own: each
+# carries its mapping's one template fact and no endpoint names, so it took
 # relationship-search slots retrieval then threw away. An edge a document
 # also supports is embedded as before.
-_REL_NEEDS_EMBEDDING = (
-    "r.embedding IS NULL AND r.fact IS NOT NULL AND r.fact <> '' "
+_REL_EMBEDDABLE = (
+    "r.fact IS NOT NULL AND r.fact <> '' "
     "AND (size(coalesce(r.structured_sources, [])) = 0 "
     "OR size(coalesce(r.source_chunk_ids, [])) > 0)"
 )
@@ -382,7 +382,7 @@ class VectorStore:
                 # so each query naturally returns the next un-embedded batch.
                 result = await self._conn.query(
                     "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
-                    f"WHERE {_REL_NEEDS_EMBEDDING} "
+                    f"WHERE r.embedding IS NULL AND {_REL_EMBEDDABLE} "
                     "RETURN id(a) AS aid, id(b) AS bid, id(r) AS rid, r.fact AS fact "
                     "LIMIT $limit",
                     {"limit": batch_size},
@@ -427,10 +427,13 @@ class VectorStore:
                     # Only onto the edge still waiting for this fact: a write
                     # during the embedding call may have changed the fact (which
                     # dropped no vector, as there was none yet), and a deleted
-                    # edge's id can be reused by another edge.
+                    # edge's id can be reused by another edge. Matching this
+                    # same vector too counts a write the connection retried
+                    # after its response was lost.
                     written = await self._conn.query(
                         "MATCH ()-[r:RELATES]->() "
-                        f"WHERE id(r) = $rid AND r.fact = $fact AND {_REL_NEEDS_EMBEDDING} "
+                        f"WHERE id(r) = $rid AND r.fact = $fact AND {_REL_EMBEDDABLE} "
+                        "AND (r.embedding IS NULL OR r.embedding = vecf32($vector)) "
                         "SET r.embedding = vecf32($vector) "
                         "RETURN count(r)",
                         item,
