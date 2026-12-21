@@ -1068,6 +1068,25 @@ class TestMarkdownLimits:
         many = "| a | b |\n|---|---|\n| 1 | 2 |\n" + "# h\n" * 30_000
         assert len(self.parse(many)) == 30_001
 
+    def test_wide_body_rows_and_a_cut_table_stay_within_the_budget(self):
+        from markdown_it import MarkdownIt
+
+        def made(text):
+            return len(MarkdownIt("commonmark").enable("table").disable("inline").parse(text))
+
+        # A body row makes one cell per header column, however many it has.
+        wide = "| a |\n| - |\n" + ("|" + "x|" * 100_000 + "\n") * 5
+        assert made(wide) == 36
+        assert [e.type for e in self.parse(wide, max_tokens=36)] == ["table"]
+        assert self.parse(wide, max_tokens=35) == []
+        # A table cut short by the budget stops the parse: its other rows are
+        # not read as a paragraph, the whole file is read as plain text.
+        rows = "| a | b |\n| - | - |\n" + "| 1 | 2 |\n" * 100 + "\nafter\n"
+        assert made(rows) == 817
+        assert [e.type for e in self.parse(rows, max_tokens=817)] == ["table", "paragraph"]
+        for budget in range(700, 817):
+            assert self.parse(rows, max_tokens=budget) == [], budget
+
     @pytest.mark.parametrize(
         "rows",
         [
