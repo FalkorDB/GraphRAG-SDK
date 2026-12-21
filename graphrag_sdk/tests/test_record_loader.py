@@ -181,6 +181,52 @@ class TestCsvRecordLoader:
         batch = await CsvRecordLoader().load_records(str(path), ctx)
         assert list(batch) == [{"name": "Ann", "city": "Paris", "age": ""}]
 
+    @pytest.mark.parametrize("delimiter", [",", None])
+    async def test_an_unclosed_quote_is_rejected_not_absorbing_later_rows(
+        self, tmp_path, ctx: Context, delimiter
+    ):
+        """A lenient reader runs an unclosed quote to the end of the file, so
+        every later row became part of one cell and the load reported success."""
+        path = tmp_path / "unclosed.csv"
+        path.write_text('id,name\n1,"Alice\n2,Bob\n', encoding="utf-8")
+        with pytest.raises(ValueError, match=r"unclosed.csv.*line 2.*quot"):
+            await CsvRecordLoader(delimiter=delimiter).load_records(str(path), ctx)
+
+    async def test_an_unclosed_quote_on_the_last_line_is_rejected(self, tmp_path, ctx: Context):
+        path = tmp_path / "tail.csv"
+        path.write_text('id,name\n1,Ann\n2,"Bob', encoding="utf-8")
+        with pytest.raises(ValueError, match=r"line 3"):
+            await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+
+    async def test_an_unclosed_quote_in_the_header_is_rejected(self, tmp_path, ctx: Context):
+        path = tmp_path / "header.csv"
+        path.write_text('"id,name\n1,Ann\n', encoding="utf-8")
+        with pytest.raises(ValueError, match=r"line 1"):
+            await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+
+    async def test_text_after_a_closing_quote_is_rejected(self, tmp_path, ctx: Context):
+        """A lenient reader glues the text on (``"Al"ice`` reads as ``Alice``),
+        silently changing the cell."""
+        path = tmp_path / "trailing.csv"
+        path.write_text('id,name\n1,Ann\n2,"Al"ice\n', encoding="utf-8")
+        with pytest.raises(ValueError, match=r"line 3"):
+            await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+
+    async def test_well_formed_quoting_still_loads(self, tmp_path, ctx: Context):
+        path = tmp_path / "quoted.csv"
+        path.write_text(
+            'id,name\n1,"multi\nline"\n2,"say ""hi"""\n3,5\'10"\n4,"a,b"\n',
+            encoding="utf-8",
+        )
+        batch = await CsvRecordLoader(delimiter=",").load_records(str(path), ctx)
+        assert batch.record_count == 4
+        assert list(batch) == [
+            {"id": "1", "name": "multi\nline"},
+            {"id": "2", "name": 'say "hi"'},
+            {"id": "3", "name": "5'10\""},
+            {"id": "4", "name": "a,b"},
+        ]
+
 
 class TestRecordBatch:
     def test_iterating_calls_the_factory_each_time(self):
