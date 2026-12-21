@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
+  special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
+  instead of raising `ValueError` on text such as `<|endoftext|>`, as
+  `ContextualChunking` already does. The same holds where entity and schema
+  text is token-counted: `LLMVerifiedResolution` batching and the LLM dedup
+  judge's prompt packing.
 - **A citation inside a code fence longer than three backticks (or three
   tildes) is no longer counted as a citation** ([#452](https://github.com/FalkorDB/GraphRAG-SDK/issues/452)).
   A fence now closes only on a line holding just a run of the same character

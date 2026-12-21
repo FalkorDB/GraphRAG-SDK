@@ -319,9 +319,11 @@ def pack_prompts(
 
     def cost(s: int) -> tuple[int, dict[str, JudgeType]]:
         new = {t.label: t for t in sets[s].types if t.label not in cur_types}
-        tokens = len(enc.encode(f"--- Set 99 ---\n{shown[s]}\n\n"))
+        # disallowed_special=(): entity and schema text may hold a literal
+        # <|endoftext|>, which tiktoken would otherwise refuse to count.
+        tokens = len(enc.encode(f"--- Set 99 ---\n{shown[s]}\n\n", disallowed_special=()))
         if new:
-            tokens += len(enc.encode(types_header(new.values())))
+            tokens += len(enc.encode(types_header(new.values()), disallowed_special=()))
         return tokens, new
 
     def flush() -> None:
