@@ -97,8 +97,11 @@ _MISSING = _frame(b"M", b"")
 _END = object()
 
 
-def _encode_scalar(value: Any) -> bytes:
-    """Encode a value that is not an exact list, tuple or dict."""
+def _encode_scalar(value: Any, nested: bool = False) -> bytes:
+    """Encode a value that is not an exact list, tuple or dict.
+
+    ``nested`` marks a value inside a container, where it is rendered by repr().
+    """
     kind = type(value)
     if value is None:
         return _frame(b"N", b"")
@@ -116,11 +119,15 @@ def _encode_scalar(value: Any) -> bytes:
         return _frame(b"A", bytes(value))
     # Dates, decimals, subclasses of built-ins (a namedtuple, an OrderedDict)
     # and loader-specific types: the qualified type keeps "2024-01-02" the date
-    # apart from "2024-01-02" the text. str() is how a cell reaches the graph
-    # and repr() is how it does inside a container, so both are kept. Each is
-    # normalised to an exact str, since a subclass's __str__ may return itself.
+    # apart from "2024-01-02" the text. A cell reaches the graph through str(),
+    # and a container renders its items through repr(), so a nested value keeps
+    # both; a top-level one keeps only str(), as a default repr() carries a
+    # per-instance address. Each is normalised to an exact str, since a
+    # subclass's __str__ may return itself.
     name = f"{kind.__module__}.{kind.__qualname__}"
-    texts = (name, str.__str__(str(value)), str.__str__(repr(value)))
+    texts = [name, str.__str__(str(value))]
+    if nested:
+        texts.append(str.__str__(repr(value)))
     return _frame(b"O", b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts))
 
 
@@ -148,7 +155,7 @@ def _encode_cell(value: Any) -> bytes:
     def visit(item: Any, parts: list[bytes]) -> None:
         tag = _CONTAINER_TAGS.get(type(item))
         if tag is None:
-            parts.append(_encode_scalar(item))
+            parts.append(_encode_scalar(item, nested=bool(stack)))
         elif id(item) in open_depths:
             # A self-containing value: mark the cycle rather than looping forever,
             # naming which enclosing container it points back to by its depth.

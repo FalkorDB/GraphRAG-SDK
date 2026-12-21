@@ -655,6 +655,14 @@ class _Code(int):
         return f"CODE-{int(self)}"
 
 
+class _Tag:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
+
+
 class _SelfStr(str):
     def __str__(self) -> str:
         return self
@@ -769,6 +777,13 @@ class TestContentHashKeepsTypes:
         to_dict: dict[str, Any] = {}
         to_dict["back"] = to_dict
         assert self._hash_pair({"note": to_list}, {"note": [to_dict]})
+
+    def test_equal_fresh_instances_with_a_default_repr_hash_the_same(self):
+        """A top-level value's address-bearing ``object.__repr__`` is ignored."""
+        assert _hash_rows([self._row(note=_Tag("a"))], self.ITEMS) == _hash_rows(
+            [self._row(note=_Tag("a"))], self.ITEMS
+        )
+        assert self._hash_pair({"note": _Tag("a")}, {"note": _Tag("b")})
 
     def test_a_str_subclass_returning_itself_from_str_hashes(self):
         """A ``__str__`` that returns the subclass itself must not recurse."""
