@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`MarkdownLoader` keeps HTML blocks**
+  ([#426](https://github.com/FalkorDB/GraphRAG-SDK/issues/426)). The loader
+  emitted no element for an HTML block, so text such as
+  `<div>Alice Smith is the CTO of Initech.</div>` never reached structural
+  chunks. It is now emitted as an `html` element with its source lines.
 - Incremental deduplication applies the near-miss limit after filtering for changed entities.
 - **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
   ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
