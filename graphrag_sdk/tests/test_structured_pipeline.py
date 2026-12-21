@@ -8,6 +8,9 @@ shape that lets a row and a sentence end up on the same node.
 
 from __future__ import annotations
 
+import copy
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -28,6 +31,7 @@ from graphrag_sdk.ingestion.structured_pipeline import (
     StructuredIngestionPipeline,
     record_cells,
     record_chunk_uid,
+    records_content_hash,
     render_record,
 )
 
@@ -639,3 +643,100 @@ class TestATypedZeroIsAKey:
         zed = store.node(compute_entity_id("Zed Null", "Person"))
         assert zed.properties["entity_key"] == "0"
         assert sorted(r.properties["entity_key"] for r in store.references) == ["0", "7"]
+
+
+def _hash_rows(rows: list[dict[str, Any]], mapping: Any, columns: list[str] | None = None) -> str:
+    batch = RecordBatch(
+        open_records=lambda: iter(rows),
+        columns=columns if columns is not None else list(rows[0]),
+        document_info=DocumentInfo(uid="items", path="items"),
+    )
+    return records_content_hash(batch, record_mapping_for(mapping))
+
+
+class TestContentHashKeepsTypes:
+    """The content hash is ``update()``'s no-op short circuit, so two sources
+    that write different graphs must never hash alike. A loader yielding typed
+    values (JSON, a database) can hand over values whose ``str()`` agrees while
+    the mapping casts them differently."""
+
+    ITEMS = TableMapping(
+        source="items",
+        label="Item",
+        key="item_id",
+        name="item_name",
+        properties={"tags": Column("tags", "LIST"), "note": Column("note")},
+    )
+
+    def _row(self, **cells: Any) -> dict[str, Any]:
+        return {"item_id": "I-1", "item_name": "Alpha", "tags": None, "note": None, **cells}
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            # The issue's case: a list and its repr cast to different elements.
+            ({"tags": ["red", "blue"]}, {"tags": "['red', 'blue']"}),
+            # Integers and strings stored in a LIST stay distinct in the graph.
+            ({"tags": [1, 2]}, {"tags": ["1", "2"]}),
+            # None omits the property; the text "None" writes it.
+            ({"note": None}, {"note": "None"}),
+            # Chunks keep cells verbatim, so a typed value and its text differ.
+            ({"note": True}, {"note": "True"}),
+            ({"note": 1}, {"note": "1"}),
+            ({"note": 1.5}, {"note": "1.5"}),
+        ],
+    )
+    def test_values_with_the_same_text_but_different_types_differ(self, before, after):
+        assert self._hash_pair(before, after)
+
+    def test_a_delimiter_inside_a_cell_cannot_shift_a_value_into_the_next(self):
+        """Cells were joined as ``column=value\x1f``; a value holding that
+        separator could reproduce the next column's text."""
+        columns = ["a", "b"]
+        mapping = TableMapping(
+            source="items",
+            label="Item",
+            key="a",
+            name="a",
+            properties={"b": Column("b")},
+        )
+        before = [{"a": "1\x1fb=2", "b": ""}]
+        after = [{"a": "1", "b": "2\x1fb="}]
+        assert _hash_rows(before, mapping, columns) != _hash_rows(after, mapping, columns)
+
+    def test_nested_containers_are_distinguished_by_structure(self):
+        assert self._hash_pair({"tags": [["a", "b"]]}, {"tags": [["a"], ["b"]]})
+        assert self._hash_pair({"tags": ["a,b"]}, {"tags": ["a", "b"]})
+
+    @pytest.mark.parametrize(
+        "cells",
+        [
+            {"tags": ["red", "blue"], "note": "x"},
+            {"tags": ("red", "blue"), "note": 1.5},
+            {"tags": [], "note": {"k": [1, None]}},
+            {"note": date(2024, 1, 2)},
+            {"note": datetime(2024, 1, 2, 3, 4, tzinfo=timezone.utc)},
+            {"note": Decimal("1.50")},
+        ],
+    )
+    def test_equal_sources_still_hash_equal(self, cells):
+        """The no-op short circuit relies on this: an unchanged typed source
+        must hash the same on every read, or every update rewrites it."""
+        first = _hash_rows([self._row(**cells)], self.ITEMS)
+        again = _hash_rows([copy.deepcopy(self._row(**cells))], self.ITEMS)
+        assert first == again
+
+    def test_a_self_containing_value_hashes_without_recursing_forever(self):
+        looped: list[Any] = ["a"]
+        looped.append(looped)
+        assert _hash_rows([self._row(note=looped)], self.ITEMS) == _hash_rows(
+            [self._row(note=copy.deepcopy(looped))], self.ITEMS
+        )
+
+    def test_a_date_and_its_iso_text_differ(self):
+        assert self._hash_pair({"note": date(2024, 1, 2)}, {"note": "2024-01-02"})
+
+    def _hash_pair(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
+        return _hash_rows([self._row(**before)], self.ITEMS) != _hash_rows(
+            [self._row(**after)], self.ITEMS
+        )

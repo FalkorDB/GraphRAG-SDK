@@ -75,15 +75,64 @@ def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._H
     unchanged data to ``update()``'s no-op short circuit.
     """
     digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
-    digest.update(b"\x00columns\x00" + "\x1f".join(columns).encode("utf-8"))
+    digest.update(_RECORD_HASH_VERSION)
+    digest.update(_frame(b"C", b"".join(_encode_cell(column) for column in columns)))
     return digest
+
+
+# Bumped whenever the encoding below changes, so a stored hash from an older
+# encoding can never be mistaken for one from this encoding.
+_RECORD_HASH_VERSION = b"\x00records-v2\x00"
+
+
+def _frame(tag: bytes, payload: bytes) -> bytes:
+    """A tag, the payload's length, then the payload: never ambiguous to concatenate."""
+    return tag + len(payload).to_bytes(8, "big") + payload
+
+
+def _encode_cell(value: Any, _open: frozenset[int] = frozenset()) -> bytes:
+    """Encode a cell for the content hash so that distinct values never collide.
+
+    Each value carries its type, and containers carry their structure. Hashing
+    ``str(value)`` alone made the list ``["red", "blue"]`` and the text
+    ``"['red', 'blue']"`` identical, though a LIST column casts them to
+    different elements and the chunk keeps each verbatim, so ``update()``
+    skipped a real change. Length prefixes stop a cell holding a separator from
+    reproducing the next cell. Equal inputs still encode identically, which the
+    no-op short circuit depends on.
+    """
+    if value is None:
+        return _frame(b"N", b"")
+    if isinstance(value, bool):
+        return _frame(b"B", b"1" if value else b"0")
+    if isinstance(value, int):
+        return _frame(b"I", str(int(value)).encode("ascii"))
+    if isinstance(value, float):
+        return _frame(b"F", float.__repr__(value).encode("ascii"))
+    if isinstance(value, str):
+        return _frame(b"S", value.encode("utf-8", "surrogatepass"))
+    if isinstance(value, (bytes, bytearray)):
+        return _frame(b"Y", bytes(value))
+    if isinstance(value, (list, tuple, dict)):
+        if id(value) in _open:
+            # A self-containing value: mark the cycle rather than recursing forever.
+            return _frame(b"R", b"")
+        inner = _open | {id(value)}
+        if isinstance(value, dict):
+            items = (_encode_cell(k, inner) + _encode_cell(v, inner) for k, v in value.items())
+            return _frame(b"D", b"".join(items))
+        tag = b"L" if isinstance(value, list) else b"T"
+        return _frame(tag, b"".join(_encode_cell(item, inner) for item in value))
+    # Dates, decimals and loader-specific types: the type keeps "2024-01-02"
+    # the date apart from "2024-01-02" the text, and str() is their stable form.
+    kind = f"{type(value).__module__}.{type(value).__qualname__}"
+    return _frame(b"O", _encode_cell(kind) + _encode_cell(str(value)))
 
 
 def _feed_record(digest: hashlib._Hash, columns: list[str], record: dict[str, Any]) -> None:
     """Fold one record into a digest, reading columns in declared order."""
-    digest.update(b"\x00row\x00")
-    for column in columns:
-        digest.update(f"{column}={record.get(column, '')}\x1f".encode())
+    cells = b"".join(_encode_cell(column) + _encode_cell(record.get(column)) for column in columns)
+    digest.update(_frame(b"W", cells))
 
 
 def records_content_hash(batch: RecordBatch, mapping: RecordMapping) -> str:
