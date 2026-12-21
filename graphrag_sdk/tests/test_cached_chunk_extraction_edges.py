@@ -579,3 +579,51 @@ class TestChunkCacheEdges:
         assert result.no_op is True
         assert "cache_stats" not in result.metadata
         assert ex.seen_chunk_texts[before:] == []
+
+    async def test_cache_not_trusted_after_incomplete_ingest(self, make_rag):
+        """A document whose last write was incomplete has no content hash.
+
+        Its stored chunks may hold nothing because extraction failed (for
+        instance an unusable NER reply, #425), so a cached update must not
+        rebuild them as if extraction had completed: that would stamp the
+        hash on an empty chunk and the retry would never happen.
+        """
+
+        class FailAliceExtractor(ScriptedExtractor):
+            async def extract(self, chunks: TextChunks, ontology, ctx) -> GraphData:
+                ok = [c for c in chunks.chunks if c.text != C_ALICE]
+                data = await super().extract(TextChunks(chunks=ok), ontology, ctx)
+                data.failed_chunks = [c.uid for c in chunks.chunks if c.text == C_ALICE]
+                return data
+
+        text = SEP.join([C_ALICE, C_CAROL])
+        rag = make_rag()
+        first = await rag.ingest(
+            text=text,
+            document_id="doc",
+            chunker=SepChunking(),
+            extractor=FailAliceExtractor(),
+            resolver=ExactMatchResolution(),
+        )
+        assert first.metadata.get("incomplete_writes")
+        record = await rag._graph_store.get_document_record("doc")
+        assert not record.content_hash
+
+        ex = ScriptedExtractor()
+        result = await rag.update(
+            text=text,
+            document_id="doc",
+            chunker=SepChunking(),
+            extractor=ex,
+            resolver=ExactMatchResolution(),
+            cache_unchanged_chunks=True,
+        )
+
+        assert sorted(ex.seen_chunk_texts) == sorted([C_ALICE, C_CAROL])
+        assert result.metadata["cache_stats"] == {"cached_chunks": 0, "extracted_chunks": 2}
+        assert "incomplete_writes" not in result.metadata
+        snap = await _snapshot(rag)
+        assert {"Alice", "Acme", "Carol", "Berlin"} <= {e[0] for e in snap["entities"]}
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.content_hash
+        await _assert_no_dangling_provenance(rag)

@@ -15,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entities is listed in `failed_chunks`, so the document's content hash is
   withheld and the next `ingest()` retries it instead of skipping it as
   unchanged. `LLMExtractor.extract_entities` raises `ExtractionError` for
-  such a reply.
+  such a reply. `update(cache_unchanged_chunks=True)` no longer reuses the
+  chunks of a document stored without a content hash, so it retries the
+  failed chunk instead of copying its empty extraction.
 
 ## [1.8.1]
 
