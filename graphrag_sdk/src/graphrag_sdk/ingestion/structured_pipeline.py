@@ -946,7 +946,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             await self._build_lexical_graph(doc_info, chunks, ctx, link_sequential=False)
             await self._mark_content_hash(doc_info.uid, result.content_hash)
             return result
-        nodes, references, edges, keyed = self._map_records(batch, mapping, doc_info, result)
+        kept_apart = await self._keys_kept_apart(batch, mapping)
+        nodes, references, edges, keyed = self._map_records(
+            batch, mapping, doc_info, result, kept_apart
+        )
 
         # A foreign key arriving AFTER its target's source must attach to the real
         # node, not raise a placeholder beside it. Look every reference up by its
@@ -999,8 +1002,6 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             for edge in edges:
                 edge.start_node_id = resolved.get(edge.start_node_id, edge.start_node_id)
                 edge.end_node_id = resolved.get(edge.end_node_id, edge.end_node_id)
-
-        await self._step_off_other_keys(nodes, references, edges, keyed)
 
         # The other direction: a placeholder this source's rows now name, or a row
         # whose name changed since the last export. Both carry the key; both are
@@ -1056,74 +1057,58 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         )
         return result
 
-    async def _step_off_other_keys(
-        self,
-        nodes: list[GraphNode],
-        references: list[ReferenceNode],
-        edges: list[GraphRelationship],
-        keyed: dict[tuple[str, str], list[tuple[str, str]]],
-    ) -> None:
-        """Keep a plain key-derived id off a node another spelling of the key holds.
+    async def _keys_kept_apart(
+        self, batch: RecordBatch, mapping: RecordMapping
+    ) -> set[tuple[str, str]]:
+        """``(label, key)`` pairs whose key-derived id must carry the key's digest.
 
         Before #420 a key derived its id through the name normalisation, so the
-        graph can hold key ``AB-1`` under the id ``ab-1__part`` that the exact
-        key ``ab-1`` now derives. Writing ``ab-1`` there -- a foreign key from a
-        new table, or another table's row -- merged it into ``AB-1``: the link
-        reached the wrong part and the row overwrote its ``entity_key``. Such an
-        id takes the key's digest instead, as any non-canonical key does.
+        graph can hold key ``AB-1`` -- a row or a placeholder -- under the id
+        ``ab-1__part`` that the exact key ``ab-1`` now derives. Writing ``ab-1``
+        there merged it into ``AB-1``: a link reached the wrong part, a row
+        overwrote its ``entity_key``. Such a key takes its digest id instead.
+        Once one has, it keeps it: a node already holding the key at its digest
+        id is where every later source keyed so must land too, even after the
+        other spelling has moved off the plain id.
 
-        A node this table's own rows sign is left to the reconciliation that
-        follows, which moves it to its exact key's id and frees this one.
+        A node this table's own rows sign under a key the batch also carries is
+        left out: the reconciliation that follows moves it to its exact key's
+        id, freeing this one. Decided by key, before mapping, so only ids that
+        fall back to the key are affected -- never a name-derived id, nor a
+        reference already resolved to an existing node.
         """
-        remap: dict[str, str] = {}
-
-        def plain(key: str, label: str) -> str:
-            node_id = key_entity_id(key, label)
-            return "" if "#" in node_id else node_id
-
-        def held_by_another(held_key: Any, key: str, label: str) -> bool:
-            return (
-                isinstance(held_key, str)
-                and held_key != key
-                and compute_entity_id(held_key, label) == compute_entity_id(key, label)
-            )
-
-        for (label, signed_key), rows in keyed.items():
-            own = {key for key, _ in rows}
-            candidates = {node_id: key for key, node_id in rows if node_id == plain(key, label)}
-            held = await self.graph_store.keys_held_at(label, list(candidates), signed_key)
+        groups: dict[tuple[str, str | None], set[str]] = {}
+        for record in batch:
+            for node in mapping.nodes:
+                key = cell_text(record, node.key)
+                if key and compute_entity_id(key) == key:
+                    signed = None if node.reference else node.signed(node.key_property)
+                    groups.setdefault((node.label, signed), set()).add(key)
+        kept_apart: set[tuple[str, str]] = set()
+        for (label, signed), keys in groups.items():
+            plain = {key_entity_id(key, label): key for key in keys}
+            exact = {key_entity_id(key, label, distinct=True): key for key in keys}
+            held = await self.graph_store.keys_held_at(label, [*plain, *exact], signed)
             for node_id, (held_key, signed_value) in held.items():
-                key = candidates[node_id]
-                if signed_value not in own and held_by_another(held_key, key, label):
-                    remap[node_id] = key_entity_id(key, label, distinct=True)
-
-        by_label: dict[str, dict[str, str]] = {}
-        for reference in references:
-            label, key = _reference_key(reference)
-            if reference.id not in remap and reference.id == plain(key, label):
-                by_label.setdefault(label, {})[reference.id] = key
-        for label, candidates in by_label.items():
-            held = await self.graph_store.keys_held_at(label, list(candidates))
-            for node_id, (held_key, _) in held.items():
-                key = candidates[node_id]
-                if held_by_another(held_key, key, label):
-                    remap[node_id] = key_entity_id(key, label, distinct=True)
-
-        if not remap:
-            return
-        logger.info(
-            "%d key-derived id(s) are held by another spelling of the key, written "
-            "before keys were exact; those keys take their exact id instead",
-            len(remap),
-        )
-        for node in nodes:
-            node.id = remap.get(node.id, node.id)
-        references[:] = [r._replace(id=remap.get(r.id, r.id)) for r in references]
-        for edge in edges:
-            edge.start_node_id = remap.get(edge.start_node_id, edge.start_node_id)
-            edge.end_node_id = remap.get(edge.end_node_id, edge.end_node_id)
-        for rows in keyed.values():
-            rows[:] = [(key, remap.get(node_id, node_id)) for key, node_id in rows]
+                if node_id in exact:
+                    if held_key == exact[node_id]:
+                        kept_apart.add((label, exact[node_id]))
+                    continue
+                key = plain[node_id]
+                if (
+                    isinstance(held_key, str)
+                    and held_key != key
+                    and compute_entity_id(held_key, label) == node_id
+                    and signed_value not in keys
+                ):
+                    kept_apart.add((label, key))
+        if kept_apart:
+            logger.info(
+                "%d key(s) take their exact id: another spelling of the key, written "
+                "before keys were exact, holds the plain one",
+                len(kept_apart),
+            )
+        return kept_apart
 
     async def _retract_blank_cells(self, nodes: list[GraphNode]) -> int:
         """Take a column off the rows whose cell is empty in this export.
@@ -1244,6 +1229,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         mapping: RecordMapping,
         doc_info: DocumentInfo,
         result: StructuredIngestionResult,
+        kept_apart: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[
         list[GraphNode],
         list[ReferenceNode],
@@ -1293,7 +1279,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 if not node_id or node_id in ambiguous:
                     # A key standing in for a name, or a foreign key carrying
                     # none, must not take the id another key's name derives.
-                    node_id = key_entity_id(raw_key, node.label)
+                    node_id = key_entity_id(
+                        raw_key, node.label, distinct=(node.label, raw_key) in kept_apart
+                    )
                     if named_ids.get(node_id, {raw_key}) != {raw_key}:
                         node_id = key_entity_id(raw_key, node.label, distinct=True)
                 if not node_id:

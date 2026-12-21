@@ -579,11 +579,11 @@ class GraphStore:
     async def keys_held_at(
         self, label: str, ids: Sequence[str], signed_key: str | None = None
     ) -> dict[str, tuple[Any, Any]]:
-        """``id -> (entity_key, signed key)`` of each real node under ``label`` at ``ids``.
+        """``id -> (entity_key, signed key)`` of each node under ``label`` at ``ids``.
 
-        Placeholders are left out: they hold a key only until its row arrives.
+        Placeholders included: one holds its key as surely as a row does.
         ``signed_key`` names one table's key property, read back as the second
-        value -- ``None`` when not asked for or not set. One batched query.
+        value -- ``None`` when not asked for or not set. One query per batch.
         """
         if not ids:
             return {}
@@ -595,7 +595,6 @@ class GraphStore:
         for start in range(0, len(unique), self._BATCH_SIZE):
             found = await self.query_raw(
                 f"UNWIND $ids AS i MATCH (n:`{safe_label}` {{id: i}}) "
-                f"WHERE NOT coalesce(n.is_stub, false) "
                 f"RETURN n.id, n.entity_key, {signed}",
                 {"ids": unique[start : start + self._BATCH_SIZE]},
             )
