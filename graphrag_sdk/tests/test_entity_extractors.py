@@ -65,12 +65,32 @@ class TestLLMExtractor:
         for ent in entities:
             assert "chunk-42" in ent.source_chunk_ids
 
-    async def test_invalid_json_returns_empty(self):
-        extractor = LLMExtractor(MockLLM(responses=["this is not json"]))
+    @pytest.mark.parametrize(
+        "reply",
+        ["this is not json", '[{"name": "Alice", "type": "Per', "null", '{"entities": "Alice"}'],
+        ids=["malformed", "cut_off", "null", "entities_not_array"],
+    )
+    async def test_unusable_reply_raises(self, reply):
+        """Issue #425: an unusable reply is a failed call, not a chunk with no
+        entities, so callers can report the chunk and retry it."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        extractor = LLMExtractor(MockLLM(responses=[reply]))
+        with pytest.raises(ExtractionError, match="chunk-0"):
+            await extractor.extract_entities(
+                text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
+            )
+
+    async def test_valid_empty_reply_returns_empty(self):
+        extractor = LLMExtractor(MockLLM(responses=["[]"]))
         entities = await extractor.extract_entities(
             text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
         )
         assert entities == []
+
+    def test_parse_response_still_returns_empty_on_invalid_json(self):
+        """The static parser keeps its lenient contract for existing callers."""
+        assert LLMExtractor._parse_response("this is not json", ["Person"], "chunk-0") == []
 
     async def test_filters_invalid_names(self):
         llm = MockLLM(

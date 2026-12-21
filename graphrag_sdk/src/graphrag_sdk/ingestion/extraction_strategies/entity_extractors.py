@@ -18,7 +18,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from typing import Any, ClassVar
 
-from graphrag_sdk.core.exceptions import ModelImportError, ModelLoadError, ModelMissingError
+from graphrag_sdk.core.exceptions import (
+    ExtractionError,
+    ModelImportError,
+    ModelLoadError,
+    ModelMissingError,
+)
 from graphrag_sdk.core.models import ExtractedEntity
 from graphrag_sdk.core.providers import LLMInterface
 
@@ -307,6 +312,17 @@ def _json_text(item: dict[str, Any], key: str) -> str:
     """
     value = item.get(key)
     return "" if value is None else str(value).strip()
+
+
+def _json_type_name(value: Any) -> str:
+    """The JSON name of a parsed value's type, for a log line."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
 
 
 def _parse_confidence(item: dict[str, Any]) -> float | None:
@@ -965,14 +981,42 @@ class LLMExtractor(EntityExtractor):
         entity_types: list[str],
         source_chunk_id: str,
     ) -> list[ExtractedEntity]:
+        """Raises ``ExtractionError`` when the reply is unusable (see
+        :meth:`_load_response_json`): a lost reply, not a chunk without
+        entities."""
         prompt = NER_PROMPT.format(
             entity_types=", ".join(entity_types),
             text=text,
         )
         response = await self._llm.ainvoke(prompt)
-        return self._parse_response(
-            response.content, entity_types, source_chunk_id, self._threshold
-        )
+        try:
+            data = self._load_response_json(response.content)
+        except ValueError as exc:
+            raise ExtractionError(f"LLM NER returned {exc} for chunk {source_chunk_id}") from exc
+        return self._parse_entities_data(data, entity_types, source_chunk_id, self._threshold)
+
+    @staticmethod
+    def _load_response_json(content: str) -> list[Any]:
+        """The NER reply as its list of entity records.
+
+        The prompt asks for a JSON array; an object holding it under
+        ``entities`` is accepted too. Raises ``ValueError`` for anything
+        else: malformed, cut off at the output limit (a cut-off array does
+        not parse), another JSON type, or an object without an ``entities``
+        array. Such a reply is lost; it does not mean the chunk has no
+        entities.
+        """
+        try:
+            data = json.loads(_strip_markdown_fences(content))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
+        if isinstance(data, dict):
+            data = data.get("entities")
+            if not isinstance(data, list):
+                raise ValueError('a JSON object without an "entities" array')
+        elif not isinstance(data, list):
+            raise ValueError(f"a JSON {_json_type_name(data)}, not an array")
+        return data
 
     @staticmethod
     def _parse_response(
@@ -981,18 +1025,27 @@ class LLMExtractor(EntityExtractor):
         source_chunk_id: str,
         threshold: float = 0.75,
     ) -> list[ExtractedEntity]:
-        """Parse JSON array of entities from LLM response."""
-        text = _strip_markdown_fences(content)
+        """Parse JSON array of entities from LLM response.
 
+        An unusable reply gives ``[]``. ``extract_entities`` and
+        ``GraphExtraction`` do not use this: they tell such a reply apart
+        (:meth:`_load_response_json`) and report the chunk as failed.
+        """
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning("LLM NER returned invalid JSON, skipping chunk %s", source_chunk_id)
+            data = LLMExtractor._load_response_json(content)
+        except ValueError as exc:
+            logger.warning("LLM NER returned %s, skipping chunk %s", exc, source_chunk_id)
             return []
+        return LLMExtractor._parse_entities_data(data, entity_types, source_chunk_id, threshold)
 
-        if not isinstance(data, list):
-            data = data.get("entities", []) if isinstance(data, dict) else []
-
+    @staticmethod
+    def _parse_entities_data(
+        data: list[Any],
+        entity_types: list[str],
+        source_chunk_id: str,
+        threshold: float = 0.75,
+    ) -> list[ExtractedEntity]:
+        """Read the entities out of a loaded NER reply."""
         entities: list[ExtractedEntity] = []
         for item in data:
             if not isinstance(item, dict):

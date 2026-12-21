@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
 
 from graphrag_sdk.core.providers import Embedder
 
-from .conftest import falkordb_test_server
+from .conftest import MockLLM, falkordb_test_server
 from .dedup_sim import SameSpellingJudge
 
 
@@ -1339,3 +1340,67 @@ class TestIncrementalUpdateInvariants:
         assert result.result_set[0][0] == 1, (
             "writing the same fact twice must still MERGE onto one edge"
         )
+
+
+class _SwitchableLLM(MockLLM):
+    """Answers step-1 NER and step-2 prompts with ``step1`` / ``step2``,
+    which a test can change between ingests, and counts the calls."""
+
+    def __init__(self, step1: str, step2: str) -> None:
+        super().__init__(responses=[step2])
+        self.step1 = step1
+        self.step2 = step2
+        self.calls = 0
+
+    def invoke(self, prompt: str, **kwargs):
+        from graphrag_sdk.core.models import LLMResponse
+
+        self.calls += 1
+        is_step2 = '"relationships"' in prompt
+        return LLMResponse(content=self.step2 if is_step2 else self.step1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+class TestMalformedExtractionReplyStaysRetryable:
+    """Issue #425: an ingest whose LLM answered with malformed JSON was stored
+    as a successful, empty extraction, and the next ingest of the same text
+    skipped extraction even once the LLM worked again."""
+
+    async def test_reingest_after_malformed_reply_extracts(self, real_falkordb_rag_factory):
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
+            GraphExtraction,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        llm = _SwitchableLLM("not json at all {", "not json at all {")
+        rag = real_falkordb_rag_factory(llm=llm, resolver=ExactMatchResolution())
+        extractor = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        text = "Alice works at Acme Corp."
+
+        first = await rag.ingest(text=text, document_id="doc-A", extractor=extractor)
+        assert first.metadata["extraction"]["failed_chunks"]
+        assert first.metadata.get("incomplete_writes")
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and not record.content_hash
+
+        llm.step1 = json.dumps(
+            [
+                {"name": "Alice", "type": "Person", "description": "An engineer"},
+                {"name": "Acme Corp", "type": "Organization", "description": "A company"},
+            ]
+        )
+        llm.step2 = json.dumps({"entities": [], "relationships": []})
+        calls_before = llm.calls
+        second = await rag.ingest(text=text, document_id="doc-A", extractor=extractor)
+
+        assert "skipped_unchanged" not in second.metadata
+        assert llm.calls > calls_before
+        assert second.metadata["extraction"]["failed_chunks"] == []
+        assert await _entity_count(rag, "Alice") == 1
+        assert await _entity_count(rag, "Acme Corp") == 1
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and record.content_hash
