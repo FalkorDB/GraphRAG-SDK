@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Deduplication keeps distinct numeric versions and dates apart**
+  ([#544](https://github.com/FalkorDB/GraphRAG-SDK/pull/544)). A dot between
+  two digits is no longer removed as an abbreviation mark, so `Model 1.5` and
+  `Model 15`, or `1.12.2020` and `11.2.2020`, no longer share a canonical name
+  and merge without the judge.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs
