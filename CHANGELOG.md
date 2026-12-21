@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A malformed `LLMExtractor` reply is a failed chunk, not an empty one**
+  ([#425](https://github.com/FalkorDB/GraphRAG-SDK/issues/425)). A step-1
+  NER reply that is not valid JSON, is cut off, or is not an array of
+  entities is listed in `failed_chunks`, so the document's content hash is
+  withheld and the next `ingest()` retries it instead of skipping it as
+  unchanged. `LLMExtractor.extract_entities` raises `ExtractionError` for
+  such a reply.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs

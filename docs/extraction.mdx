@@ -159,7 +159,7 @@ extractor = LLMExtractor(
 )
 ```
 
-**How it works:** Sends a `NER_PROMPT` to the LLM asking it to extract entities with names, types, descriptions, confidence scores, and character offsets. The response is parsed as JSON. `GraphExtraction` batches these prompts through the LLM's `abatch_invoke`, with the entity type descriptions from your ontology.
+**How it works:** Sends a `NER_PROMPT` to the LLM asking it to extract entities with names, types, descriptions, confidence scores, and character offsets. The response is parsed as JSON: an array of entities, or an object holding one under `entities`. Any other reply raises `ExtractionError` from `extract_entities` rather than reading as "no entities". `GraphExtraction` batches these prompts through the LLM's `abatch_invoke`, with the entity type descriptions from your ontology.
 
 **Best for:** When you need richer entity descriptions or when GLiNER doesn't perform well on your domain.
 
@@ -284,7 +284,7 @@ After step 2, GLiNER spans from step 1 are **carried forward** into the verified
 
 ### Fallback Behavior
 
-A step 1 error fails only its chunk, which is listed in `failed_chunks`, except `ModelLoadError`: a model that cannot load fails every chunk the same way, so it stops extraction and fails the ingest instead of carrying on without the model.
+A step 1 error fails only its chunk, which is listed in `failed_chunks`; with `LLMExtractor` that includes a reply that is not usable JSON (malformed, cut off, or not an array of entities), so the document's content hash is withheld and the next `ingest()` retries it. The exception is `ModelLoadError`: a model that cannot load fails every chunk the same way, so it stops extraction and fails the ingest instead of carrying on without the model.
 
 If step 2 fails for a chunk (an API error), the pipeline falls back to using step 1 entities without relationships — you still get entities, just no relationships for that chunk. An API error is not silent: `result.metadata["extraction"]` lists `failed_chunks` (step 1 failed, no entities) and `relation_failed_chunks` (entities kept, relationships lost), both are logged at WARNING, and the document's content hash is withheld so the next `ingest()` retries it. A reply that arrives but is not valid JSON also falls back to the step 1 entities, but is only logged at WARNING: it is not listed in `relation_failed_chunks` and does not withhold the hash.
 
