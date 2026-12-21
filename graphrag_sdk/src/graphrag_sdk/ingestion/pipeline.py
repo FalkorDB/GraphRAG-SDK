@@ -569,7 +569,14 @@ class IngestionPipeline(LexicalGraphWriter):
             else:
                 await self._mark_content_hash(document.document_info.uid, content_hash)
 
-            total_rels = len(resolved.relationships) + mentions_written
+            # Count what the store reported writing, not what it was handed: a
+            # store that drops an edge returns a short count, and the run already
+            # records that shortfall in ``incomplete_writes``. A store that
+            # reports nothing (None, a mock) is taken at its word, as
+            # ``_reported_short`` does.
+            total_rels = (
+                rels_written if isinstance(rels_written, int) else len(resolved.relationships)
+            ) + mentions_written
             result = IngestionResult(
                 document_info=document.document_info,
                 nodes_created=len(resolved.nodes),

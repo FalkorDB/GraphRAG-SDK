@@ -242,6 +242,15 @@ class TestFiles:
         assert fs.read_confined(root, "notes/b.md", 100) == b"x" * 100
         assert fs.read_confined(root, "notes/b.md") == b"x" * 100
 
+    def test_a_pdf_that_grows_past_the_cap_is_not_previewed(self, corpus, tmp_path, monkeypatch):
+        # The size check passed, then the file grew: its reader refuses it.
+        root = fs.resolve_root(corpus)
+        grown = tmp_path / "grown.pdf"
+        grown.write_bytes(b"%PDF-1.4" + b"x" * 92)
+        monkeypatch.setattr(fs, "open_confined", lambda *a, **k: grown.open("rb"))
+        with pytest.raises(ToolError, match="larger than max_file_bytes"):
+            fs.sample_confined(root, "grown.pdf", 1000, 10)
+
     def test_a_small_text_file_that_grew_is_sampled_from_its_window(self):
         import io
 
@@ -268,17 +277,62 @@ class TestFiles:
 
     def test_too_many_files_stops_at_the_first_one_over(self, corpus, monkeypatch):
         root = fs.resolve_root(corpus)
-        globs = []
-        list_files = fs.list_files
+        globs = set()
+        match_path = fs.match_path
 
-        def counting(root, pattern, *args, **kw):
-            globs.append(pattern)
-            return list_files(root, pattern, *args, **kw)
+        def counting(pattern, path):
+            globs.add(pattern)
+            return match_path(pattern, path)
 
-        monkeypatch.setattr(fs, "list_files", counting)
+        monkeypatch.setattr(fs, "match_path", counting)
         with pytest.raises(ToolError, match="at most 2"):
             fs.resolve_files(root, ["**/*", "notes/*"], max_files=2)
-        assert globs == ["**/*"]  # the second glob is never walked
+        assert globs == {"**/*"}  # the second glob is never matched
+
+    def test_the_root_is_walked_once_per_call(self, corpus, monkeypatch):
+        """200 copies of one glob, or many different globs, walk the files
+        root once, not once per glob."""
+        root = fs.resolve_root(corpus)
+        walks = []
+        real_walk = fs.os.walk
+
+        def counting(*args, **kwargs):
+            walks.append(args[0])
+            return real_walk(*args, **kwargs)
+
+        monkeypatch.setattr(fs.os, "walk", counting)
+        once = fs.resolve_files(root, ["**/*.md"])
+        assert len(walks) == 1
+        walks.clear()
+        assert fs.resolve_files(root, ["**/*.md"] * 200) == once
+        assert len(walks) == 1
+        walks.clear()
+        fs.resolve_files(root, ["**/*.md", "notes/*", "*.TXT", "**/*.MD"], max_files=50)
+        assert len(walks) == 1
+
+    def test_a_repeated_entry_is_read_once(self, corpus, monkeypatch):
+        root = fs.resolve_root(corpus)
+        calls = []
+        match_path = fs.match_path
+
+        def counting(pattern, path):
+            calls.append(pattern)
+            return match_path(pattern, path)
+
+        monkeypatch.setattr(fs, "match_path", counting)
+        fs.resolve_files(root, ["**/*.md"])
+        one = len(calls)
+        calls.clear()
+        fs.resolve_files(root, ["**/*.md", "**/*.MD", "**\\*.md"] * 60)
+        assert len(calls) == one
+
+    def test_too_many_globs_over_a_big_root_are_refused(self, corpus, monkeypatch):
+        root = fs.resolve_root(corpus)
+        files = len(fs.list_files(root))
+        monkeypatch.setattr(fs, "MAX_GLOB_CHECKS", files * 2)
+        fs.resolve_files(root, ["**/*.md", "notes/*"], max_files=50)
+        with pytest.raises(ToolError, match="3 globs over the .* too many"):
+            fs.resolve_files(root, ["**/*.md", "notes/*", "*.txt"], max_files=50)
 
     @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
     def test_links_to_hidden_or_unsupported_files_are_not_listed(self, corpus):
@@ -860,15 +914,103 @@ class TestBoundedPreview:
         assert f.sample.startswith("page4") and "page0" not in f.sample
         assert "page8" not in f.sample  # stopped after a few pages
 
-    def test_middle_pages_stop_once_the_sample_is_full(self):
-        read: list[int] = []
+    def test_a_sample_estimates_the_chars_of_all_pages(self):
+        # Two middle pages of 100 read (the reader stops once they fill the sample).
+        _, chars, estimated = fs._pages_sample(["x" * 400, "x" * 400], [400, 400], 100, 500)
+        assert estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
+        assert fs._pages_sample(["ab", "cd"], [2, 2], 2, 500) == ("ab cd", 6, False)
+        # A page cut by the reader counts at its length before the cut.
+        _, chars, _ = fs._pages_sample(["x" * 500], [5_000_000], 100, 500)
+        assert chars == 500_000_000
 
-        def page(i):
-            read.append(i)
-            return "x" * 400
+    def test_a_pdf_sample_holds_at_most_twice_max_chars_here(
+        self, tmp_path, monkeypatch, fake_pdf_library
+    ):
+        """A middle page that expands is cut in the reader, before this
+        process holds it; the estimate still counts all of it."""
+        fake_pdf_library(
+            fitz="""
+            class _Page:
+                def get_text(self, sort=False):
+                    return "y" * 5_000_000
 
-        _, chars, estimated = fs._middle_pages(100, page, 500)
-        assert read == [50, 51] and estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
+            class _Doc:
+                def __len__(self):
+                    return 10
+
+                def __getitem__(self, i):
+                    return _Page()
+
+            def open(*args, **kwargs):
+                return _Doc()
+            """
+        )
+        held = []
+        real = fs.middle_sample
+        monkeypatch.setattr(fs, "middle_sample", lambda text, n: held.append(len(text)) or real(text, n))
+        path = tmp_path / "bomb.pdf"
+        path.write_bytes(b"%PDF-1.4")
+        sample, chars, estimated = fs.sample_file(path, 1000)
+        assert sample == "y" * 1000 and held == [1000]
+        assert estimated and chars == 50_000_000
+
+    async def test_preview_and_ingest_read_pdfs_in_a_child_process(self, tmp_path, monkeypatch):
+        """Both read a PDF in a child process (``sample_pdf_isolated``,
+        ``read_pdf_isolated``), never in this process."""
+        pytest.importorskip("pypdf")
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        calls = []
+
+        def recording(name):
+            real = getattr(pdf_loader, name)
+
+            def call(data, **kwargs):
+                calls.append((name, kwargs))
+                return real(data, **kwargs)
+
+            return call
+
+        for name in ("read_pdf_isolated", "sample_pdf_isolated"):
+            monkeypatch.setattr(fs, name, recording(name))
+        root = tmp_path / "pdfs"
+        root.mkdir()
+        _text_pdf(root / "r.pdf", 9)
+        result = await toolkit(FakeRAG(), root).preview_files()
+        assert result.files[0].sample.startswith("page4")
+        # max_chars: the preview default; max_bytes: max_file_bytes.
+        assert calls == [
+            (
+                "sample_pdf_isolated",
+                {"name": "r.pdf", "max_chars": 1000, "pages": 3, "max_bytes": 50 * 1024 * 1024},
+            )
+        ]
+        calls.clear()
+        doc = fs.document_from_bytes("r.pdf", (root / "r.pdf").read_bytes())
+        assert "page8" in doc.text and calls == [("read_pdf_isolated", {"name": "r.pdf"})]
+
+    async def test_a_pdf_whose_reader_hangs_is_an_error_not_a_hang(
+        self, tmp_path, monkeypatch, fake_pdf_library
+    ):
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        fake_pdf_library(
+            fitz="""
+            import time
+
+            def open(*args, **kwargs):
+                time.sleep(120)
+            """
+        )
+        monkeypatch.setattr(pdf_loader, "PDF_SAMPLE_SECONDS", 1)
+        monkeypatch.setattr(pdf_loader, "PDF_PARSE_SECONDS", 1)
+        root = tmp_path / "pdfs"
+        root.mkdir()
+        (root / "slow.pdf").write_bytes(b"%PDF-1.4 slow")
+        result = await toolkit(FakeRAG(), root).preview_files()
+        assert "took more than 1 s to read" in (result.files[0].error or "")
+        with pytest.raises(LoaderError, match="took more than 1 s to read"):
+            fs.document_from_bytes("slow.pdf", b"%PDF-1.4 slow")
 
 
 class TestFileSizeCap:
@@ -1826,16 +1968,16 @@ class TestDocumentFromBytes:
         pytest.importorskip("pypdf")
         from functools import partial
 
-        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
+        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_isolated
 
         _text_pdf(tmp_path / "r.pdf", 3)
         data = (tmp_path / "r.pdf").read_bytes()
         assert "page2" in fs.document_from_bytes("r.pdf", data).text
-        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_pages=2))
+        monkeypatch.setattr(fs, "read_pdf_isolated", partial(read_pdf_isolated, max_pages=2))
         # Refused as over the limit, not reported as a PDF that failed to parse.
         with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has 3 pages, over max_pages=2\.$"):
             fs.document_from_bytes("r.pdf", data)
-        monkeypatch.setattr(fs, "read_pdf_pages", partial(read_pdf_pages, max_chars=20))
+        monkeypatch.setattr(fs, "read_pdf_isolated", partial(read_pdf_isolated, max_chars=20))
         with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has more than max_chars=20 "):
             fs.document_from_bytes("r.pdf", data)
 
