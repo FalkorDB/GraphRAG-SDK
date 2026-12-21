@@ -4,7 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from graphrag_sdk.core.providers._retry import extract_ordered_embeddings
+from graphrag_sdk.core.providers._retry import (
+    EmbeddingResponseError,
+    extract_ordered_embeddings,
+    is_transient_embedding_error,
+)
 from graphrag_sdk.core.providers.litellm import LiteLLMEmbedder
 from graphrag_sdk.core.providers.openrouter import OpenRouterEmbedder
 
@@ -27,13 +31,19 @@ def test_extract_ordered_embeddings_reorders_complete_batch():
         [{"index": 0, "embedding": [0.1]}, {"index": 0, "embedding": [0.2]}],
         [{"index": 0, "embedding": [0.1]}, {"index": 2, "embedding": [0.2]}],
         [{"index": -1, "embedding": [0.1]}, {"index": 0, "embedding": [0.2]}],
+        [{"index": 0, "embedding": None}, {"index": 1, "embedding": [0.2]}],
     ],
 )
 def test_extract_ordered_embeddings_rejects_partial_or_invalid_indices(bad_data):
-    with pytest.raises(ValueError):
+    with pytest.raises(EmbeddingResponseError):
         extract_ordered_embeddings(
             bad_data, 2, get_index=lambda x: x["index"], get_embedding=lambda x: x["embedding"]
         )
+
+
+def test_embedding_response_error_is_transient_even_with_401_or_403_count():
+    err = EmbeddingResponseError("Embedding response count mismatch: expected 401, got 400")
+    assert is_transient_embedding_error(err) is True
 
 
 def test_litellm_raw_embed_sync_rejects_partial_response(monkeypatch):
