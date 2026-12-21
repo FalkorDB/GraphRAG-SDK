@@ -279,3 +279,31 @@ class TestChangedFactDropsItsEmbedding:
 
         assert await self._edge(store) == ["Alice is the CEO of Acme", None]
         assert await self._edge(store, "FOUNDED") == ["Alice founded Acme", kept]
+
+    async def test_empty_facts_do_not_fill_the_embedding_page(self, store, embedded):
+        vectors, _ = embedded
+        # The fact to embed is written between two empty ones, so whichever
+        # order the engine lists them in, a one-edge page starts with one.
+        await store.upsert_relationships([self._rel("", rel_type="A")])
+        await store.upsert_relationships([self._rel("Alice leads Acme", rel_type="LEADS")])
+        await store.upsert_relationships([self._rel("", rel_type="B")])
+
+        assert await vectors.embed_relationships(batch_size=1) == 1
+        assert (await self._edge(store, "LEADS"))[1] is not None
+
+    async def test_a_fact_changed_while_embedding_gets_the_new_facts_vector(self, store, embedded):
+        vectors, embedder = embedded
+        await store.upsert_relationships([self._rel("Alice is the CTO of Acme")])
+        real_embed = embedder.aembed_documents
+
+        async def racing_embed(texts, **kwargs):
+            out = await real_embed(texts, **kwargs)
+            await store.upsert_relationships([self._rel("Alice is the CEO of Acme")])
+            return out
+
+        embedder.aembed_documents = racing_embed
+
+        assert await vectors.embed_relationships() == 1
+        fact, embedding = await self._edge(store)
+        assert fact == "Alice is the CEO of Acme"
+        assert embedding == pytest.approx(embedder.embed_query("Alice is the CEO of Acme"))

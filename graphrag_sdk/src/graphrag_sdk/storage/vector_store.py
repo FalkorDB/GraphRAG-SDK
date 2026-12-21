@@ -27,6 +27,18 @@ _INDEX_BUILD_WAIT_S = 600.0
 # IS-NULL filter (e.g. server bug, persistent embedding failures).
 _MAX_PAGINATION_ITERATIONS = 10_000
 
+# A RELATES edge ``embed_relationships`` embeds: no vector yet and a non-empty
+# fact (an empty one, filtered after the LIMIT, filled whole pages and stopped
+# the pass). Not an edge only relationship tables own: each carries its
+# mapping's one template fact and no endpoint names, so it took
+# relationship-search slots retrieval then threw away. An edge a document
+# also supports is embedded as before.
+_REL_NEEDS_EMBEDDING = (
+    "r.embedding IS NULL AND r.fact IS NOT NULL AND r.fact <> '' "
+    "AND (size(coalesce(r.structured_sources, [])) = 0 "
+    "OR size(coalesce(r.source_chunk_ids, [])) > 0)"
+)
+
 # Substrings FalkorDB returns when an index already exists. Mirrors
 # ``FalkorDBConnection._NON_TRANSIENT_MARKERS`` for the index-creation
 # subset — both markers indicate the operation is already done, so we
@@ -370,13 +382,7 @@ class VectorStore:
                 # so each query naturally returns the next un-embedded batch.
                 result = await self._conn.query(
                     "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
-                    "WHERE r.embedding IS NULL AND r.fact IS NOT NULL "
-                    # Not an edge only relationship tables own: each carries its
-                    # mapping's one template fact and no endpoint names, so it
-                    # took relationship-search slots retrieval then threw away.
-                    # An edge a document also supports is embedded as before.
-                    "AND (size(coalesce(r.structured_sources, [])) = 0 "
-                    "OR size(coalesce(r.source_chunk_ids, [])) > 0) "
+                    f"WHERE {_REL_NEEDS_EMBEDDING} "
                     "RETURN id(a) AS aid, id(b) AS bid, id(r) AS rid, r.fact AS fact "
                     "LIMIT $limit",
                     {"limit": batch_size},
@@ -408,7 +414,9 @@ class VectorStore:
 
             # Write embeddings back to edges using internal edge IDs
             embed_data = [
-                {"rid": rid, "vector": vector} for rid, vector in zip(edge_ids, vectors) if vector
+                {"rid": rid, "fact": fact, "vector": vector}
+                for rid, fact, vector in zip(edge_ids, texts, vectors)
+                if vector
             ]
             if not embed_data:
                 logger.warning("All vectors in batch were empty — stopping to avoid infinite loop")
@@ -416,13 +424,19 @@ class VectorStore:
 
             for item in embed_data:
                 try:
-                    await self._conn.query(
+                    # Only onto the edge still waiting for this fact: a write
+                    # during the embedding call may have changed the fact (which
+                    # dropped no vector, as there was none yet), and a deleted
+                    # edge's id can be reused by another edge.
+                    written = await self._conn.query(
                         "MATCH ()-[r:RELATES]->() "
-                        "WHERE id(r) = $rid "
-                        "SET r.embedding = vecf32($vector)",
+                        f"WHERE id(r) = $rid AND r.fact = $fact AND {_REL_NEEDS_EMBEDDING} "
+                        "SET r.embedding = vecf32($vector) "
+                        "RETURN count(r)",
                         item,
                     )
-                    total_embedded += 1
+                    if written.result_set and written.result_set[0][0]:
+                        total_embedded += 1
                 except Exception as inner_exc:
                     logger.warning(f"Failed to embed edge {item['rid']}: {inner_exc}")
         else:
