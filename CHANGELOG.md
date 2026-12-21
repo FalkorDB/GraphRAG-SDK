@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Incremental deduplication applies the near-miss limit after filtering for changed entities.
 - **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
   ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
   returned for a BOOLEAN attribute went through `bool()`, so `2`, `-1` or
