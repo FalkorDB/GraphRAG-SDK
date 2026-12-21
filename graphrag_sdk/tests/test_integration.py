@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 
 import pytest
@@ -1464,3 +1465,99 @@ class TestIngestOfChangedDocument:
         assert await _document_chunk_texts(rag, result.document_info.uid) == [
             "Acme Corp sells gadgets."
         ]
+
+    async def test_batch_runs_replacements_after_its_other_ingests(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch
+    ):
+        # The edited file drops Dave and the new one adds him. Run beside the
+        # new file's ingest, the replacement's orphan cleanup could delete Dave
+        # after that ingest wrote him but before it linked him to its chunk.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        edited = tmp_path / "edited.txt"
+        fresh = tmp_path / "fresh.txt"
+        edited.write_text("Acme Corp was audited by Dave.")
+        await rag.ingest([str(edited)])
+        edited.write_text("Acme Corp was audited.")
+        fresh.write_text("Dave audits companies.")
+
+        running = 0
+        seen_by_updates: list[int] = []
+        original_run = IngestionPipeline.run
+        original_update = rag._update
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            if "__pending__" in kwargs["document_info"].uid:
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            running += 1
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_update(*args, **kwargs):
+            seen_by_updates.append(running)
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_update", watched_update)
+
+        results = await rag.ingest([str(edited), str(fresh)])
+
+        assert not [r for r in results if isinstance(r, Exception)], results
+        assert seen_by_updates == [0], "the replacement must start after the other ingests"
+        assert await _document_chunk_texts(rag, results[0].document_info.uid) == [
+            "Acme Corp was audited."
+        ]
+        assert await _entity_count(rag, "Dave") == 1
+
+    async def test_document_without_a_hash_is_replaced_not_appended(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        # A replacement whose writes came up short is promoted without a hash,
+        # with chunks keyed on the update's pending id. Re-ingesting the same
+        # text must not write a second, canonically keyed chunk set beside it.
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v2 again")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v2 = "Acme Corp moved to Berlin."
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        await rag.ingest(text=v2, document_id="memo")
+        await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'memo'}) SET d.content_hash = NULL", {}
+        )
+
+        await rag.ingest(text=v2, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v2)
+
+    @pytest.mark.parametrize("empty", ["", "   \n"])
+    async def test_empty_replacement_is_refused_and_keeps_the_document(
+        self, real_falkordb_rag_factory, scripted_llm, empty
+    ):
+        llm = scripted_llm([("Acme Corp", "Organization", "v1")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp opened in Paris."
+        await rag.ingest(text=v1, document_id="memo")
+
+        with pytest.raises(ValueError, match="produced no chunks"):
+            await rag.ingest(text=empty, document_id="memo")
+        with pytest.raises(ValueError, match="produced no chunks"):
+            await rag.update(text=empty, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v1]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v1)

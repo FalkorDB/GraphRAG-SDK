@@ -2234,6 +2234,23 @@ class TestIngestsAndUpdatesDoNotOverlap:
             await update
         assert "b" not in rag.entered and _lock_is_free(tk)
 
+    async def test_a_plain_text_ingest_of_a_stored_document_holds_the_lock_alone(self, corpus):
+        # Changed text under a stored id is replaced through update() by the
+        # SDK, so its orphan cleanup must not run beside another ingest.
+        rag = _Held()
+        rag.records["b"] = DocumentRecord(path="b")
+        rag.gates["a"] = asyncio.Event()
+        tk = toolkit(rag, corpus)
+        running = asyncio.create_task(tk.ingest(text="A", document_id="a"))
+        await _settle()
+        replace = asyncio.create_task(tk.new_session().ingest(text="B v2", document_id="b"))
+        await _settle()
+        assert rag.entered == ["a"]
+        rag.gates["a"].set()
+        await asyncio.gather(running, replace)
+        assert rag.entered == ["a", "b"] and rag.peak == 1
+        assert _lock_is_free(tk)
+
 
 class TestStoredFilesGoThroughUpdate:
     async def test_edited_new_and_unchanged_files(self, corpus, fake_strategies):
