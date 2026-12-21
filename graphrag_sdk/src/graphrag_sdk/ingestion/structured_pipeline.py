@@ -10,6 +10,7 @@ import hashlib
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -90,48 +91,87 @@ def _frame(tag: bytes, payload: bytes) -> bytes:
     return tag + len(payload).to_bytes(8, "big") + payload
 
 
-def _encode_cell(value: Any, _open: frozenset[int] = frozenset()) -> bytes:
+_CONTAINER_TAGS: dict[type, bytes] = {list: b"L", tuple: b"T", dict: b"D"}
+# A column the record lacks, which record_cells() treats unlike an explicit None.
+_MISSING = _frame(b"M", b"")
+_END = object()
+
+
+def _encode_scalar(value: Any) -> bytes:
+    """Encode a value that is not an exact list, tuple or dict."""
+    kind = type(value)
+    if value is None:
+        return _frame(b"N", b"")
+    if kind is bool:
+        return _frame(b"B", b"1" if value else b"0")
+    if kind is int:
+        return _frame(b"I", str(value).encode("ascii"))
+    if kind is float:
+        return _frame(b"F", repr(value).encode("ascii"))
+    if kind is str:
+        return _frame(b"S", value.encode("utf-8", "surrogatepass"))
+    if kind is bytes:
+        return _frame(b"Y", value)
+    if kind is bytearray:
+        return _frame(b"A", bytes(value))
+    # Dates, decimals, subclasses of built-ins (a namedtuple, an OrderedDict)
+    # and loader-specific types: the qualified type keeps "2024-01-02" the date
+    # apart from "2024-01-02" the text, and str() is how they reach the graph.
+    name = f"{kind.__module__}.{kind.__qualname__}"
+    return _frame(b"O", _encode_scalar(name) + _encode_scalar(str(value)))
+
+
+def _encode_cell(value: Any) -> bytes:
     """Encode a cell for the content hash so that distinct values never collide.
 
-    Each value carries its type, and containers carry their structure. Hashing
-    ``str(value)`` alone made the list ``["red", "blue"]`` and the text
+    Each value carries its exact type, and containers carry their structure.
+    Hashing ``str(value)`` alone made the list ``["red", "blue"]`` and the text
     ``"['red', 'blue']"`` identical, though a LIST column casts them to
     different elements and the chunk keeps each verbatim, so ``update()``
     skipped a real change. Length prefixes stop a cell holding a separator from
     reproducing the next cell. Equal inputs still encode identically, which the
     no-op short circuit depends on.
+
+    Containers are walked with an explicit stack, so a deeply nested cell
+    cannot exhaust the interpreter's recursion limit.
     """
-    if value is None:
-        return _frame(b"N", b"")
-    if isinstance(value, bool):
-        return _frame(b"B", b"1" if value else b"0")
-    if isinstance(value, int):
-        return _frame(b"I", str(int(value)).encode("ascii"))
-    if isinstance(value, float):
-        return _frame(b"F", float.__repr__(value).encode("ascii"))
-    if isinstance(value, str):
-        return _frame(b"S", value.encode("utf-8", "surrogatepass"))
-    if isinstance(value, (bytes, bytearray)):
-        return _frame(b"Y", bytes(value))
-    if isinstance(value, (list, tuple, dict)):
-        if id(value) in _open:
-            # A self-containing value: mark the cycle rather than recursing forever.
-            return _frame(b"R", b"")
-        inner = _open | {id(value)}
-        if isinstance(value, dict):
-            items = (_encode_cell(k, inner) + _encode_cell(v, inner) for k, v in value.items())
-            return _frame(b"D", b"".join(items))
-        tag = b"L" if isinstance(value, list) else b"T"
-        return _frame(tag, b"".join(_encode_cell(item, inner) for item in value))
-    # Dates, decimals and loader-specific types: the type keeps "2024-01-02"
-    # the date apart from "2024-01-02" the text, and str() is their stable form.
-    kind = f"{type(value).__module__}.{type(value).__qualname__}"
-    return _frame(b"O", _encode_cell(kind) + _encode_cell(str(value)))
+    root: list[bytes] = []
+    # Each open container: its tag, the items still to encode, the encodings
+    # gathered so far, and its id for cycle detection.
+    stack: list[tuple[bytes, Iterator[Any], list[bytes], int]] = []
+    open_ids: set[int] = set()
+
+    def visit(item: Any, parts: list[bytes]) -> None:
+        tag = _CONTAINER_TAGS.get(type(item))
+        if tag is None:
+            parts.append(_encode_scalar(item))
+        elif id(item) in open_ids:
+            # A self-containing value: mark the cycle rather than looping forever.
+            parts.append(_frame(b"R", b""))
+        else:
+            open_ids.add(id(item))
+            items = chain.from_iterable(item.items()) if tag == b"D" else iter(item)
+            stack.append((tag, items, [], id(item)))
+
+    visit(value, root)
+    while stack:
+        tag, items, parts, item_id = stack[-1]
+        nxt = next(items, _END)
+        if nxt is _END:
+            stack.pop()
+            open_ids.discard(item_id)
+            (stack[-1][2] if stack else root).append(_frame(tag, b"".join(parts)))
+        else:
+            visit(nxt, parts)
+    return root[0]
 
 
 def _feed_record(digest: hashlib._Hash, columns: list[str], record: dict[str, Any]) -> None:
     """Fold one record into a digest, reading columns in declared order."""
-    cells = b"".join(_encode_cell(column) + _encode_cell(record.get(column)) for column in columns)
+    cells = b"".join(
+        _encode_cell(column) + (_encode_cell(record[column]) if column in record else _MISSING)
+        for column in columns
+    )
     digest.update(_frame(b"W", cells))
 
 

@@ -9,6 +9,8 @@ shape that lets a row and a sentence end up on the same node.
 from __future__ import annotations
 
 import copy
+import sys
+from collections import OrderedDict, namedtuple
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
@@ -645,6 +647,14 @@ class TestATypedZeroIsAKey:
         assert sorted(r.properties["entity_key"] for r in store.references) == ["0", "7"]
 
 
+_Point = namedtuple("_Point", "x y")
+
+
+class _Code(int):
+    def __str__(self) -> str:
+        return f"CODE-{int(self)}"
+
+
 def _hash_rows(rows: list[dict[str, Any]], mapping: Any, columns: list[str] | None = None) -> str:
     batch = RecordBatch(
         open_records=lambda: iter(rows),
@@ -684,6 +694,11 @@ class TestContentHashKeepsTypes:
             ({"note": True}, {"note": "True"}),
             ({"note": 1}, {"note": "1"}),
             ({"note": 1.5}, {"note": "1.5"}),
+            # Each writes a different STRING property and chunk cell.
+            ({"note": b"red"}, {"note": bytearray(b"red")}),
+            ({"note": (1, 2)}, {"note": _Point(1, 2)}),
+            ({"note": {"k": 1}}, {"note": OrderedDict(k=1)}),
+            ({"note": 1}, {"note": _Code(1)}),
         ],
     )
     def test_values_with_the_same_text_but_different_types_differ(self, before, after):
@@ -735,6 +750,27 @@ class TestContentHashKeepsTypes:
 
     def test_a_date_and_its_iso_text_differ(self):
         assert self._hash_pair({"note": date(2024, 1, 2)}, {"note": "2024-01-02"})
+
+    def test_a_missing_cell_differs_from_an_explicit_none(self):
+        """``record_cells`` allocates names over every key present, so a
+        missing header and a present-but-None one store the next cell under
+        different chunk property names."""
+        columns = ["item_id", "item_name", "HQ Country", "HQ-Country"]
+        missing = [{"item_id": "I-1", "item_name": "Alpha", "HQ-Country": "US"}]
+        explicit = [{**missing[0], "HQ Country": None}]
+        assert _hash_rows(missing, self.ITEMS, columns) != _hash_rows(explicit, self.ITEMS, columns)
+
+    def test_a_deeply_nested_cell_hashes_without_hitting_the_recursion_limit(self):
+        def nested(depth: int) -> list[Any]:
+            value: list[Any] = ["leaf"]
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        depth = sys.getrecursionlimit() * 2
+        deep = _hash_rows([self._row(tags=nested(depth))], self.ITEMS)
+        assert deep == _hash_rows([self._row(tags=nested(depth))], self.ITEMS)
+        assert deep != _hash_rows([self._row(tags=nested(depth + 1))], self.ITEMS)
 
     def _hash_pair(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
         return _hash_rows([self._row(**before)], self.ITEMS) != _hash_rows(
