@@ -391,6 +391,36 @@ class TestContextualChunking:
         enc = tiktoken.get_encoding("cl100k_base")
         assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
 
+    @pytest.mark.parametrize(
+        "document",
+        [
+            "A {chunk_text} B",
+            "A {full_document} B",
+            "{chunk_text}{full_document}{chunk_text}",
+            "A {{chunk_text}} {other} } { B",
+            r"A \1 \g<0> {chunk_text} B",
+        ],
+    )
+    async def test_literal_placeholders_in_source_text_preserved(self, ctx, document):
+        """Placeholder-like text in a document must reach the LLM verbatim (#429).
+
+        The prompt was filled by chained str.replace(), so a literal
+        "{chunk_text}" inside the inserted document was rewritten with the
+        chunk text by the second replacement.
+        """
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm, base_chunker=FixedSizeChunking(chunk_size=7, chunk_overlap=0)
+        )
+        result = await chunker.chunk(document, ctx)
+
+        assert len(result.chunks) == len(llm.prompts) > 1
+        for chunk, prompt in zip(result.chunks, llm.prompts):
+            document_section = prompt.split("<document>\n", 1)[1].rsplit("\n</document>", 1)[0]
+            chunk_section = prompt.split("<chunk>\n", 1)[1].rsplit("\n</chunk>", 1)[0]
+            assert document_section == document
+            assert chunk_section == chunk.metadata["original_chunk"]
+
 
 # ---------------------------------------------------------------------------
 # 4. CallableChunking
