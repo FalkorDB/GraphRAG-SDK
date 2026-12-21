@@ -286,11 +286,13 @@ def _label_error(label: str, *, entity: bool) -> ToolError | None:
 _FACT_RE = re.compile(r"^(.+?) —\[([^\]]+)\]→ (.+?)(?:: (.*))?$", re.S)
 
 
-def _short_fact(raw: str) -> tuple[str, tuple[str, str, str] | None]:
-    """A retrieval fact line without the repeated triple, and its triple key.
+def _short_fact(raw: str) -> tuple[str, tuple[str, str, str, str] | None]:
+    """A retrieval fact line without the repeated triple, and its fact key.
 
     Retrieval writes ``A —[T]→ B: (A, T, B): description``; the bracketed
     triple only repeats ``A —[T]→ B``. Lines in other shapes pass through.
+    The key holds the fact's own text as well as its triple: two statements
+    about one pair can say different things, and both are evidence.
     """
     raw = raw.strip()
     m = _FACT_RE.match(raw)
@@ -299,7 +301,7 @@ def _short_fact(raw: str) -> tuple[str, tuple[str, str, str] | None]:
     src, rel_type, tgt, rest = m.group(1), m.group(2), m.group(3), m.group(4) or ""
     body = ops.fact_body(rest, rel_type)
     text = f"{src} —[{rel_type}]→ {tgt}" + (f": {body}" if body else "")
-    return text, (src.lower(), rel_type, tgt.lower())
+    return text, (src.lower(), rel_type, tgt.lower(), body.strip())
 
 
 _PATTERN_HINT_RELATIONS = 6
@@ -932,12 +934,16 @@ class GraphRAGToolkit:
             )
 
         relations = []
-        shown: set[tuple[str, str, str]] = set()
+        # A fact and a walked relation repeat each other only when they say the
+        # same thing about the same pair; the fact text is part of the key.
+        shown: set[tuple[str, str, str, str]] = set()
         for t in triples:
             text = f"{t['source']} -[{t['type']}]-> {t['target']}"
             if t["fact"]:
                 text += f": {t['fact']}"
-            shown.add((t["source"].lower(), t["type"], t["target"].lower()))
+            shown.add(
+                (t["source"].lower(), t["type"], t["target"].lower(), (t["fact"] or "").strip())
+            )
             relations.append(
                 RelationTriple(
                     n=self._evidence("retrieve", "relation", text),
@@ -953,6 +959,8 @@ class GraphRAGToolkit:
             text, key = _short_fact(str(raw))
             if not text or (key and key in shown):
                 continue
+            if key:
+                shown.add(key)
             facts.append(Fact(n=self._evidence("retrieve", "fact", text), text=text))
 
         chunks: list[ChunkRef] = []

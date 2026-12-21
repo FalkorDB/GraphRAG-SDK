@@ -422,6 +422,39 @@ class TestReadTools:
         assert toolkit.ledger.get(result.chunks[0].n).source == "/docs/a.txt"
         assert "[a.txt]" in result.to_llm_text()  # the path's last part
 
+    async def test_a_fact_with_its_own_evidence_survives_a_matching_relation(
+        self, toolkit, rag, monkeypatch
+    ):
+        # #458: the walked relation and the vector fact share a triple but say
+        # different things, so both stay available as evidence.
+        rag.retrieve_result = RetrieverResult(
+            items=[],
+            metadata={
+                "provenance": {
+                    "entities": [{"id": "a", "name": "Alice"}],
+                    "facts": [
+                        "Alice —[WORKS_AT]→ Acme: (Alice, WORKS_AT, Acme): CEO since 2023",
+                        "Alice —[WORKS_AT]→ Acme: (Alice, WORKS_AT, Acme): CEO since 2023",
+                    ],
+                }
+            },
+        )
+
+        async def enrich(store, ids):
+            return {}
+
+        async def triples(store, ids, *, hops, cap):
+            return [
+                {"source": "Alice", "type": "WORKS_AT", "target": "Acme", "fact": "Engineer since 2020"}
+            ]
+
+        monkeypatch.setattr(ops, "enrich_entities", enrich)
+        monkeypatch.setattr(ops, "expand_triples", triples)
+        monkeypatch.setattr(ops, "chunk_documents", lambda *a, **k: _const({}))
+        result = await toolkit.retrieve("Where does Alice work?")
+        assert [r.fact for r in result.relations] == ["Engineer since 2020"]
+        assert [f.text for f in result.facts] == ["Alice —[WORKS_AT]→ Acme: CEO since 2023"]
+
     async def test_retrieve_nothing_found_hint(self, toolkit, monkeypatch):
         async def none(*a, **k):
             return {}
