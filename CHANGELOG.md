@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A changed relationship fact is re-embedded**
+  ([#431](https://github.com/FalkorDB/GraphRAG-SDK/issues/431)). A write
+  that changes a `RELATES` edge's `fact` clears its old embedding, so the
+  next `finalize()` embeds the current fact instead of leaving the vector
+  of the old one.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs
