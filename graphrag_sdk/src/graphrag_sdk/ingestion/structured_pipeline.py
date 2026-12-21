@@ -116,9 +116,12 @@ def _encode_scalar(value: Any) -> bytes:
         return _frame(b"A", bytes(value))
     # Dates, decimals, subclasses of built-ins (a namedtuple, an OrderedDict)
     # and loader-specific types: the qualified type keeps "2024-01-02" the date
-    # apart from "2024-01-02" the text, and str() is how they reach the graph.
+    # apart from "2024-01-02" the text. str() is how a cell reaches the graph
+    # and repr() is how it does inside a container, so both are kept. Each is
+    # normalised to an exact str, since a subclass's __str__ may return itself.
     name = f"{kind.__module__}.{kind.__qualname__}"
-    return _frame(b"O", _encode_scalar(name) + _encode_scalar(str(value)))
+    texts = (name, str.__str__(str(value)), str.__str__(repr(value)))
+    return _frame(b"O", b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts))
 
 
 def _encode_cell(value: Any) -> bytes:
@@ -139,17 +142,19 @@ def _encode_cell(value: Any) -> bytes:
     # Each open container: its tag, the items still to encode, the encodings
     # gathered so far, and its id for cycle detection.
     stack: list[tuple[bytes, Iterator[Any], list[bytes], int]] = []
-    open_ids: set[int] = set()
+    # Open container id -> its depth on the stack.
+    open_depths: dict[int, int] = {}
 
     def visit(item: Any, parts: list[bytes]) -> None:
         tag = _CONTAINER_TAGS.get(type(item))
         if tag is None:
             parts.append(_encode_scalar(item))
-        elif id(item) in open_ids:
-            # A self-containing value: mark the cycle rather than looping forever.
-            parts.append(_frame(b"R", b""))
+        elif id(item) in open_depths:
+            # A self-containing value: mark the cycle rather than looping forever,
+            # naming which enclosing container it points back to by its depth.
+            parts.append(_frame(b"R", str(open_depths[id(item)]).encode("ascii")))
         else:
-            open_ids.add(id(item))
+            open_depths[id(item)] = len(stack)
             items = chain.from_iterable(item.items()) if tag == b"D" else iter(item)
             stack.append((tag, items, [], id(item)))
 
@@ -159,7 +164,7 @@ def _encode_cell(value: Any) -> bytes:
         nxt = next(items, _END)
         if nxt is _END:
             stack.pop()
-            open_ids.discard(item_id)
+            del open_depths[item_id]
             (stack[-1][2] if stack else root).append(_frame(tag, b"".join(parts)))
         else:
             visit(nxt, parts)

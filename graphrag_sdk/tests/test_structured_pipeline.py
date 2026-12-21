@@ -11,7 +11,7 @@ from __future__ import annotations
 import copy
 import sys
 from collections import OrderedDict, namedtuple
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
@@ -655,6 +655,14 @@ class _Code(int):
         return f"CODE-{int(self)}"
 
 
+class _SelfStr(str):
+    def __str__(self) -> str:
+        return self
+
+    def __repr__(self) -> str:
+        return self
+
+
 def _hash_rows(rows: list[dict[str, Any]], mapping: Any, columns: list[str] | None = None) -> str:
     batch = RecordBatch(
         open_records=lambda: iter(rows),
@@ -699,6 +707,12 @@ class TestContentHashKeepsTypes:
             ({"note": (1, 2)}, {"note": _Point(1, 2)}),
             ({"note": {"k": 1}}, {"note": OrderedDict(k=1)}),
             ({"note": 1}, {"note": _Code(1)}),
+            # A container renders its elements with repr(), not str().
+            (
+                {"note": [datetime(2024, 1, 2, tzinfo=timezone.utc)]},
+                {"note": [datetime(2024, 1, 2, tzinfo=timezone(timedelta(0), "CUSTOM"))]},
+            ),
+            ({"note": [datetime(2024, 1, 1)]}, {"note": [datetime(2024, 1, 1, fold=1)]}),
         ],
     )
     def test_values_with_the_same_text_but_different_types_differ(self, before, after):
@@ -747,6 +761,22 @@ class TestContentHashKeepsTypes:
         assert _hash_rows([self._row(note=looped)], self.ITEMS) == _hash_rows(
             [self._row(note=copy.deepcopy(looped))], self.ITEMS
         )
+
+    def test_a_cycle_records_which_container_it_points_back_to(self):
+        """``[{'back': [...]}]`` and ``[{'back': {...}}]`` are different text."""
+        to_list: list[Any] = []
+        to_list.append({"back": to_list})
+        to_dict: dict[str, Any] = {}
+        to_dict["back"] = to_dict
+        assert self._hash_pair({"note": to_list}, {"note": [to_dict]})
+
+    def test_a_str_subclass_returning_itself_from_str_hashes(self):
+        """A ``__str__`` that returns the subclass itself must not recurse."""
+        value = _SelfStr("abc")
+        assert _hash_rows([self._row(note=value)], self.ITEMS) == _hash_rows(
+            [self._row(note=_SelfStr("abc"))], self.ITEMS
+        )
+        assert self._hash_pair({"note": "abc"}, {"note": value})
 
     def test_a_date_and_its_iso_text_differ(self):
         assert self._hash_pair({"note": date(2024, 1, 2)}, {"note": "2024-01-02"})
