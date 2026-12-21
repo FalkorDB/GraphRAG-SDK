@@ -27,6 +27,7 @@ import pytest
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
 from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
+from graphrag_sdk.ingestion.structured_pipeline import key_entity_id
 
 ORGS = TableMapping(
     source="orgs.csv",
@@ -2090,10 +2091,10 @@ class TestDistinctKeysStayDistinctInTheGraph:
         assert {key: price for key, price, _ in rows} == self.KEYS
         assert len({node_id for _, _, node_id in rows}) == 4
 
-        # A re-sync of the same export lands on the same four nodes.
-        await rag.update(parts)
-        again = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price")
-        assert sorted(again) == sorted([key, price] for key, price in self.KEYS.items())
+        # A forced re-sync of the same export lands on the same four nodes.
+        await rag.update(parts, force=True)
+        again = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price, p.id")
+        assert sorted(again) == sorted(rows)
 
     async def test_links_reach_the_part_with_the_exact_key(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
@@ -2148,8 +2149,12 @@ class TestDistinctKeysStayDistinctInTheGraph:
         parts.write_text("part_no,price\nAB-1,20\nab-1,10\n", encoding="utf-8")
         await rag.update(str(parts))
         assert await _rows(rag, contains) == [["o1", "ab-1", 10]]
-        rows = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price")
-        assert sorted(rows) == [["AB-1", 20], ["ab-1", 10]]
+        rows = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price, p.id")
+        # AB-1 moves to its exact id, so ab-1 keeps the plain one it derives.
+        assert sorted(rows) == [
+            ["AB-1", 20, key_entity_id("AB-1", "Part")],
+            ["ab-1", 10, "ab-1__part"],
+        ]
 
     async def test_another_tables_row_does_not_land_on_a_legacy_node_of_another_key(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
@@ -2191,14 +2196,129 @@ class TestDistinctKeysStayDistinctInTheGraph:
             properties={"stock": Column("stock", "INTEGER")},
             standalone=True,
         )
-        rag = real_falkordb_rag_factory(
-            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, catalog, inventory)
-        )
+        await rag.set_ontology(_ontology(self.PARTS, catalog, inventory))
         path = tmp_path / "inventory.csv"
         path.write_text("part_no,stock\nab-1,3\n", encoding="utf-8")
         await rag.ingest(str(path))
-        rows = await _rows(rag, "MATCH (p:Part {entity_key: 'ab-1'}) RETURN p.inventory__stock")
-        assert rows == [[3]]
+        rows = await _rows(
+            rag,
+            "MATCH (p:Part {entity_key: 'ab-1'}) "
+            "RETURN p.id, p.parts__price, p.catalog__colour, p.inventory__stock",
+        )
+        assert rows == [[key_entity_id("ab-1", "Part", distinct=True), 10, "red", 3]]
+
+    async def test_a_key_does_not_land_on_another_keys_named_row(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """Key ``e2`` named ``E1`` sits at the id key ``e1`` derives; a key-only
+        row ``e1`` from another table, and a link to it, must not join it."""
+        people = TableMapping(source="people.csv", label="Person", key="person_id", name="name")
+        staff = TableMapping(
+            source="staff.csv",
+            label="Person",
+            key="person_id",
+            properties={"desk": Column("desk")},
+            links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(people, staff)
+        )
+        path = tmp_path / "people.csv"
+        path.write_text("person_id,name\ne2,E1\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        path = tmp_path / "staff.csv"
+        path.write_text("person_id,desk,manager_id\ne1,D1,\ne3,D3,e1\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag, "MATCH (p:Person) RETURN p.entity_key, p.staff__desk ORDER BY p.entity_key"
+        )
+        assert rows == [["e1", "D1"], ["e2", None], ["e3", "D3"]]
+        links = await _rows(
+            rag,
+            "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) "
+            "RETURN a.entity_key, b.entity_key",
+        )
+        assert links == [["e3", "e1"]]
+
+    async def test_a_key_under_a_shared_name_joins_its_existing_node(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """Two rows naming ``AB-1`` fall back to their keys; nothing takes the
+        name's id, so key ``ab-1`` keeps its plain id and joins the catalog's."""
+        catalog = TableMapping(
+            source="catalog.csv",
+            label="Part",
+            key="part_no",
+            properties={"colour": Column("colour")},
+            standalone=True,
+        )
+        named = TableMapping(
+            source="named.csv",
+            label="Part",
+            key="part_no",
+            name="title",
+            properties={"size": Column("size")},
+            standalone=True,
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(catalog, named)
+        )
+        path = tmp_path / "catalog.csv"
+        path.write_text("part_no,colour\nab-1,red\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        path = tmp_path / "named.csv"
+        path.write_text("part_no,title,size\nab-1,AB-1,S\nk2,AB-1,M\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag,
+            "MATCH (p:Part) RETURN p.id, p.entity_key, p.catalog__colour, p.named__size "
+            "ORDER BY p.id",
+        )
+        assert rows == [["ab-1__part", "ab-1", "red", "S"], ["k2__part", "k2", None, "M"]]
+
+    async def test_a_contested_placeholder_at_an_exact_id_is_not_claimed(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """A link to ``ab-1`` that two tables' rows answer to stays parked on a
+        placeholder; a later key-only row ``ab-1`` must not take it."""
+        tables = [
+            TableMapping(source=f"{name}.csv", label="Part", key="part_no", name="title")
+            for name in ("widgets", "gadgets")
+        ]
+        inventory = TableMapping(
+            source="inventory.csv",
+            label="Part",
+            key="part_no",
+            properties={"stock": Column("stock", "INTEGER")},
+            standalone=True,
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm,
+            resolver=resolver,
+            ontology=_ontology(self.PARTS, self.ORDERS, inventory, *tables),
+        )
+        parts = await self._legacy_ab1(rag, tmp_path)
+        for name, title in (("widgets", "Widget"), ("gadgets", "Gadget")):
+            path = tmp_path / f"{name}.csv"
+            path.write_text(f"part_no,title\nab-1,{title}\n", encoding="utf-8")
+            await rag.ingest(str(path))
+        orders = tmp_path / "orders.csv"
+        orders.write_text("order_id,part_no\no1,ab-1\n", encoding="utf-8")
+        await rag.ingest(str(orders))
+        await rag.update(str(parts), force=True)  # AB-1 leaves the plain id
+        path = tmp_path / "inventory.csv"
+        path.write_text("part_no,stock\nab-1,3\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        links = await _rows(
+            rag,
+            "MATCH (o:Order)-[:RELATES {rel_type:'CONTAINS'}]->(p:Part) "
+            "RETURN p.is_stub, p.inventory__stock",
+        )
+        assert links == [[True, None]]
+        rows = await _rows(
+            rag, "MATCH (p:Part {entity_key: 'ab-1'}) WHERE p.inventory__stock = 3 RETURN p.id"
+        )
+        assert rows == [["ab-1__part"]]
 
     async def test_a_legacy_placeholder_of_another_key_is_not_reused(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path

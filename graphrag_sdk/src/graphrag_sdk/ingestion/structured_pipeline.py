@@ -1062,50 +1062,53 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
     ) -> set[tuple[str, str]]:
         """``(label, key)`` pairs whose key-derived id must carry the key's digest.
 
-        Before #420 a key derived its id through the name normalisation, so the
-        graph can hold key ``AB-1`` -- a row or a placeholder -- under the id
-        ``ab-1__part`` that the exact key ``ab-1`` now derives. Writing ``ab-1``
-        there merged it into ``AB-1``: a link reached the wrong part, a row
-        overwrote its ``entity_key``. Such a key takes its digest id instead.
-        Once one has, it keeps it: a node already holding the key at its digest
-        id is where every later source keyed so must land too, even after the
-        other spelling has moved off the plain id.
+        A key's plain id can already hold another key's node: one written before
+        #420, when keys derived their id through the name normalisation (key
+        ``AB-1``, row or placeholder, under the ``ab-1__part`` that ``ab-1`` now
+        derives), or a row whose name derives it (key ``e2`` named ``E1``, under
+        the ``e1__person`` that key ``e1`` derives). Writing the key there merged
+        it into that node: a link reached the wrong entity, a row overwrote its
+        ``entity_key``. Such a key takes its digest id instead. Once one has, it
+        keeps it: a row already holding the key at its digest id is where every
+        later source keyed so must land too, even after the plain id is freed.
+        A placeholder there is not reused: the row takes its plain id, and the
+        reconciliation moves the placeholder onto it unless other tables' rows
+        contest the key.
 
         A node this table's own rows sign under a key the batch also carries is
-        left out: the reconciliation that follows moves it to its exact key's
-        id, freeing this one. Decided by key, before mapping, so only ids that
-        fall back to the key are affected -- never a name-derived id, nor a
-        reference already resolved to an existing node.
+        left out: the reconciliation that follows moves it to the id that key
+        now derives, freeing this one. Decided by key, before mapping, so only
+        ids that fall back to the key are affected -- never a name-derived id,
+        nor a reference already resolved to an existing node.
         """
-        groups: dict[tuple[str, str | None], set[str]] = {}
+        canonical: dict[tuple[str, str | None], set[str]] = {}
+        owned: dict[tuple[str, str | None], set[str]] = {}
         for record in batch:
             for node in mapping.nodes:
                 key = cell_text(record, node.key)
-                if key and compute_entity_id(key) == key:
-                    signed = None if node.reference else node.signed(node.key_property)
-                    groups.setdefault((node.label, signed), set()).add(key)
+                if not key:
+                    continue
+                signed = None if node.reference else node.signed(node.key_property)
+                owned.setdefault((node.label, signed), set()).add(key)
+                if compute_entity_id(key) == key:
+                    canonical.setdefault((node.label, signed), set()).add(key)
         kept_apart: set[tuple[str, str]] = set()
-        for (label, signed), keys in groups.items():
+        for (label, signed), keys in canonical.items():
+            own = owned[(label, signed)]
             plain = {key_entity_id(key, label): key for key in keys}
             exact = {key_entity_id(key, label, distinct=True): key for key in keys}
             held = await self.graph_store.keys_held_at(label, [*plain, *exact], signed)
-            for node_id, (held_key, signed_value) in held.items():
+            for node_id, (held_key, signed_value, is_stub) in held.items():
                 if node_id in exact:
-                    if held_key == exact[node_id]:
+                    if held_key == exact[node_id] and not is_stub:
                         kept_apart.add((label, exact[node_id]))
                     continue
                 key = plain[node_id]
-                if (
-                    isinstance(held_key, str)
-                    and held_key != key
-                    and compute_entity_id(held_key, label) == node_id
-                    and signed_value not in keys
-                ):
+                if isinstance(held_key, str) and held_key != key and signed_value not in own:
                     kept_apart.add((label, key))
         if kept_apart:
             logger.info(
-                "%d key(s) take their exact id: another spelling of the key, written "
-                "before keys were exact, holds the plain one",
+                "%d key(s) take their exact id: another key's node holds the plain one",
                 len(kept_apart),
             )
         return kept_apart
@@ -1282,7 +1285,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     node_id = key_entity_id(
                         raw_key, node.label, distinct=(node.label, raw_key) in kept_apart
                     )
-                    if named_ids.get(node_id, {raw_key}) != {raw_key}:
+                    # Only a name no other row shares takes its id; an
+                    # ambiguous one is left to the keys, this one included.
+                    holders = named_ids.get(node_id, {raw_key})
+                    if len(holders) == 1 and holders != {raw_key}:
                         node_id = key_entity_id(raw_key, node.label, distinct=True)
                 if not node_id:
                     continue
