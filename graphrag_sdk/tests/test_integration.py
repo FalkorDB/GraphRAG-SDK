@@ -1519,6 +1519,60 @@ class TestIngestOfChangedDocument:
         ]
         assert await _entity_count(rag, "Dave") == 1
 
+    @pytest.mark.parametrize("replace_with", ["ingest", "update"])
+    async def test_replacement_waits_for_a_separate_running_ingest(
+        self, real_falkordb_rag_factory, scripted_llm, replace_with, monkeypatch
+    ):
+        # As in the batch case, but the two writes are separate calls on the
+        # same GraphRAG: the replacement starts while the other ingest is
+        # mid-write, and must wait for it before its orphan cleanup.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp was audited by Dave.", document_id="edited")
+
+        running = 0
+        writing = asyncio.Event()
+        seen_by_updates: list[int] = []
+        original_run = IngestionPipeline.run
+        original_update = rag._update
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            if kwargs["document_info"].uid != "fresh":
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            running += 1
+            writing.set()
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_update(*args, **kwargs):
+            seen_by_updates.append(running)
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_update", watched_update)
+
+        async def replace():
+            await writing.wait()
+            await getattr(rag, replace_with)(text="Acme Corp was audited.", document_id="edited")
+
+        await asyncio.gather(
+            rag.ingest(text="Dave audits companies.", document_id="fresh"), replace()
+        )
+
+        assert seen_by_updates == [0], "the replacement must wait for the running ingest"
+        assert await _document_chunk_texts(rag, "edited") == ["Acme Corp was audited."]
+        assert await _entity_count(rag, "Dave") == 1
+
     async def test_document_without_a_hash_is_replaced_not_appended(
         self, real_falkordb_rag_factory, scripted_llm
     ):

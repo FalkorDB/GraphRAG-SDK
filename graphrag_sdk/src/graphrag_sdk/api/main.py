@@ -60,6 +60,7 @@ from graphrag_sdk.core.models import (
 )
 from graphrag_sdk.core.providers import Embedder, LLMInterface
 from graphrag_sdk.core.tables import RelationshipMapping, TableMapping
+from graphrag_sdk.core.write_lock import IngestWriteLock
 from graphrag_sdk.discovery import SchemaExtensionProposal, suggest_extensions
 from graphrag_sdk.ingestion.backfill import (
     BackfillExecutor,
@@ -408,6 +409,7 @@ class GraphRAG:
         # Set by ingest(auto=True): update() then warns when it re-extracts
         # with the default strategies instead of a plan.
         self._planned_ingest = False
+        self._write_lock_held: tuple[asyncio.AbstractEventLoop, IngestWriteLock] | None = None
         self._finalize_reminder_emitted = False
 
         # Persistent ontology graph (``<data_graph>__ontology``). Always-on,
@@ -3658,17 +3660,18 @@ class GraphRAG:
             chunker = self._chunk_budget(planner, chunker, plan_report)
 
         if changed:
-            replaced: IngestionResult = await self._update(
-                source if text is None else None,
-                text=text,
-                document_id=resolved_id,
-                loader=loader,
-                chunker=chunker,
-                extractor=extractor,
-                resolver=resolver,
-                ctx=ctx,
-                loaded_document=preloaded_document,
-            )
+            async with self._write_lock().exclusive():
+                replaced: IngestionResult = await self._update(
+                    source if text is None else None,
+                    text=text,
+                    document_id=resolved_id,
+                    loader=loader,
+                    chunker=chunker,
+                    extractor=extractor,
+                    resolver=resolver,
+                    ctx=ctx,
+                    loaded_document=preloaded_document,
+                )
             if plan_report is not None:
                 replaced.metadata["plan"] = plan_report
             if not _skip_post:
@@ -3691,12 +3694,13 @@ class GraphRAG:
         # In text mode a preloaded document carries the Markdown elements the
         # planner parsed from the text for a structural plan; its text is the
         # caller's text, so identity and content hash are unchanged.
-        if preloaded_document is not None:
-            result = await pipeline.run(
-                source, ctx, document_info=doc_info, loaded_document=preloaded_document
-            )
-        else:
-            result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
+        async with self._write_lock().shared():
+            if preloaded_document is not None:
+                result = await pipeline.run(
+                    source, ctx, document_info=doc_info, loaded_document=preloaded_document
+                )
+            else:
+                result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
         if plan_report is not None:
             result.metadata["plan"] = plan_report
         elif unchanged and needs_plan:
@@ -4552,21 +4556,36 @@ class GraphRAG:
             ExtractionError: A chunk failed extraction (entities or
                 relations) or was skipped. The previous version stays live.
         """
-        return await self._update(
-            source,
-            text=text,
-            document_id=document_id,
-            loader=loader,
-            chunker=chunker,
-            extractor=extractor,
-            resolver=resolver,
-            cache_unchanged_chunks=cache_unchanged_chunks,
-            if_missing=if_missing,
-            force=force,
-            record_loader=record_loader,
-            strict_mapping=strict_mapping,
-            ctx=ctx,
-        )
+        async with self._write_lock().exclusive():
+            return await self._update(
+                source,
+                text=text,
+                document_id=document_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                cache_unchanged_chunks=cache_unchanged_chunks,
+                if_missing=if_missing,
+                force=force,
+                record_loader=record_loader,
+                strict_mapping=strict_mapping,
+                ctx=ctx,
+            )
+
+    def _write_lock(self) -> IngestWriteLock:
+        """Held shared by an ingest's pipeline run and alone by an update.
+
+        An update's orphan cleanup deletes an entity no chunk mentions, which
+        is also the state of an entity an ingest running beside it has written
+        but not yet linked. Remade when the running loop changes.
+        """
+        loop = asyncio.get_running_loop()
+        held = self._write_lock_held
+        if held is None or held[0] is not loop:
+            held = (loop, IngestWriteLock())
+            self._write_lock_held = held
+        return held[1]
 
     async def _update(
         self,
