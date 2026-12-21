@@ -32,6 +32,17 @@ from pathlib import Path
 
 from graphrag_sdk.core.models import Attribute, Entity, Relation
 
+#: Characters a SPARQL short string escape covers, plus the two a literal needs.
+_SPARQL_SHORT_ESCAPES = {
+    "\\": "\\\\",
+    '"': '\\"',
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\b": "\\b",
+    "\f": "\\f",
+}
+
 logger = logging.getLogger(__name__)
 
 
@@ -181,12 +192,13 @@ class DBpediaCatalog(Catalog):
             return []
         with self._lock:
             cached = self._entity_cache.get(name)
+        # Hand out copies, so a caller that changes its list leaves the cache alone.
         if cached is not None:
-            return cached
+            return list(cached)
         types = self._query_dbpedia_types(name)
         with self._lock:
             self._entity_cache[name] = types
-        return types
+        return list(types)
 
     def lookup(self, type_name: str) -> Entity | None:
         type_record = self._load_schema_org()["types"].get(type_name)
@@ -292,8 +304,21 @@ class DBpediaCatalog(Catalog):
 
     @staticmethod
     def _sparql_escape(value: str) -> str:
-        """Escape a string for inclusion in a SPARQL double-quoted literal."""
-        return value.replace("\\", "\\\\").replace('"', '\\"')
+        """Escape a string for inclusion in a SPARQL double-quoted literal.
+
+        A short literal may not hold a raw newline, tab or other control
+        character, and an unescaped one makes the whole query malformed. The
+        ones SPARQL has a short escape for use it; the rest use ``\\uXXXX``.
+        """
+        escaped: list[str] = []
+        for char in value:
+            if char in _SPARQL_SHORT_ESCAPES:
+                escaped.append(_SPARQL_SHORT_ESCAPES[char])
+            elif char < " " or char == "\x7f":
+                escaped.append(f"\\u{ord(char):04X}")
+            else:
+                escaped.append(char)
+        return "".join(escaped)
 
     # ── Schema.org: load / fetch / process / cache ────────────────
 
