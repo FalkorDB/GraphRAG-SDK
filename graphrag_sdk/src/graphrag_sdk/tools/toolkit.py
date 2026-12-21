@@ -15,10 +15,10 @@ import logging
 import os
 import re
 import unicodedata
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -41,6 +41,7 @@ from graphrag_sdk.core.models import (
 from graphrag_sdk.core.providers import Embedder, LLMInterface
 from graphrag_sdk.ingestion.loaders.base import LoaderStrategy
 from graphrag_sdk.retrieval.strategies.multi_path import MultiPathRetrieval
+from graphrag_sdk.storage.ontology_store import OntologyStore
 from graphrag_sdk.tools import files as fs
 from graphrag_sdk.tools import graph_ops as ops
 from graphrag_sdk.tools.errors import ToolError
@@ -195,6 +196,31 @@ class _FixedPlan:
         return list(self._paths)
 
 
+_T = TypeVar("_T")
+
+
+async def _in_thread(func: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    """``func(*args, **kwargs)`` in a worker thread, as :func:`asyncio.to_thread`
+    runs it, except that a cancel waits for the thread to finish.
+
+    A thread cannot be stopped. With ``to_thread`` alone a cancelled call
+    returns while its thread runs on, so the MCP server's
+    ``max_concurrent_calls`` slot is freed early, and a client could start
+    and cancel calls to run more file and PDF work at once than the limit
+    allows. Here the cancel goes on only once the thread is done.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):  # cancelled again
+                await asyncio.wait({work})
+        if not work.cancelled():
+            work.exception()  # retrieved: the cancel wins, nothing is logged
+        raise
+
+
 class _ConfinedLoader(LoaderStrategy):
     """The default loader for a file, reading it only from inside the root.
 
@@ -222,11 +248,11 @@ class _ConfinedLoader(LoaderStrategy):
                     f"{Path(source).name!r} is not under the files root.",
                     hint="Pass paths relative to the files root.",
                 ) from None
-        data = await asyncio.to_thread(
+        data = await _in_thread(
             fs.read_confined, self._root, rel, self._max_bytes, root_id=self._root_id
         )
         # Parsed as its name says (a.md -> Markdown), like GraphRAG's default loaders.
-        doc = await asyncio.to_thread(fs.document_from_bytes, rel, data)
+        doc = await _in_thread(fs.document_from_bytes, rel, data)
         info = doc.document_info.model_copy(update={"path": source})
         return doc.model_copy(update={"document_info": info})
 
@@ -580,17 +606,30 @@ class GraphRAGToolkit:
         Derives ``graph_name = f"{base_config.graph_name}__{tenant_id}"`` and
         constructs a dedicated GraphRAG the toolkit owns (closed by
         :meth:`aclose` / ``async with``).
+
+        A tenant ID of ``ontology``, or one ending in ``__ontology``, is
+        refused: its graph name would be another graph's ontology graph
+        (``<graph>__ontology``): tenant ``acme__ontology`` would read and
+        write tenant ``acme``'s ontology, and tenant ``ontology`` the base
+        graph's.
         """
         if not _TENANT_RE.fullmatch(tenant_id):
             raise ValueError(
                 "tenant_id must match ^[A-Za-z0-9_-]{1,64}$ (it becomes part "
                 f"of the graph name); got {tenant_id!r}"
             )
+        graph_name = f"{base_config.graph_name}__{tenant_id}"
+        suffix = OntologyStore.ONTOLOGY_GRAPH_SUFFIX
+        if graph_name.endswith(suffix):
+            owner = graph_name[: -len(suffix)]
+            raise ValueError(
+                f"tenant_id {tenant_id!r} would name the graph {graph_name!r}, which "
+                f"holds the ontology of the graph {owner!r}. A tenant ID may not be "
+                f"{suffix.lstrip('_')!r} or end in {suffix!r}."
+            )
         from graphrag_sdk.api.main import GraphRAG  # local import: avoid cycle
 
-        config = dataclasses.replace(
-            base_config, graph_name=f"{base_config.graph_name}__{tenant_id}"
-        )
+        config = dataclasses.replace(base_config, graph_name=graph_name)
         rag = GraphRAG(
             connection=config,
             llm=llm,
@@ -1016,7 +1055,7 @@ class GraphRAGToolkit:
         # Checked off the event loop, so a long answer does not stall other
         # sessions, against a copy that evidence added meanwhile cannot change.
         ledger = self._ledger.snapshot()
-        checked = await asyncio.to_thread(ground_answer, inp.answer, ledger)
+        checked = await _in_thread(ground_answer, inp.answer, ledger)
         sources = [
             EvidenceRef(n=ev.n, tool=ev.tool, kind=ev.kind, content=ev.content, source=ev.source)
             for ev in checked.citations(ledger)
@@ -1093,7 +1132,7 @@ class GraphRAGToolkit:
         root = self._require_root("preview_files")
         inp = PreviewFilesInput(pattern=pattern, offset=offset, limit=limit, max_chars=max_chars)
         try:
-            rels = await asyncio.to_thread(fs.list_files, root, inp.pattern)
+            rels = await _in_thread(fs.list_files, root, inp.pattern)
         except ValueError as exc:
             raise ToolError(str(exc), hint="Use a glob relative to the files root.") from None
         types: dict[str, int] = {}
@@ -1109,8 +1148,8 @@ class GraphRAGToolkit:
             real = None
             async with gate:
                 try:
-                    real = await asyncio.to_thread(fs.canonical_file, root, rel)
-                    text, chars, estimated, size = await asyncio.to_thread(
+                    real = await _in_thread(fs.canonical_file, root, rel)
+                    text, chars, estimated, size = await _in_thread(
                         fs.sample_confined,
                         root,
                         real,
@@ -1119,7 +1158,7 @@ class GraphRAGToolkit:
                         root_id=self._files_root_id,
                     )
                 except Exception as exc:  # one unreadable file must not fail the page
-                    size = 0 if real is None else await asyncio.to_thread(_lstat_size, root, real)
+                    size = 0 if real is None else await _in_thread(_lstat_size, root, real)
                     return DocSample(path=rel, type=kind, size_bytes=size, error=_file_error(exc))
             return DocSample(
                 path=rel,
@@ -1407,7 +1446,7 @@ class GraphRAGToolkit:
                 or os.path.isabs(record.path or "")
             )
             if record is not None and not from_file and self._files_root is not None:
-                from_file = await asyncio.to_thread(_names_file, self._files_root, document_id)
+                from_file = await _in_thread(_names_file, self._files_root, document_id)
         if from_file:
             message = (
                 f"Document id {document_id!r} starts with 'file:', which is kept for files."
@@ -1489,8 +1528,8 @@ class GraphRAGToolkit:
         try:
             # A file's document id ("file:a.md") is accepted as its path, but a
             # real path that starts with "file:" is taken as given.
-            entries = await asyncio.to_thread(_strip_file_ids, root, entries)
-            rels = await asyncio.to_thread(fs.resolve_files, root, entries)
+            entries = await _in_thread(_strip_file_ids, root, entries)
+            rels = await _in_thread(fs.resolve_files, root, entries)
             # Sources are paths relative to the root; document ids are those
             # paths under FILE_ID_PREFIX, so text cannot take a file's id.
             planner = RuleBasedIngestionPlanner(
@@ -1499,7 +1538,7 @@ class GraphRAGToolkit:
             )
         except ValueError as exc:
             raise ToolError(str(exc), hint="Fix the plan rules.") from None
-        await asyncio.to_thread(fs.check_sizes, root, rels, self._max_file_bytes)
+        await _in_thread(fs.check_sizes, root, rels, self._max_file_bytes)
         loader = _ConfinedLoader(root, self._max_file_bytes, self._files_root_id)
         errors: list[BaseException] = []
         found: dict[str, IngestedDocument] = {}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -102,10 +103,202 @@ _NON_ENTITY_COLUMNS = re.compile(
 
 _NUMERIC_TYPES = frozenset({"INTEGER", "FLOAT"})
 
+#: Rows a generated query returns at most: a final ``LIMIT`` above it is
+#: lowered to it, and a query without one gets ``LIMIT`` this.
+MAX_GENERATED_ROWS = 25
+#: Longest variable-length pattern (``-[*1..N]->``) a generated query may use.
+MAX_GENERATED_HOPS = 5
+#: Longest a generated query may run (ms), whatever the connection's own
+#: ``query_timeout_ms`` says (``None`` there means no limit).
+MAX_GENERATED_QUERY_MS = 10_000
+
+#: A clause that can follow a ``LIMIT``: a ``LIMIT`` with one of these after
+#: it limits an inner part of the query, not the rows it returns.
+_LATER_CLAUSE = re.compile(r"\b(RETURN|WITH|MATCH|UNWIND|CALL|UNION)\b", re.IGNORECASE)
+_LIMIT = re.compile(r"\bLIMIT\b", re.IGNORECASE)
+_UNION = re.compile(r"\bUNION\b", re.IGNORECASE)
+#: A ``:`` after a word makes it a map key (``{limit: 1}``), not a clause.
+_MAP_KEY_COLON = re.compile(r"\s*:")
+#: A whole number that is all of a ``LIMIT``'s expression (not ``10 * 1000``).
+_WHOLE_NUMBER = re.compile(r"\s+(\d+)\b(?!\s*[-+*/%^.(\[])")
+#: Where a relationship's brackets open: ``-[...]-``, ``<-[...]-``, ``-[...]->``.
+#: Every opening is read, those nested in a pattern comprehension included
+#: (``1 - [(a)-[*]->(b) | 1][0]``).
+_RELATIONSHIP_OPEN = re.compile(r"-\s*\[")
+#: A variable-length marker where a relationship has one, matched from just
+#: inside its brackets: after an optional variable (any characters up to a
+#: space, ``:`` or ``*``: FalkorDB 4.x accepts ``r$x``) and types
+#: (``r:A|B*1..3``), followed by the properties' ``{`` (group 2) or the
+#: closing ``]``. Group 1 is the range after the ``*``, read by :data:`_RANGE`.
+#: A ``*`` elsewhere is arithmetic, not a path: in the properties
+#: (``-[r {w: 2 * 9}]-``) or in a list after a minus (``x - [y IN l | y * 9]``).
+#: Each part ends at a character the next cannot start with, so a match takes
+#: linear time.
+_VARIABLE_LENGTH = re.compile(r"\s*(?:[^\s*{\[\]:]+\s*)?(?::[^*{\[\]]*)?\*([^{\[\]]*)(?:(\{)|\])")
+#: A range this check can read: ``*``, ``*3``, ``*1..3``, ``*..3``, ``*2..``,
+#: in decimal digits. Any other (``*1..0x9``, ``*..$n``) is refused, as one
+#: without an upper bound is.
+_RANGE = re.compile(r"\s*(?:([0-9]+)\s*)?(?:(\.\.)\s*(?:([0-9]+)\s*)?)?")
+#: What follows a relationship's brackets: ``]-`` or ``]->``.
+_AFTER_RELATIONSHIP = re.compile(r"\s*-")
+#: What follows a relationship's properties: its ``]``, then ``-`` or ``->``.
+_AFTER_PROPERTIES = re.compile(r"\s*\]\s*-")
+_BRACE = re.compile(r"[{}]")
+
+
+def _closing_braces(code: str) -> dict[int, int]:
+    """Where each ``{`` in ``code`` (from :func:`_code_only`) is closed: its
+    position to that of its ``}``. One pass, so a query is read in linear
+    time however many maps it opens."""
+    pairs: dict[int, int] = {}
+    open_at: list[int] = []
+    for brace in _BRACE.finditer(code):
+        if brace.group() == "{":
+            open_at.append(brace.start())
+        elif open_at:
+            pairs[open_at.pop()] = brace.start()
+    return pairs
+
+
 _WRITE_KEYWORDS = re.compile(
     r"\b(CREATE|DELETE|DETACH|SET|REMOVE|MERGE|DROP|CALL\s+db\.idx)\b",
     re.IGNORECASE,
 )
+
+#: Strings, backticked names and comments, read left to right as FalkorDB
+#: reads them: a backslash escapes a quote, only a newline ends ``//``. One
+#: left open runs to the end of the query (FalkorDB refuses such a query), so
+#: each is matched once and a malformed query is read in linear time.
+_CYPHER_TOKENS = re.compile(
+    r"'(?:[^'\\]|\\.)*(?:'|\\?\Z)"
+    r'|"(?:[^"\\]|\\.)*(?:"|\\?\Z)'
+    r"|`[^`]*(?:`|\Z)"
+    r"|//[^\n]*"
+    r"|/\*.*?(?:\*/|\Z)",
+    re.DOTALL,
+)
+#: One of those tokens, closed.
+_CLOSED_TOKEN = re.compile(
+    r"'(?:[^'\\]|\\.)*'"
+    r'|"(?:[^"\\]|\\.)*"'
+    r"|`[^`]*`"
+    r"|//.*"
+    r"|/\*.*\*/",
+    re.DOTALL,
+)
+
+
+def _left_open(cypher: str) -> bool:
+    """Whether a string, backticked name or ``/*`` comment is never closed."""
+    return any(not _CLOSED_TOKEN.fullmatch(m.group(0)) for m in _CYPHER_TOKENS.finditer(cypher))
+
+
+def _blank_strings_and_comments(cypher: str) -> str:
+    """``cypher`` with each string emptied and each comment made a space.
+
+    A comment becomes a space, as it separates tokens (``SET/**/n.x`` is a
+    ``SET``); a string is emptied so text in it (``'//'``, ``';'``) is not
+    read as a comment, a keyword or a statement break.
+    """
+
+    def blank(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("/"):
+            return " "
+        return token if token.startswith("`") else "''"
+
+    return _CYPHER_TOKENS.sub(blank, cypher)
+
+
+def _code_only(cypher: str) -> str:
+    """``cypher`` with each comment made spaces, and each string and
+    backticked name ``#``, of the same length: what is left is code, at the
+    same positions, so a keyword found in it (``LIMIT``) is a keyword, not a
+    value or an alias such as ``AS `LIMIT```. A comment separates tokens as a
+    space does; a string or name stays a token, so a clause just after one
+    (``n.`name` UNION``) is not read as part of it."""
+
+    def mask(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return (" " if token.startswith("/") else "#") * len(token)
+
+    return _CYPHER_TOKENS.sub(mask, cypher)
+
+
+def _clauses(pattern: re.Pattern[str], code: str, pos: int = 0) -> Iterator[re.Match[str]]:
+    """The matches of a keyword ``pattern`` in ``code`` (from
+    :func:`_code_only`) that are clauses, not a name spelled the same: a
+    property (``n.limit``, ``n {.limit}``), label or type (``:Limit``,
+    ``:KNOWS|Limit``), parameter (``$limit``) or map key (``{limit: 1}``).
+    No clause these patterns find follows a ``|``: a comprehension has an
+    expression there, and ``FOREACH`` only update clauses."""
+    for match in pattern.finditer(code, pos):
+        # The whitespace before a match is its own, so this scan is linear.
+        i = match.start()
+        while i and code[i - 1].isspace():
+            i -= 1
+        if (i and code[i - 1] in ".:$|") or _MAP_KEY_COLON.match(code, match.end()):
+            continue
+        yield match
+
+
+def _limit_rows(cypher: str, max_rows: int) -> str:
+    """``cypher`` returning at most ``max_rows`` rows.
+
+    The query's final ``LIMIT`` (one no later clause follows) is lowered to
+    ``max_rows`` if it is above it. A query without one, or whose only
+    ``LIMIT`` is on an inner part (``WITH n LIMIT 5 MATCH ...``), gets
+    ``LIMIT max_rows`` on a line of its own, so a trailing ``//`` comment
+    ends before it. A ``LIMIT`` that is not a whole number is left as is:
+    :func:`validate_cypher` refuses it.
+    """
+    code = _code_only(cypher)
+    limits = list(_clauses(_LIMIT, code))
+    if limits and next(_clauses(_LATER_CLAUSE, code, limits[-1].end()), None) is None:
+        count = _WHOLE_NUMBER.match(code, limits[-1].end())
+        if count and int(count.group(1)) > max_rows:
+            return cypher[: count.start(1)] + str(max_rows) + cypher[count.end(1) :]
+        return cypher
+    return _without_final_semicolons(cypher).rstrip() + f"\nLIMIT {max_rows}"
+
+
+def _outside_strings_and_comments(cypher: str, rewrite: Callable[[str], str]) -> str:
+    """``cypher`` with ``rewrite`` applied to the text between its strings,
+    backticked names and comments, which are kept as written."""
+    parts: list[str] = []
+    end = 0
+    for match in _CYPHER_TOKENS.finditer(cypher):
+        parts.append(rewrite(cypher[end : match.start()]))
+        parts.append(match.group(0))
+        end = match.end()
+    parts.append(rewrite(cypher[end:]))
+    return "".join(parts)
+
+
+def _without_final_semicolons(cypher: str) -> str:
+    """``cypher`` without the ``;`` that only whitespace and comments follow,
+    so a clause can be added after it: ``RETURN n; // done`` gives
+    ``RETURN n // done``."""
+    pieces: list[tuple[str, bool]] = []  # (text, whether it is code)
+    end = 0
+    for match in _CYPHER_TOKENS.finditer(cypher):
+        pieces.append((cypher[end : match.start()], True))
+        pieces.append((match.group(0), False))
+        end = match.end()
+    pieces.append((cypher[end:], True))
+    for n in range(len(pieces) - 1, -1, -1):
+        text, is_code = pieces[n]
+        if not is_code:
+            if text.startswith("/"):  # a comment: look before it
+                continue
+            break  # a string or a backticked name
+        i = len(text)
+        while i and (text[i - 1].isspace() or text[i - 1] == ";"):
+            i -= 1
+        pieces[n] = (text[:i] + text[i:].replace(";", ""), True)
+        if i:
+            break
+    return "".join(text for text, _ in pieces)
 
 
 def _labels_from_ontology(ontology: Ontology | None) -> frozenset[str]:
@@ -292,6 +485,9 @@ You are a Cypher query generator for a FalkorDB graph database.
    columns without aliases when both are `.name`.
 3. Do NOT use the `path =` variable syntax. Instead use explicit node/edge variables.
 4. Keep queries simple: 1-2 MATCH clauses maximum. Add LIMIT 25 to prevent huge result sets.
+   A LIMIT must be a whole number, never a parameter or an expression. Do not
+   use UNION: write one query. Give a variable-length pattern an upper bound of
+   at most 5 hops, such as -[*1..3]-.
 5. Use CONTAINS for fuzzy name matching, and check aliases too, since a merged
    entity keeps its other names there. `aliases` may be a list or a single
    string, so read it through the CASE below, never `coalesce(e.aliases, [])`:
@@ -429,26 +625,30 @@ def extract_cypher(text: str) -> str:
 # ── Cypher sanitization ─────────────────────────────────────────
 
 
-def _sanitize_cypher(cypher: str) -> str:
+def _sanitize_cypher(cypher: str, max_rows: int = MAX_GENERATED_ROWS) -> str:
     """Fix common LLM-generated Cypher issues before execution.
 
-    Catches patterns that would cause FalkorDB runtime errors.
+    Catches patterns that would cause FalkorDB runtime errors, and limits the
+    rows the query returns to ``max_rows`` (see :func:`_limit_rows`). Strings,
+    backticked names and comments are kept as written, so a value such as
+    ``'shortestPath('`` is searched for as given.
     """
-    # Remove shortestPath / allShortestPaths wrappers
-    cypher = re.sub(
-        r"\b(allShortestPaths|shortestPath)\s*\(",
-        "(",
-        cypher,
-        flags=re.IGNORECASE,
-    )
-    # Remove path variable assignments: "path = MATCH" -> "MATCH"
-    cypher = re.sub(r"\bpath\s*=\s*", "", cypher, flags=re.IGNORECASE)
 
-    # Add LIMIT if missing (prevent runaway scans)
-    if not re.search(r"\bLIMIT\b", cypher, re.IGNORECASE):
-        cypher = cypher.rstrip().rstrip(";") + "\nLIMIT 25"
+    def rewrite(code: str) -> str:
+        # Remove shortestPath / allShortestPaths wrappers
+        code = re.sub(
+            r"\b(allShortestPaths|shortestPath)\s*\(",
+            "(",
+            code,
+            flags=re.IGNORECASE,
+        )
+        # Remove path variable assignments: "MATCH path = (a)" -> "MATCH (a)";
+        # a property of that name (n.path = 'x') is kept.
+        return re.sub(r"(?<!\.)\bpath\s*=\s*", "", code, flags=re.IGNORECASE)
 
-    return cypher
+    cypher = _outside_strings_and_comments(cypher, rewrite)
+    # A LIMIT in a string or a backticked name is no LIMIT.
+    return _limit_rows(cypher, max_rows)
 
 
 # ── Cypher validation ────────────────────────────────────────────
@@ -486,7 +686,10 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     """Validate generated Cypher for safety and correctness.
 
     Uses an allowlist approach: the query must start with a read-only
-    keyword, and dangerous constructs are explicitly rejected.
+    keyword, and dangerous constructs are explicitly rejected. The checks
+    read the query with its strings emptied and its comments made spaces.
+    They tell the model what to fix on a retry; they are not what keeps a
+    query from writing: :func:`execute_cypher_retrieval` runs it read-only.
 
     When ``ontology`` is provided, label validation uses the labels declared
     in the ontology (plus structural labels); otherwise it falls back to the
@@ -500,14 +703,17 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
         errors.append("Empty Cypher query")
         return errors
 
-    # Normalize: strip comments and trailing semicolons
-    cypher_norm = re.sub(r"//.*?$", "", cypher, flags=re.MULTILINE)
-    cypher_norm = re.sub(r"/\*.*?\*/", "", cypher_norm, flags=re.DOTALL)
+    # Normalize: blank strings and comments, strip trailing semicolons
+    cypher_norm = _blank_strings_and_comments(cypher)
     cypher_norm = re.sub(r";\s*$", "", cypher_norm).strip()
 
     if not cypher_norm:
         errors.append("Cypher query is empty after removing comments")
         return errors
+
+    # An unclosed one runs to the end of the query, and FalkorDB refuses it.
+    if _left_open(cypher):
+        errors.append("Unclosed string, backticked name or /* comment")
 
     # Allowlist: must start with a read-only keyword
     if not re.match(r"^(MATCH|OPTIONAL\s+MATCH|UNWIND|WITH)\b", cypher_norm, re.IGNORECASE):
@@ -530,6 +736,42 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     # Must have RETURN
     if not re.search(r"\bRETURN\b", cypher_norm, re.IGNORECASE):
         errors.append("Missing RETURN clause")
+    # Bounded work: the rows are limited before the query runs (a LIMIT
+    # must be a number to be lowered), and a path may not be unbounded.
+    code = _code_only(cypher)
+    if any(not _WHOLE_NUMBER.match(code, m.end()) for m in _clauses(_LIMIT, code)):
+        errors.append("LIMIT must be followed by a whole number, such as LIMIT 25")
+    # A final LIMIT bounds only the last part of a UNION.
+    if next(_clauses(_UNION, code), None) is not None:
+        errors.append("UNION is not allowed in generated queries; write one query instead")
+    braces: dict[int, int] | None = None
+    for opening in _RELATIONSHIP_OPEN.finditer(code):
+        star = _VARIABLE_LENGTH.match(code, opening.end())
+        if star is None:
+            continue
+        # Without properties the "]" closes it, and a list such as
+        # ``x - [k * 9][0]`` reads like ``-[k * 9]-`` up to there.
+        if not star.group(2) and not _AFTER_RELATIONSHIP.match(code, star.end()):
+            continue
+        # Properties close just before the "]-", while a map in a list is an
+        # operand (``x - [k * {w: 2}.w][0]``). An unclosed map is kept: the
+        # query fails anyway.
+        if star.group(2):
+            if braces is None:
+                braces = _closing_braces(code)
+            close = braces.get(star.start(2))
+            if close is not None and not _AFTER_PROPERTIES.match(code, close + 1):
+                continue
+        hops = _RANGE.fullmatch(star.group(1))
+        upper = hops and (hops.group(3) if hops.group(2) else hops.group(1))
+        if not upper or int(upper) > MAX_GENERATED_HOPS:
+            # The query's own text: ``code`` has the same length.
+            pattern = cypher[opening.start() : star.end() - 1].rstrip() + "]"
+            errors.append(
+                f"Variable-length pattern {pattern} needs an upper "
+                f"bound of at most {MAX_GENERATED_HOPS} hops, such as -[*1..3]-"
+            )
+            break
 
     # Check referenced labels exist in ontology
     # ``Unknown`` is no ontology label, but extraction stores untyped entities
@@ -553,12 +795,14 @@ async def generate_cypher(
     ontology: Ontology | None = None,
     max_retries: int = 3,
     ctx: Context | None = None,
+    max_rows: int = MAX_GENERATED_ROWS,
     **legacy: Any,
 ) -> str | None:
     """Generate a Cypher query from a natural language question.
 
     When ``ontology`` is provided, the prompt and validator both use the
-    declared labels and properties.
+    declared labels and properties. The query returns at most ``max_rows``
+    rows.
 
     Returns the Cypher string, or None if all retries fail.
     """
@@ -605,7 +849,7 @@ async def generate_cypher(
                 continue
 
             # Sanitize before returning
-            cypher = _sanitize_cypher(cypher)
+            cypher = _sanitize_cypher(cypher, max_rows)
             return cypher
 
         except LatencyBudgetExceededError:
@@ -732,6 +976,43 @@ def _column_names(result: Any) -> list[str]:
     return names
 
 
+def _connection_timeout(graph_store: Any) -> Any:
+    """The connection's own query timeout (ms), None when it sets none."""
+    conn = getattr(graph_store, "_conn", None)
+    return getattr(getattr(conn, "config", None), "query_timeout_ms", None)
+
+
+def _generated_query_timeout(graph_store: Any) -> int:
+    """The timeout (ms) for a generated query: the connection's own, capped at
+    :data:`MAX_GENERATED_QUERY_MS` (also when the connection sets none)."""
+    own = _connection_timeout(graph_store)
+    if isinstance(own, int) and not isinstance(own, bool) and 0 < own < MAX_GENERATED_QUERY_MS:
+        return own
+    return MAX_GENERATED_QUERY_MS
+
+
+#: FalkorDB's answer to a query ``TIMEOUT`` above its ``TIMEOUT_MAX`` setting.
+_OVER_TIMEOUT_MAX = "cannot exceed the TIMEOUT_MAX"
+
+
+async def _run_generated_query(graph_store: Any, cypher: str) -> Any:
+    """Run a generated query read-only, within :func:`_generated_query_timeout`.
+
+    A server whose ``TIMEOUT_MAX`` is below that refuses the query. When the
+    connection sets no timeout of its own (``None`` or ``0``), the cap is all
+    that was sent, so the query runs again as the connection's own queries
+    do: ``TIMEOUT_MAX`` then bounds it, and it is shorter than the cap.
+    """
+    try:
+        return await graph_store.query_raw(
+            cypher, read_only=True, timeout=_generated_query_timeout(graph_store)
+        )
+    except Exception as exc:
+        if _OVER_TIMEOUT_MAX not in str(exc) or _connection_timeout(graph_store):
+            raise
+    return await graph_store.query_raw(cypher, read_only=True)
+
+
 async def execute_cypher_retrieval(
     graph_store: Any,
     llm: Any,
@@ -740,13 +1021,19 @@ async def execute_cypher_retrieval(
     ontology: Ontology | None = None,
     max_retries: int = 3,
     ctx: Context | None = None,
+    max_rows: int = MAX_GENERATED_ROWS,
     **legacy: Any,
 ) -> tuple[list[str], dict[str, dict]]:
     """Full text-to-cypher retrieval: generate -> validate -> execute -> parse.
 
     Results are intended to go DIRECTLY to the final LLM context
     (as a dedicated "Cypher Query Results" section), NOT through
-    the cosine reranker.
+    the cosine reranker. The generated query runs read-only
+    (``GRAPH.RO_QUERY``), so the database refuses a write whatever the
+    model wrote. It returns at most ``max_rows`` rows and runs for at most
+    :data:`MAX_GENERATED_QUERY_MS`, or the connection's own query timeout if
+    that is shorter, or the server's ``TIMEOUT_MAX`` if that is shorter
+    still and the connection sets no timeout.
 
     Returns:
         fact_strings: Formatted rows from Cypher execution.
@@ -756,7 +1043,7 @@ async def execute_cypher_retrieval(
     """
     ontology = _pop_schema_alias(legacy, ontology, "execute_cypher_retrieval")
     cypher = await generate_cypher(
-        llm, question, ontology=ontology, max_retries=max_retries, ctx=ctx
+        llm, question, ontology=ontology, max_retries=max_retries, ctx=ctx, max_rows=max_rows
     )
     if not cypher:
         return [], {}
@@ -764,7 +1051,9 @@ async def execute_cypher_retrieval(
     try:
         if ctx is not None:
             ctx.ensure_budget("Cypher execution")
-        result = await graph_store.query_raw(cypher)
+        # GRAPH.RO_QUERY: FalkorDB refuses any write the model slipped past
+        # validate_cypher, which is a text check and not the safeguard.
+        result = await _run_generated_query(graph_store, cypher)
     except LatencyBudgetExceededError:
         raise
     except Exception as exc:
