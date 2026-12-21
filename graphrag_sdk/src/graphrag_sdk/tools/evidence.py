@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import OrderedDict
 from collections.abc import Iterable
@@ -25,24 +26,13 @@ _CITE = r"\d{1,6}(?:\s*[-–]\s*\d{1,6})?"
 _MARKER_RE = re.compile(rf"\[(\s*{_CITE}(?:\s*[,;]\s*{_CITE})*\s*)\]")
 #: Longest range read as citations; ``[1-200]`` is a page span, not 200 cites.
 _MAX_RANGE = 50
-#: Fenced code blocks (an unclosed fence runs to the end) and inline code. A
-#: fence closes on a line holding only a run of the same character at least as
-#: long as the one that opened it (indentation and trailing blanks allowed), so
-#: a ```` block may hold ``` lines and a run in the middle of a line closes
-#: nothing. A backtick fence has no backtick on its opening line; ```code```
-#: is an inline span. An inline span (one line) closes on a backtick run of
-#: exactly the length that opened it, so ``a ` b`` is one span. An opener is
-#: tried only at the start of a run and a closer only at a line start (fence)
-#: or a run start (span), so matching stays near-linear in the text length.
-_CODE_RE = re.compile(
-    r"(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}((?:[ \t]{0,3}>[ \t]?)*)[ \t]{0,3}"
-    r"(`{3,})(?=[^`\r\n]*(?:\r\n|\r|\n|\Z))[\s\S]*?"
-    r"(?:(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}\1[ \t]{0,3}\2`*[ \t]*(?=\r\n|\r|\n|\Z)|\Z)"
-    r"|(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}((?:[ \t]{0,3}>[ \t]?)*)[ \t]{0,3}"
-    r"(~{3,})[\s\S]*?(?:(?:(?<=\n)|(?<=\r)|\A)[ \t]{0,3}\3[ \t]{0,3}\4~*[ \t]*(?=\r\n|\r|\n|\Z)|\Z)"
-    r"|(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\5(?!`)",
-    re.MULTILINE,
-)
+#: An inline code span (one line) closes on a backtick run of exactly the
+#: length that opened it, so ``a ` b`` is one span. An opener is tried only at
+#: the start of a run and a closer only at a run start, so matching stays
+#: near-linear in the line length.
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)")
+_LINE_END_RE = re.compile(r"\r\n|\r|\n")
+_LIST_MARKER_RE = re.compile(r"(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)")
 #: Stands in for a removed marker until the whitespace around it is tidied.
 _REMOVED = "\x00"
 
@@ -333,6 +323,162 @@ def _names_a_year(body: str, valid: set[int] | EvidenceLedger | None) -> bool:
     return bool(numbers) and all(unissued(n) for n in numbers)
 
 
+def _lines(text: str) -> list[tuple[int, int]]:
+    """Start and end of each line, without its line ending (LF, CRLF or CR)."""
+    out: list[tuple[int, int]] = []
+    start = 0
+    for end in _LINE_END_RE.finditer(text):
+        out.append((start, end.start()))
+        start = end.end()
+    out.append((start, len(text)))
+    return out
+
+
+def _skip_blanks(text: str, i: int, end: int, limit: int) -> tuple[int, int]:
+    """Skip blanks worth up to ``limit`` columns (a tab is four).
+
+    Returns the position reached and the columns skipped.
+    """
+    cols = 0
+    while i < end and cols < limit and text[i] in " \t":
+        cols += 4 if text[i] == "\t" else 1
+        i += 1
+    return i, cols
+
+
+def _skip_quotes(text: str, i: int, end: int, depth: int) -> int | None:
+    """Skip ``depth`` blockquote markers; ``None`` if the line has fewer."""
+    for _ in range(depth):
+        i = _skip_blanks(text, i, end, 3)[0]
+        if i >= end or text[i] != ">":
+            return None
+        i += 1
+        if i < end and text[i] in " \t":
+            i += 1
+    return i
+
+
+def _fence_opener(
+    text: str, start: int, end: int, outer: int = 0
+) -> tuple[int, int, str, int] | None:
+    """Read a fence opening line inside blockquote and list containers.
+
+    ``outer`` is the content indent of a list item opened on an earlier line.
+    Returns the quote depth, the list content indent (in columns), the fence
+    character and the run length, or ``None`` when the line does not open a
+    fence. Each container marker is read once, so a line is scanned in linear
+    time.
+    """
+    i, col = start, 0
+    if outer:
+        i, col = _skip_blanks(text, start, end, outer)
+        if col < outer:
+            i, col = start, 0
+    depth = 0
+    while True:
+        j, cols = _skip_blanks(text, i, end, 3)
+        if j < end and text[j] == ">":
+            depth += 1
+            i, col = j + 1, 0
+            if i < end and text[i] in " \t":
+                i += 1
+            continue
+        marker = _LIST_MARKER_RE.match(text, j, end)
+        if marker is None:
+            break
+        i, spaces = _skip_blanks(text, marker.end(), end, 4)
+        col += cols + marker.end() - j + spaces
+    j = _skip_blanks(text, i, end, 3)[0]
+    if j >= end or text[j] not in "`~":
+        return None
+    char = text[j]
+    run_end = j
+    while run_end < end and text[run_end] == char:
+        run_end += 1
+    if run_end - j < 3 or (char == "`" and text.find("`", run_end, end) != -1):
+        return None
+    return depth, col, char, run_end - j
+
+
+def _code_spans(text: str) -> list[tuple[int, int]]:
+    """Start and end of each fenced code block and inline code span.
+
+    A fence opens only at the start of a line (inside any blockquote or list
+    markers) and closes on a line holding only a run of the same character at
+    least as long as the opener, so a ```` block may hold ``` lines and a run
+    in the middle of a line opens or closes nothing. A backtick fence has no
+    backtick on its opening line; ```code``` is an inline span. An unclosed
+    fence ends where its blockquote or list item ends, else at the end.
+    """
+    fences: list[tuple[int, int]] = []
+    lines = _lines(text)
+    # Content indents (in columns) of the open list items, outermost first.
+    list_indents: list[int] = []
+    in_paragraph = False
+    n = 0
+    while n < len(lines):
+        start, end = lines[n]
+        first, lead = _skip_blanks(text, start, end, end - start + 1)
+        n += 1
+        if first == end:
+            in_paragraph = False
+            continue
+        fits = bisect.bisect_right(list_indents, lead)
+        outer = list_indents[fits - 1] if fits else 0
+        opener = _fence_opener(text, start, end, outer)
+        if opener is None:
+            i, col = _skip_blanks(text, start, end, outer) if outer else (start, 0)
+            j, cols = _skip_blanks(text, i, end, 3)
+            marker = _LIST_MARKER_RE.match(text, j, end)
+            if marker is not None:
+                del list_indents[fits:]
+                spaces = _skip_blanks(text, marker.end(), end, 4)[1]
+                list_indents.append(col + cols + marker.end() - j + spaces)
+            elif not in_paragraph or text[first] in "#>":
+                # A paragraph line directly after another continues its item;
+                # a heading or blockquote starts a new block.
+                del list_indents[fits:]
+            in_paragraph = text[first] != "#"
+            continue
+        depth, indent, char, length = opener
+        del list_indents[fits:]
+        if depth == 0 and indent > outer:
+            list_indents.append(indent)
+        in_paragraph = False
+        fence_end = len(text)
+        while n < len(lines):
+            line_start, line_end = lines[n]
+            i = _skip_quotes(text, line_start, line_end, depth)
+            if i is None:
+                fence_end = lines[n - 1][1]
+                break
+            if indent:
+                body, cols = _skip_blanks(text, i, line_end, indent)
+                if body < line_end and cols < indent:
+                    fence_end = lines[n - 1][1]
+                    break
+                i = body
+            n += 1
+            j = _skip_blanks(text, i, line_end, 3)[0]
+            run_end = j
+            while run_end < line_end and text[run_end] == char:
+                run_end += 1
+            closes = _skip_blanks(text, run_end, line_end, 4 * (line_end - run_end))[0] == line_end
+            if run_end - j >= length and closes:
+                fence_end = line_end
+                break
+        fences.append((start, fence_end))
+
+    spans: list[tuple[int, int]] = []
+    prose_start = 0
+    for fence_start, fence_end in [*fences, (len(text), len(text))]:
+        spans.extend(m.span() for m in _INLINE_CODE_RE.finditer(text, prose_start, fence_start))
+        spans.append((fence_start, fence_end))
+        prose_start = fence_end
+    spans.pop()
+    return spans
+
+
 def _clean_markers(text: str, valid: set[int] | EvidenceLedger) -> tuple[str, list[int], list[int]]:
     cited: dict[int, None] = {}
     invalid: dict[int, None] = {}
@@ -353,15 +499,14 @@ def _clean_markers(text: str, valid: set[int] | EvidenceLedger) -> tuple[str, li
         return f"[{', '.join(str(n) for n in keep)}]" if keep else _REMOVED
 
     # Code (fenced blocks, inline spans) is kept verbatim: odd pieces of the
-    # split are code, even pieces are prose. The fence regex has capture
-    # groups, so it is walked with finditer rather than split.
+    # split are code, even pieces are prose.
     pieces: list[str] = []
     codes: list[str] = []
     start = 0
-    for code in _CODE_RE.finditer(text):
-        pieces.append(text[start : code.start()])
-        codes.append(code.group(0))
-        start = code.end()
+    for code_start, code_end in _code_spans(text):
+        pieces.append(text[start:code_start])
+        codes.append(text[code_start:code_end])
+        start = code_end
     pieces.append(text[start:])
     out: list[str] = []
     for i, prose in enumerate(pieces):
@@ -417,8 +562,14 @@ def _sentences(text: str) -> list[str]:
     A marker written after the full stop (``x. [1]``) stays with its sentence.
     Code is blanked out first: it is neither a claim nor a citation.
     """
+    prose: list[str] = []
+    prose_start = 0
+    for code_start, code_end in _code_spans(text):
+        prose.extend((text[prose_start:code_start], " "))
+        prose_start = code_end
+    prose.append(text[prose_start:])
     out: list[str] = []
-    for line in _CODE_RE.sub(" ", text).splitlines():
+    for line in "".join(prose).splitlines():
         line = _LINE_PREFIX_RE.sub("", line).replace("**", "").replace("__", "").strip()
         line = _GLUED_END_RE.sub(r"\1 \2 ", line)
         pieces: list[str] = []

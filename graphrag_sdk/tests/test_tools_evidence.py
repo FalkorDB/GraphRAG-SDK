@@ -265,6 +265,72 @@ class TestGroundAnswer:
         assert g.grounded and g.cited == [1] and g.invalid == []
 
     @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_blockquote_closing_fence_may_omit_the_space_after_the_marker(self, fence):
+        answer = f"> {fence}\n> code [9]\n>{fence}\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_unclosed_fence_in_a_blockquote_ends_with_the_blockquote(self, fence):
+        answer = f"> {fence}\n> code [9]\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_fenced_code_in_a_list_item_hides_its_markers(self, fence):
+        answer = f"- {fence}\n  code [1]\n  {fence}\nReal [2]."
+        g = ground_answer(answer, ledger(2))
+        assert g.grounded and g.cited == [2] and g.invalid == []
+
+    def test_unclosed_fence_in_a_list_item_ends_with_the_item(self):
+        # " [1]" is indented less than the item's content, so it is prose.
+        g = ground_answer("- ~~~\n [1]\n ~~~", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("indent", ["   ", "    ", "      "])
+    def test_fence_on_a_line_after_a_list_marker_hides_its_markers(self, indent):
+        answer = f"1. Step\n{indent}```\n{indent}code [9]\n{indent}```\n2. Next [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "1. Top\n   - sub\n\n    ```\n    code [9]\n    ```\n\nReal [1].",
+            "1. Install\nthen run:\n    ```\n    code [9]\n    ```\n\nReal [1].",
+        ],
+    )
+    def test_fence_in_an_outer_or_continued_list_item_hides_its_markers(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "1. ```sh\n   install\n   ```\n\n    ```sh\n    code [9]\n    ```\n\nReal [1].",
+            "- Setup\n# Example\n  ~~~\ncode [9]\n  ~~~\n\nReal [1].",
+        ],
+    )
+    def test_list_context_follows_items_opened_by_a_fence_and_ends_at_a_heading(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_indented_fence_in_a_list_item_ends_with_the_item(self):
+        g = ground_answer("- Setup\n\t~~~\n\tcode [9]\n\nReal [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_deeply_nested_blockquote_markers_are_scanned_in_linear_time(self):
+        answer = "> " * 20_000 + "text [1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert g.grounded and g.cited == [1]
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
     def test_closing_fence_with_cr_only_line_ends(self, fence):
         answer = f"{fence}\rcode [9]\r{fence}{fence[0]}\rReal [1]."
         g = ground_answer(answer, ledger(1))
