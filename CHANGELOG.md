@@ -14,6 +14,211 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   chunks raises, or the run is cancelled, the workers are now cancelled and
   awaited before the error is raised.
 
+## [1.8.1]
+
+This patch release restores the default GLiNER extractor on fresh installs
+with `torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security.
+
+### Fixed
+
+- **An empty structured `LIST` cell clears the previous property value**
+  ([#526](https://github.com/FalkorDB/GraphRAG-SDK/pull/526)). Lists with
+  no supported items are also treated as empty.
+- **Answer cleanup preserves ordinary text**
+  ([#527](https://github.com/FalkorDB/GraphRAG-SDK/pull/527)). It no longer
+  strips partial words such as `documentation` or phrases such as
+  `(Sourced from Brazil)` as preambles or source citations.
+- **Extraction drops non-finite numeric attributes**
+  ([#488](https://github.com/FalkorDB/GraphRAG-SDK/pull/488)). `INTEGER`
+  and `FLOAT` fields containing NaN or infinity are omitted without
+  discarding the rest of the entity.
+- **Extraction treats `null` text fields as absent**
+  ([#523](https://github.com/FalkorDB/GraphRAG-SDK/pull/523)) rather than
+  turning them into the string `"None"`.
+- **Contextual chunking preserves whole characters when truncating the
+  document reference** ([#520](https://github.com/FalkorDB/GraphRAG-SDK/pull/520))
+  instead of inserting a replacement character at the token boundary.
+- **Ingestion reports the number of relationships the store wrote**
+  ([#529](https://github.com/FalkorDB/GraphRAG-SDK/pull/529)) when the store
+  reports a count; otherwise it falls back to the attempted count.
+- **Evidence checking recognizes a thousands separator next to a unit**
+  ([#531](https://github.com/FalkorDB/GraphRAG-SDK/pull/531)), so `10,000km`
+  is compared the same way as `10,000 km`.
+- **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
+  special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
+  instead of raising `ValueError` on text such as `<|endoftext|>`, as
+  `ContextualChunking` already does. The same holds where entity and schema
+  text is token-counted: `LLMVerifiedResolution` batching and the LLM dedup
+  judge's prompt packing.
+- **A citation inside a code fence longer than three backticks (or three
+  tildes) is no longer counted as a citation** ([#452](https://github.com/FalkorDB/GraphRAG-SDK/issues/452)).
+  A fence now closes only on a line holding just a run of the same character
+  at least as long as the one that opened it, so a ```` block may hold ```
+  lines and a run in the middle of a line does not end it.
+- **A failed coreference model load no longer leaves `transformers` patched**
+  ([#461](https://github.com/FalkorDB/GraphRAG-SDK/issues/461)). The temporary
+  `LongformerModel._sdpa_can_dispatch` override is now removed when the load
+  raises, including before the fallback load. Concurrent loads run one at a time,
+  so they no longer undo or keep each other's override.
+- **`MarkdownLoader` keeps HTML blocks**
+  ([#426](https://github.com/FalkorDB/GraphRAG-SDK/issues/426)). The loader
+  emitted no element for an HTML block, so text such as
+  `<div>Alice Smith is the CTO of Initech.</div>` never reached structural
+  chunks. It is now emitted as an `html` element with its source lines.
+- Incremental deduplication applies the near-miss limit after filtering for changed entities.
+- **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
+  ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
+  returned for a BOOLEAN attribute went through `bool()`, so `2`, `-1` or
+  `0.5` was stored as `true`. Now only `0` and `1` (including `0.0` and
+  `1.0`) become `false` and `true`, like the strings `"0"` and `"1"`. Any
+  other number is dropped like any value that cannot be coerced: the property
+  is left out of the write, so a new entity has no value for it and an
+  existing entity keeps the value it already has.
+- Grounded discovery skips the relation lookup when no entity type is detected.
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
+  A negative size made batch embedding return `[]` without calling the
+  provider, and zero raised a `range()` error on the first batch call. Both now
+  raise `ValueError` when constructed.
+- **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
+  cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
+  item 14). The caller and the cache shared one list; each call now returns a copy.
+- **An uppercase planner correction now wins over the draft before it**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
+  `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
+  `sentence`, because the object was chosen before its values were lowercased.
+- **`CsvRecordLoader.load_records()` no longer blocks the event loop**
+  ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
+  reads and checks the whole file now runs in a thread, as the text, Markdown
+  and PDF loaders already do, so other coroutines keep running meanwhile.
+- The cosine reranker rejects a negative `top_k` instead of silently slicing results.
+- Graph statistics count a node once under each label it carries.
+- DBpedia label lookups escape control characters in SPARQL string literals.
+- Coreference no longer rewrites object `her` as a possessive pronoun.
+- **A `.markdown` file is parsed as Markdown, like `.md`**
+  ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
+  loaders for ingestion and ontology discovery and the files tool only checked
+  `.md`, so a `.markdown` file was read as plain text with no headers or
+  sections. As with `.md`, loading a `.markdown` file now needs the optional
+  `markdown-it-py` parser (`pip install graphrag-sdk[markdown]`); without it,
+  the load fails instead of falling back to plain text.
+- **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.
+- **`ingest(files=...)` takes a file path as given**
+  ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
+  trailing spaces were stripped, so the listed ` report.txt` read its sibling
+  `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
+- **A `datetime` in a `DATE` column is stored as the day**, not with its time of
+  day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
+  as a date written as text.
+  Values already stored keep their timestamp strings: refresh a node table with
+  `update(..., force=True)` and its original record loader, and ingest a
+  relationship table's source again.
+- **The default GLiNER entity extractor loads again on a fresh install.**
+  torch 2.16.0 (17 Dec 2026) removed `torch.jit.script`, and gliner holds
+  transformers below 5.23, whose DeBERTa module uses it at import, so
+  `GLiNER.from_pretrained()` raised `ModelLoadError` (`module 'torch.jit' has
+  no attribute 'script'`) and ingestion with the default extractor failed. The
+  SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
+  `"torch<2.16"` to work around it.
+
+### Security
+
+- **A tenant ID can't name another graph's ontology graph.**
+  `GraphRAGToolkit.for_tenant()` names a tenant's graph `<base>__<tenant_id>`,
+  and a graph's ontology lives in `<graph>__ontology`. So tenant
+  `acme__ontology` was given tenant `acme`'s ontology graph, and tenant
+  `ontology` the base graph's, and could read, change or delete it. A tenant ID
+  of `ontology`, or one ending in `__ontology`, is now refused with a
+  `ValueError`. **Breaking** only for a tenant that already has such an ID,
+  which was sharing that graph.
+- **Text-to-Cypher bounds the work of a generated query.** A `LIMIT 25` was
+  added only when no `LIMIT` appeared anywhere, so an explicit `LIMIT 1000000`,
+  a `LIMIT` on an inner `WITH`, or an alias named `` `LIMIT` `` let a query
+  return every row, and an unbounded path (`-[*]-`) could walk the whole graph.
+  Now the final `LIMIT` above 25 is lowered to 25 (or to `max_cypher_out`, if
+  that is larger), and a query without one gets `LIMIT 25`. A `LIMIT` that
+  isn't a whole number, a variable-length path without an upper bound of at
+  most 5 hops (in decimal digits), or a `UNION` (whose final `LIMIT` bounds
+  only its last part) is refused, so the model is asked again; the generation
+  prompt states these rules, so the model need not learn them from a refusal.
+  A property,
+  label or map key spelled `limit` is not taken for a `LIMIT`. A generated
+  query runs for at most 10 seconds, also when the connection's
+  `query_timeout_ms` is longer or sets none (`None` or `0`); with none, a
+  server whose `TIMEOUT_MAX` is lower runs it under that instead of refusing
+  it. New
+  constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
+  `MAX_GENERATED_QUERY_MS`; `generate_cypher()` and
+  `execute_cypher_retrieval()` take `max_rows=`.
+- **An ingest call walks the files root once, however many globs it has.**
+  `ingest(files=[...])` takes up to 200 paths or globs, and each glob walked the
+  whole files root (up to 100,000 entries) before duplicates were dropped:
+  200 copies of one glob over 20,000 files took 80 s; now 0.4 s. A repeated
+  entry is read once (globs compare case-insensitively), and one call's globs
+  times the files under the root may make at most 2,000,000 comparisons
+  (`MAX_GLOB_CHECKS`, 20 globs over 100,000 files), or the call is refused.
+- **Markdown is parsed for its structure only within a budget.** The Markdown
+  parser made about 600 MiB of state per MiB of headings or short paragraphs
+  (gigabytes for one file under the 50 MiB file limit), and a table's rows
+  multiply by its columns (1 MiB of wide tables ran for over nine minutes).
+  `MarkdownLoader` (and `ingest(files=...)`) now reads a file of over
+  1,000,000 lines, or one that would make over 200,000 parser tokens, as plain
+  text, without its structure; a table is given only the lines its tokens
+  allow, so it stops before it passes the budget. The largest of 420,882 real
+  Markdown files measured makes 164,119 tokens. Each limit is a
+  `MarkdownLoader(max_lines=, max_tokens=)` argument (`None` lifts it). The
+  parser's inline pass is off (only the block structure was read), and a
+  heading over 200 characters is cut to 200 in the breadcrumbs below it: the
+  structural chunker starts every element's text with them, so six 16 KiB
+  headings over 1,600 short paragraphs made 150 MiB of chunk text from a 100
+  KiB file.
+- **PDFs from the files root are read in a child process with limits.**
+  A PDF's text is read a whole page at a time, so a small page could make the
+  parser use any amount of memory and time before the character limit
+  counted it: a 1,715-byte PDF of nested forms kept PyMuPDF busy for over
+  five minutes in the toolkit's own process. `preview_files` and
+  `ingest(files=...)` now read every PDF through `read_pdf_isolated()`, a
+  child process that is stopped after 10 minutes of wall time (1 minute for a
+  preview sample), after as much CPU time where the OS limits it, and, on
+  Linux, past 2 GiB of address space: that PDF now fails in 10 s with "needs
+  more than 2,048 MiB of memory" while the server stays under 90 MiB. Page
+  and character limits and their errors are unchanged, and a normal PDF reads
+  to the same text. `PdfLoader(isolated=True)` does the same for `rag.ingest()`
+  (default `False`), with the reader opening the file itself. The reader
+  keeps any stricter limit it inherits. A preview sample is read through
+  `sample_pdf_isolated()`, which cuts each page to the sample's size in the
+  child, so the server receives less than twice the sample's characters
+  however much a page expands; on POSIX the child reads the file the preview
+  opened and checked, so the server never holds its bytes (a 30 MB PDF peaked
+  at 60 MB in the server when they were sent, 0.1 MB now). At most 4 readers
+  run at once, previews and ingestion together (`PDF_MAX_READERS`; the others
+  wait). The limits are `pdf_loader.PDF_PARSE_SECONDS`,
+  `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES` (`None` reads without the
+  memory limit; on Linux a reader that cannot set it reads nothing). The
+  reader runs as `sys.executable -I`, so the server must run on a Python
+  interpreter that can import the PDF library: a frozen app (PyInstaller) has
+  none and is refused with a `LoaderError`, and a host that embeds Python
+  under its own executable (uWSGI) cannot read PDFs this way.
+- **The SSE server bounds message POSTs before MCP reads them.**
+  `max_concurrent_calls` counts a tool call only once MCP has parsed its
+  message, so a client holding the token could keep any number of large or
+  slow message bodies in memory first; only `mcp` 2.1+ caps a body (at 4 MiB),
+  and `mcp>=2` allows 2.0. An SDK middleware in front of `/messages/`, after
+  the token check and the transport's own Host, Origin and Content-Type
+  check (any other method than POST is answered `405` with `Allow: POST`
+  first, as the transport answers it), now reads at most 64 message POSTs at once
+  (`max_pending_messages`, else `503` with `Retry-After`), at most 4 MiB of
+  body each (`max_message_bytes`, else `413`, from `Content-Length` or as the
+  body arrives), and each body whole within 30 s (`MESSAGE_READ_SECONDS`,
+  else `408`). Both limits are `GraphRAGMCPServer` arguments and
+  `--max-message-bytes` / `--max-pending-messages` flags (with
+  `GRAPHRAG_MCP_MAX_MESSAGE_BYTES` / `GRAPHRAG_MCP_MAX_PENDING_MESSAGES`);
+  `None` or `0` lifts one. The transport's own body cap (`mcp` 2.3+) is set
+  to `max_message_bytes`, so it does not refuse what that allows.
+
 ## [1.8.0] - 2026-12-16
 
 Security fixes from a review of the SDK: text-to-Cypher runs its query

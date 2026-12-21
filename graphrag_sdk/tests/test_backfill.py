@@ -724,6 +724,81 @@ class TestBackfillRelationPattern:
         assert rel.start_node_id == "alice"
         assert rel.end_node_id == "acme"
 
+    @pytest.mark.asyncio
+    async def test_failed_relationship_write_marks_chunk_failed_and_unmarked(self, rag):
+        rag.llm = MockLLM(
+            responses=[
+                json.dumps(
+                    {"links": [{"src": "Alice", "tgt": "Acme", "description": "joined 2020"}]}
+                )
+            ]
+        )
+        rag._graph_store.list_chunks_for_relation_pattern_backfill = AsyncMock(
+            return_value=[
+                {
+                    "chunk_id": "c1",
+                    "chunk_text": "Alice joined Acme.",
+                    "pairs": [
+                        {
+                            "src_id": "alice",
+                            "src_name": "Alice",
+                            "tgt_id": "acme",
+                            "tgt_name": "Acme",
+                        }
+                    ],
+                }
+            ]
+        )
+        rag._graph_store.upsert_relationships = AsyncMock(return_value=0)
+        result = await rag.backfill_relation_pattern("WORKS_AT", "Person", "Company")
+        assert result.values_filled == 0
+        assert result.chunks_scanned == 0
+        assert result.failed_chunks == ["c1"]
+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_partial_relationship_write_marks_chunk_failed_and_unmarked(self, rag):
+        rag.llm = MockLLM(
+            responses=[
+                json.dumps(
+                    {
+                        "links": [
+                            {"src": "Alice", "tgt": "Acme", "description": "first"},
+                            {"src": "Alice", "tgt": "Globex", "description": "second"},
+                        ]
+                    }
+                )
+            ]
+        )
+        rag._graph_store.list_chunks_for_relation_pattern_backfill = AsyncMock(
+            return_value=[
+                {
+                    "chunk_id": "c1",
+                    "chunk_text": "Alice worked at Acme and Globex.",
+                    "pairs": [
+                        {
+                            "src_id": "alice",
+                            "src_name": "Alice",
+                            "tgt_id": "acme",
+                            "tgt_name": "Acme",
+                        },
+                        {
+                            "src_id": "alice",
+                            "src_name": "Alice",
+                            "tgt_id": "globex",
+                            "tgt_name": "Globex",
+                        },
+                    ],
+                }
+            ]
+        )
+        rag._graph_store.upsert_relationships = AsyncMock(return_value=1)
+        result = await rag.backfill_relation_pattern("WORKS_AT", "Person", "Company")
+        assert result.values_filled == 0
+        assert result.chunks_scanned == 0
+        assert result.failed_chunks == ["c1"]
+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()
+
 
 # Under the strict alignment design, retype_attribute and the
 # backfill_attribute_semantic that supported it are gone. Type changes

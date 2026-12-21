@@ -196,7 +196,9 @@ class LexicalGraphWriter:
         With global dedup controlling entity cardinality, uncapped mentions
         provide richer entity-chunk connectivity for retrieval.
 
-        Returns ``(edges attempted, shortfall)`` where ``shortfall`` is ``None``
+        Returns ``(edges written, shortfall)`` where ``edges written`` is the
+        count the store reported (the number attempted when it reports
+        nothing, as ``_reported_short`` does), and ``shortfall`` is ``None``
         when the store reported every edge written.
         """
         mentions: list[EntityMention] = graph_data.mentions or []
@@ -225,6 +227,16 @@ class LexicalGraphWriter:
             )
         written = await self.graph_store.upsert_relationships(mention_rels)
         ctx.log(f"Wrote {len(mention_rels)} MENTIONED_IN edges (uncapped)")
+        # Count what the store reported, as step 7 does for entity
+        # relationships: a store that drops a mention edge returns a short
+        # count, and the shortfall is already recorded in
+        # ``incomplete_writes``. Reporting the attempted count here made the
+        # run's relationship total disagree with its own shortfall.
+        reported = (
+            written
+            if isinstance(written, int) and not isinstance(written, bool)
+            else len(mention_rels)
+        )
         if _reported_short(written, len(mention_rels)):
-            return len(mention_rels), f"mentions {written}/{len(mention_rels)}"
-        return len(mention_rels), None
+            return reported, f"mentions {written}/{len(mention_rels)}"
+        return reported, None

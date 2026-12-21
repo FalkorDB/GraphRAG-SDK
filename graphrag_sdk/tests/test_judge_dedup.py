@@ -969,6 +969,28 @@ def test_each_entity_shows_its_own_types_attributes_under_a_schema_header():
     assert "TYPES AND THEIR ATTRIBUTES" not in bare
 
 
+def test_pack_prompts_counts_special_token_text_as_text():
+    """Entity and schema text holding a literal tiktoken marker must not make
+    packing raise."""
+    schema = AttributeSchema.from_ontology(
+        Ontology(
+            entities=[
+                Entity(
+                    label="Person",
+                    description="<|endoftext|>",
+                    properties=[Attribute(name="<|endofprompt|>", type="STRING")],
+                )
+            ]
+        )
+    )
+    ents = [
+        {"name": "<|endoftext|>", "labels": ["Person"], "description": "<|fim_prefix|>"},
+        {"name": "<|endoftext|> Inc", "labels": ["Person"], "description": "d"},
+    ]
+    (prompt,), orders = pack_prompts(judge_sets([[0, 1]], ents, schema))
+    assert orders == [[0]] and "1. <|endoftext|> [Person]" in prompt
+
+
 def test_a_node_under_two_types_has_the_attributes_of_both():
     schema = AttributeSchema.from_ontology(PEOPLE)
     keys = [f.key for f in schema.fields(["Person", "Organization"])]
