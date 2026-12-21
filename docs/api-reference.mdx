@@ -931,7 +931,7 @@ class LoaderStrategy(ABC):
     async def load(self, source: str, ctx: Context) -> DocumentOutput: ...
 ```
 
-**Built-in:** `TextLoader(encoding="utf-8")` (exported), `PdfLoader(max_pages=10_000, max_chars=50_000_000)` (`graphrag_sdk.ingestion.loaders.pdf_loader`, needs the `pdf` extra; a PDF over either limit raises `LoaderError`, `None` lifts one), `MarkdownLoader(encoding="utf-8")` (`graphrag_sdk.ingestion.loaders.markdown_loader`, needs the `markdown` extra). Tables are read by a [`RecordLoaderStrategy`](#record-loaders) instead.
+**Built-in:** `TextLoader(encoding="utf-8")` (exported), `PdfLoader(max_pages=10_000, max_chars=50_000_000, isolated=False)` (`graphrag_sdk.ingestion.loaders.pdf_loader`, needs the `pdf` extra; a PDF over either limit raises `LoaderError`, `None` lifts one; `isolated=True` reads it in a child process stopped past 10 minutes and, on Linux, 2 GiB of memory, for PDFs you did not write; the child runs as `sys.executable -I`, so not in a frozen app, and at most `pdf_loader.PDF_MAX_READERS` (4) run at once), `MarkdownLoader(encoding="utf-8", max_lines=1_000_000, max_tokens=200_000)` (`graphrag_sdk.ingestion.loaders.markdown_loader`, needs the `markdown` extra; a file over either limit is read as plain text, without its structure, and `None` lifts one). Tables are read by a [`RecordLoaderStrategy`](#record-loaders) instead.
 
 ### ChunkingStrategy (ABC)
 
