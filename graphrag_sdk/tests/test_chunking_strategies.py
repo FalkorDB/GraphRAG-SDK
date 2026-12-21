@@ -671,8 +671,10 @@ class TestStructuralChunking:
         result = await StructuralChunking(max_tokens=100).chunk_document(doc, ctx)
 
         assert len(result.chunks) == 1
-        assert "<|endoftext|>" in result.chunks[0].text
-        assert result.chunks[0].metadata["token_count"] > 0
+        chunk = result.chunks[0]
+        assert "<|endoftext|>" in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
 
     async def test_special_token_text_counted_in_oversized_fallback(self, ctx):
         """The oversized-element path re-counts each prefixed fallback chunk."""
