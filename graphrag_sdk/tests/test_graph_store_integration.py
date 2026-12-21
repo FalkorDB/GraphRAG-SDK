@@ -289,6 +289,20 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
 
         assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
 
+    async def test_a_replayed_description_only_write_keeps_the_fact_it_recorded(
+        self, people
+    ):
+        await people.upsert_relationships([_works_at("c0", "engineer", "d-engineer")])
+        partial = _works_at("c1", "unused", "d-partial")
+        del partial.properties["fact"]
+        call = [partial, _works_at("c2", "CEO", "d-CEO")]
+        await people.upsert_relationships(call)
+        await people.upsert_relationships(call)
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-partial", ["c0", "c1"], True]]
+
     async def test_rewriting_a_chunk_replaces_its_entry(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])

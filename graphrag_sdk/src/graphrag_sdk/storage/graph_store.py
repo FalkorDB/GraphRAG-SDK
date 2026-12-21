@@ -184,8 +184,9 @@ def _relates_said(said: str) -> tuple[str, str]:
     ``_said_records`` map sent with the row; a row without one records
     nothing.
 
-    A write without a fact recorded the fact the edge kept, which its
-    description now stands beside. A write without a description recorded
+    A write without a fact recorded the fact its chunk's earlier entry said,
+    else the one the edge kept, which its description now stands beside; a
+    replayed batch so records what the first run did. A write without a description recorded
     the one its chunk's earlier entry said, or none: the description the
     edge kept may be another document's, which this write does not support.
     """
@@ -205,7 +206,7 @@ def _relates_said(said: str) -> tuple[str, str]:
 
     new = {
         c: f"{said}.c",
-        f: f"[{each} | coalesce({said}.f[i], said_old_f, '')]",
+        f: f"[{each} | coalesce({said}.f[i], {earlier(f)}, said_old_f, '')]",
         d: f"[{each} | coalesce({said}.d[i], {earlier(d)}, '')]",
         n: (
             f"[{each} | CASE WHEN {said}.d[i] IS NOT NULL THEN {said}.n[i] "
