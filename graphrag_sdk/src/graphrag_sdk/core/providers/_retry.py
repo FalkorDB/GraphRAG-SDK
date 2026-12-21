@@ -21,6 +21,37 @@ logger = logging.getLogger(__name__)
 _MAX_EXC_SUMMARY_LEN = 200
 
 
+def extract_ordered_embeddings(
+    data: Any,
+    expected_count: int,
+    *,
+    get_index: Callable[[Any], Any],
+    get_embedding: Callable[[Any], list[float]],
+) -> list[list[float]]:
+    """Validate an embedding batch response and return vectors in input order.
+
+    Rejects partial, extra, duplicate, or out-of-range response indices so a
+    provider batch anomaly can never silently attach one passage's vector to
+    another passage.
+    """
+    items = list(data) if data is not None else []
+    if len(items) != expected_count:
+        raise ValueError(
+            f"Embedding response count mismatch: expected {expected_count}, got {len(items)}"
+        )
+    ordered: list[list[float] | None] = [None] * expected_count
+    for item in items:
+        idx = get_index(item)
+        if not isinstance(idx, int) or isinstance(idx, bool) or not (0 <= idx < expected_count):
+            raise ValueError(
+                f"Embedding response index {idx!r} out of range for batch of size {expected_count}"
+            )
+        if ordered[idx] is not None:
+            raise ValueError(f"Duplicate embedding response index {idx}")
+        ordered[idx] = get_embedding(item)
+    return [vec for vec in ordered if vec is not None]
+
+
 def summarize_exception(exc: BaseException) -> str:
     """Render an exception for a sanitized one-line WARNING log.
 
