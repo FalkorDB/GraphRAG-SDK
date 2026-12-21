@@ -178,26 +178,38 @@ _INDEX_READY_WAIT_S = 60.0
 
 def _relates_said(said: str) -> tuple[str, str]:
     """Cypher recording what each RELATES write in one call said
-    (``RELATES_SAID_KEYS``): the old lists and the edge's current description
-    to read before the write, and the SET items that replace the entries of
-    the writes' first source chunks, or add them. ``said`` is the
+    (``RELATES_SAID_KEYS``): the old lists and the edge's current fact to
+    read before the write, and the SET items that replace the entries of the
+    writes' first source chunks, or add them. ``said`` is the
     ``_said_records`` map sent with the row; a row without one records
-    nothing. A write without a description recorded the description, and
-    piece count, the edge kept."""
+    nothing.
+
+    A write without a fact recorded the fact the edge kept, which its
+    description now stands beside. A write without a description recorded
+    the one its chunk's earlier entry said, or none: the description the
+    edge kept may be another document's, which this write does not support.
+    """
     c, f, d, n = RELATES_SAID_KEYS
     read = (
         ", "
         + ", ".join(f"coalesce(r.{k}, []) AS old_{k}" for k in RELATES_SAID_KEYS)
-        + f", r.description AS said_old_d, r.{DESCRIPTION_COUNT_KEY} AS said_old_n"
+        + ", r.fact AS said_old_f"
     )
     kept = f"[i IN range(0, size(old_{c}) - 1) WHERE NOT old_{c}[i] IN {said}.c]"
+    each = f"i IN range(0, size({said}.c) - 1)"
+
+    def earlier(k: str) -> str:
+        return (
+            f"head([j IN range(0, size(old_{c}) - 1) WHERE old_{c}[j] = {said}.c[i] | old_{k}[j]])"
+        )
+
     new = {
         c: f"{said}.c",
-        f: f"{said}.f",
-        d: f"[x IN {said}.d | coalesce(x, said_old_d, '')]",
+        f: f"[{each} | coalesce({said}.f[i], said_old_f, '')]",
+        d: f"[{each} | coalesce({said}.d[i], {earlier(d)}, '')]",
         n: (
-            f"[i IN range(0, size({said}.d) - 1) | CASE WHEN {said}.d[i] IS NULL "
-            f"THEN coalesce(said_old_n, 0) ELSE {said}.n[i] END]"
+            f"[{each} | CASE WHEN {said}.d[i] IS NOT NULL THEN {said}.n[i] "
+            f"ELSE coalesce({earlier(n)}, 0) END]"
         ),
     }
     write = "".join(
@@ -213,19 +225,27 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
     folded into one row: the write's first source chunk, its fact,
     description and piece count (0 for none). Folding keeps only the last
     write's text, so recorded after it, every chunk of the call would have
-    vouched for that text. A later write from the same first chunk replaces
-    an earlier one; a write without a fact or source chunks records nothing."""
+    vouched for that text.
+
+    A later write from the same first chunk replaces an earlier one, keeping
+    its description when it has none of its own. A write without a fact
+    records the fact an earlier write of the call left on the edge, or null
+    for ``_relates_said`` to fill in from the edge. A write without source
+    chunks, or with neither a fact nor a description, records nothing.
+    """
     by_chunk: dict[str, tuple[Any, Any, int]] = {}
+    fact = None
     for props in writes:
         chunks = props.get("source_chunk_ids") or []
-        if props.get("fact") is None or not chunks:
+        fact = props.get("fact") if props.get("fact") is not None else fact
+        description = props.get("description")
+        if not chunks or (props.get("fact") is None and description is None):
             continue
-        by_chunk.pop(chunks[0], None)
-        by_chunk[chunks[0]] = (
-            props["fact"],
-            props.get("description"),
-            props.get(DESCRIPTION_COUNT_KEY) or 0,
-        )
+        count = props.get(DESCRIPTION_COUNT_KEY) or 0
+        earlier = by_chunk.pop(chunks[0], None)
+        if description is None and earlier is not None:
+            description, count = earlier[1], earlier[2]
+        by_chunk[chunks[0]] = (fact, description, count)
     return {
         "c": list(by_chunk),
         "f": [v[0] for v in by_chunk.values()],

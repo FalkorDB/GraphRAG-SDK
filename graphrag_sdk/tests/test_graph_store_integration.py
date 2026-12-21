@@ -267,6 +267,28 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         )
         assert result.result_set == [["A | B", 2]]
 
+    async def test_a_table_link_does_not_vouch_for_another_documents_description(
+        self, people
+    ):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        link = _works_at("c2", "(Alice, WORKS_AT, Acme)", "unused")
+        del link.properties["description"]
+        await people.upsert_relationships([link])
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [["(Alice, WORKS_AT, Acme)", "", ["c2"], True]]
+
+    async def test_a_description_only_writer_takes_its_text_with_it(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        partial = _works_at("c2", "unused", "d-other")
+        del partial.properties["fact"]
+        await people.upsert_relationships([partial])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
     async def test_rewriting_a_chunk_replaces_its_entry(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
