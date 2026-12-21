@@ -3606,6 +3606,27 @@ class GraphRAG:
                 content_hash(current_text) == existing.content_hash
             )
             changed = not unchanged
+            if changed and _defer_replacement:
+                # Deferred as the source alone, loaded again when it runs, so a
+                # batch never holds every changed document in memory at once.
+                async def rerun() -> IngestionResult:
+                    replaced = await self._ingest_single(
+                        source,
+                        text=text,
+                        document_id=resolved_id,
+                        loader=loader,
+                        chunker=chunker,
+                        extractor=extractor,
+                        resolver=resolver,
+                        auto=auto,
+                        planner=planner,
+                        ctx=ctx,
+                        _skip_post=_skip_post,
+                    )
+                    assert not isinstance(replaced, _DeferredReplacement)
+                    return replaced
+
+                return _DeferredReplacement(rerun)
         if needs_plan and not unchanged:
             plan_report = {}
             (
@@ -3637,28 +3658,22 @@ class GraphRAG:
             chunker = self._chunk_budget(planner, chunker, plan_report)
 
         if changed:
-
-            async def replace() -> IngestionResult:
-                replaced: IngestionResult = await self._update(
-                    source if text is None else None,
-                    text=text,
-                    document_id=resolved_id,
-                    loader=loader,
-                    chunker=chunker,
-                    extractor=extractor,
-                    resolver=resolver,
-                    ctx=ctx,
-                    loaded_document=preloaded_document,
-                )
-                if plan_report is not None:
-                    replaced.metadata["plan"] = plan_report
-                if not _skip_post:
-                    await self._write_graph_config()
-                return replaced
-
-            if _defer_replacement:
-                return _DeferredReplacement(replace)
-            return await replace()
+            replaced: IngestionResult = await self._update(
+                source if text is None else None,
+                text=text,
+                document_id=resolved_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                ctx=ctx,
+                loaded_document=preloaded_document,
+            )
+            if plan_report is not None:
+                replaced.metadata["plan"] = plan_report
+            if not _skip_post:
+                await self._write_graph_config()
+            return replaced
 
         pipeline = IngestionPipeline(
             loader=loader or TextLoader(),
@@ -3768,11 +3783,15 @@ class GraphRAG:
                 except Exception as exc:
                     return _failed(src, exc)
 
-        first = await asyncio.gather(*[_one(s) for s in sources])
+        first: list[IngestionResult | _DeferredReplacement | Exception | None] = list(
+            await asyncio.gather(*[_one(s) for s in sources])
+        )
         # Replacements run after every other ingest of the batch has finished,
         # one at a time: see _DeferredReplacement.
         results: list[IngestionResult | Exception] = []
-        for src, outcome in zip(sources, first):
+        for i, src in enumerate(sources):
+            outcome = first[i]
+            first[i] = None
             if isinstance(outcome, _DeferredReplacement):
                 try:
                     outcome = await outcome.run()
