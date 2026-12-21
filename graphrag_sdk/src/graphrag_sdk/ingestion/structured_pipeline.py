@@ -67,6 +67,33 @@ def record_chunk_uid(document_uid: str, record_key: str, occurrence: int = 0) ->
     return f"rec_{digest[:24]}"
 
 
+def key_entity_id(key: str, label: str, *, beside_names: bool = False) -> str:
+    """Deterministic entity id for a row identified by its key rather than a name.
+
+    A key is an exact identifier, so two keys derive one id only when they are
+    the same string. :func:`compute_entity_id` normalises a *name* -- lowercase,
+    spaces to underscores -- which is right for joining a row to prose and wrong
+    for a key: ``AB-1`` and ``ab-1``, or ``x y`` and ``x_y``, landed on one node
+    and the later row overwrote the earlier one's properties.
+
+    A key that normalisation leaves unchanged keeps exactly the id it always
+    had, so graphs keyed that way do not move. Any other key gets a digest of
+    its exact value appended, which keeps it apart from that canonical id and
+    from every other key normalising alike.
+
+    ``beside_names`` is for a mapping that also declares a name column, where
+    the key only stands in for a name that is blank or shared by two keys. Its
+    id then always carries the digest, so it cannot coincide with the id another
+    row's name derives: a row keyed ``ab-1`` must not land on the row named
+    ``AB-1``, nor auto-join a prose mention of an ambiguous name.
+    """
+    node_id = compute_entity_id(key, label)
+    if not node_id or (not beside_names and compute_entity_id(key) == key):
+        return node_id
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    return f"{node_id}#{digest[:16]}"
+
+
 def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._Hash:
     """Seed a digest with everything about a source other than its rows.
 
@@ -1189,7 +1216,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 display = cell_text(record, node.name)
                 node_id = compute_entity_id(display, node.label) if display else ""
                 if not node_id or node_id in ambiguous:
-                    node_id = compute_entity_id(raw_key, node.label)
+                    node_id = key_entity_id(raw_key, node.label, beside_names=bool(node.name))
                 if not node_id:
                     continue
                 ids[node.handle] = node_id

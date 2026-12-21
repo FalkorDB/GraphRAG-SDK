@@ -100,7 +100,7 @@ Record chunks are not chained with `NEXT_CHUNK` (rows have no reading order) and
 
 | Property | Type | Description |
 |----------|------|-------------|
-| `id` | `string` | Deterministic: `"name__type"` (e.g., `"alice__person"`), derived from the name the same way for a prose mention and a table row. A table row with no name, or whose name another row of the file shares under a different key, derives it from its key instead |
+| `id` | `string` | Deterministic: `"name__type"` (e.g., `"alice__person"`), derived from the name the same way for a prose mention and a table row. A table row with no name, or whose name another row of the file shares under a different key, derives it from its key instead. A key is exact: one that the name normalisation would change (uppercase letters, spaces) gets a SHA-256 prefix of its exact value appended (`"ab-1__part#…"`), as does any key standing in for a name, so `AB-1` and `ab-1`, or `x y` and `x_y`, stay separate nodes |
 | `name` | `string` | Entity name as extracted, or the row's `name=` column |
 | `type` | `string` | The entity type the extractor assigned (prose-extracted entities only) |
 | `description` | `string` | What the documents say the entity is: the pieces it holds (what each chunk or merge said), joined with `" \| "`, or one summary of them (see below). A `\|` inside one piece is stored as `" ¦ "`, so a description with a count splits back into its pieces exactly at `\|` |

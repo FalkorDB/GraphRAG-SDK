@@ -2093,7 +2093,7 @@ class TestDistinctKeysStayDistinctInTheGraph:
         # A re-sync of the same export lands on the same four nodes.
         await rag.update(parts)
         again = await _rows(rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price")
-        assert sorted(again) == sorted(self.KEYS.items())
+        assert sorted(again) == sorted([key, price] for key, price in self.KEYS.items())
 
     async def test_links_reach_the_part_with_the_exact_key(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path

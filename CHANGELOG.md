@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Distinct structured table keys stay distinct entities**
+  ([#420](https://github.com/FalkorDB/GraphRAG-SDK/issues/420)). Keys that
+  differ only in case or in a space versus an underscore (`AB-1` and `ab-1`,
+  `x y` and `x_y`) no longer collapse onto one node and overwrite each other's
+  properties. A key-derived id that normalisation would change now carries a
+  digest of the exact key; existing nodes move to it on the next re-sync.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs

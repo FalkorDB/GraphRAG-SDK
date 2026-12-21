@@ -26,6 +26,7 @@ from graphrag_sdk.ingestion.mapping import (
 )
 from graphrag_sdk.ingestion.structured_pipeline import (
     StructuredIngestionPipeline,
+    key_entity_id,
     record_cells,
     record_chunk_uid,
     render_record,
@@ -277,7 +278,7 @@ class TestStructuredIngest:
         pipe, store = pipeline
         result = await pipe.run(str(employees_csv), EMPLOYEES, ctx)
         assert result.references == 2
-        assert {r.id for r in store.references} == {compute_entity_id("ORG-42", "Organization")}
+        assert {r.id for r in store.references} == {key_entity_id("ORG-42", "Organization")}
         # Keyed, so a later source and a generated query can both join on it.
         assert store.references[0].properties["employees__org_id"] == "ORG-42"
         assert all(n.label != "Organization" for n in store.entity_nodes())
@@ -753,3 +754,39 @@ class TestDistinctKeysStayDistinct:
         await pipe.run(str(path), orders, ctx)
         row = next(n for n in store.entity_nodes() if n.properties["entity_key"] == "AB-1")
         assert [r.id for r in store.references] == [row.id]
+
+    async def test_a_key_standing_in_for_a_name_never_lands_on_a_named_row(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        """Rows ``ab-1`` and ``K2`` share a name, so both fall back to their
+        keys. ``ab-1`` must not then derive the id row ``K3`` gets from its name
+        ``AB-1``; a blank name falls back the same way."""
+        mapping = record_mapping_for(
+            TableMapping(
+                source="parts.csv",
+                label="Part",
+                key="part_no",
+                name="title",
+                properties={"price": Column("price", "INTEGER")},
+            )
+        )
+        path = tmp_path / "parts.csv"
+        path.write_text(
+            "part_no,title,price\nab-1,Bolt,10\nK2,Bolt,20\nK3,AB-1,30\nx_y,,40\nK5,X Y,50\n",
+            encoding="utf-8",
+        )
+        pipe, store = pipeline
+        await pipe.run(str(path), mapping, ctx)
+        parts = store.entity_nodes()
+        assert len({n.id for n in parts}) == 5, [n.id for n in parts]
+        assert {n.properties["entity_key"]: n.properties["parts__price"] for n in parts} == {
+            "ab-1": 10,
+            "K2": 20,
+            "K3": 30,
+            "x_y": 40,
+            "K5": 50,
+        }
+        # An unambiguous name still derives the id prose would, so the row and a
+        # sentence about it share one node.
+        k3 = next(n for n in parts if n.properties["entity_key"] == "K3")
+        assert k3.id == compute_entity_id("AB-1", "Part")
