@@ -32,7 +32,9 @@ _MAX_RANGE = 50
 #: near-linear in the line length.
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)")
 _LINE_END_RE = re.compile(r"\r\n|\r|\n")
-_LIST_MARKER_RE = re.compile(r"(?:[-+*]|\d{1,9}[.)])(?=[ \t]|$)")
+#: Block starts, matched on a line whose tabs are expanded to columns.
+_LIST_MARKER_RE = re.compile(r"(?:[-+*]|\d{1,9}[.)])(?= |$)")
+_HEADING_RE = re.compile(r"#{1,6}(?= |$)")
 #: Stands in for a removed marker until the whitespace around it is tidied.
 _REMOVED = "\x00"
 
@@ -334,140 +336,203 @@ def _lines(text: str) -> list[tuple[int, int]]:
     return out
 
 
-def _skip_blanks(text: str, i: int, end: int, limit: int) -> tuple[int, int]:
-    """Skip blanks worth up to ``limit`` columns (a tab is four).
-
-    Returns the position reached and the columns skipped.
-    """
-    cols = 0
-    while i < end and cols < limit and text[i] in " \t":
-        cols += 4 if text[i] == "\t" else 1
+def _indent(s: str, i: int) -> int:
+    """Index of the first non-space character of ``s`` at or after ``i``."""
+    n = len(s)
+    while i < n and s[i] == " ":
         i += 1
-    return i, cols
-
-
-def _skip_quotes(text: str, i: int, end: int, depth: int) -> int | None:
-    """Skip ``depth`` blockquote markers; ``None`` if the line has fewer."""
-    for _ in range(depth):
-        i = _skip_blanks(text, i, end, 3)[0]
-        if i >= end or text[i] != ">":
-            return None
-        i += 1
-        if i < end and text[i] in " \t":
-            i += 1
     return i
 
 
-def _fence_opener(
-    text: str, start: int, end: int, outer: int = 0
-) -> tuple[int, int, str, int] | None:
-    """Read a fence opening line inside blockquote and list containers.
+def _fence_open(s: str, i: int, limit: int) -> tuple[str, int, int] | None:
+    """The fence character, run length and indent when ``s`` opens a fence at ``i``."""
+    j = _indent(s, i)
+    if j - i > limit or j >= len(s) or s[j] not in "`~":
+        return None
+    char = s[j]
+    k = j
+    while k < len(s) and s[k] == char:
+        k += 1
+    if k - j < 3 or (char == "`" and s.find("`", k) != -1):
+        return None
+    return char, k - j, j - i
 
-    ``outer`` is the content indent of a list item opened on an earlier line.
-    Returns the quote depth, the list content indent (in columns), the fence
-    character and the run length, or ``None`` when the line does not open a
-    fence. Each container marker is read once, so a line is scanned in linear
-    time.
-    """
-    i, col = start, 0
-    if outer:
-        i, col = _skip_blanks(text, start, end, outer)
-        if col < outer:
-            i, col = start, 0
-    depth = 0
-    while True:
-        j, cols = _skip_blanks(text, i, end, 3)
-        if j < end and text[j] == ">":
-            depth += 1
-            i, col = j + 1, 0
-            if i < end and text[i] in " \t":
-                i += 1
-            continue
-        marker = _LIST_MARKER_RE.match(text, j, end)
-        if marker is None:
+
+def _tab_in(raw: str, start: int, end: int) -> bool:
+    """Whether a tab of ``raw`` covers any of its expanded columns ``start``-``end``."""
+    col = 0
+    for ch in raw:
+        if col >= end:
             break
-        i, spaces = _skip_blanks(text, marker.end(), end, 4)
-        col += cols + marker.end() - j + spaces
-    j = _skip_blanks(text, i, end, 3)[0]
-    if j >= end or text[j] not in "`~":
-        return None
-    char = text[j]
-    run_end = j
-    while run_end < end and text[run_end] == char:
-        run_end += 1
-    if run_end - j < 3 or (char == "`" and text.find("`", run_end, end) != -1):
-        return None
-    return depth, col, char, run_end - j
+        stop = col + 4 - col % 4 if ch == "\t" else col + 1
+        if ch == "\t" and stop > start:
+            return True
+        col = stop
+    return False
+
+
+def _paragraph_fence_limit(raw: str, s: str, i: int) -> int:
+    """Indent a fence may have to interrupt a paragraph: three columns, or one tab."""
+    j = _indent(s, i)
+    return 4 if j - i == 4 and _tab_in(raw, i, j) else 3
+
+
+def _list_interrupts(s: str, marker: re.Match[str], last: int) -> bool:
+    """Whether a list item may interrupt a paragraph: it is not empty, and an
+    ordered one starts at 1."""
+    token = marker.group()
+    return _indent(s, marker.end()) < last and (token in "-+*" or int(token[:-1]) == 1)
+
+
+def _starts_block(s: str, raw: str, i: int, last: int, tail: int) -> bool:
+    """Whether the rest of ``s`` from ``i`` interrupts a paragraph."""
+    j = _indent(s, i)
+    if j >= last or _fence_open(s, i, _paragraph_fence_limit(raw, s, i)) is not None:
+        return True
+    if j - i > 3:
+        return False
+    marker = _LIST_MARKER_RE.match(s, j)
+    return (
+        s[j] == ">"
+        or _is_thematic_break(s, j, tail)
+        or (marker is not None and _list_interrupts(s, marker, last))
+        or _HEADING_RE.match(s, j) is not None
+    )
+
+
+def _is_thematic_break(s: str, j: int, tail: int) -> bool:
+    """Whether ``s`` from ``j`` is a thematic break (``- - -``, ``***``).
+
+    ``tail`` starts the line's longest suffix made of its last non-space
+    character and spaces, so a position before it is never a break.
+    """
+    return j >= tail and s[j] in "-*_" and s.count(s[j], j) >= 3
 
 
 def _code_spans(text: str) -> list[tuple[int, int]]:
     """Start and end of each fenced code block and inline code span.
 
-    A fence opens only at the start of a line (inside any blockquote or list
-    markers) and closes on a line holding only a run of the same character at
-    least as long as the opener, so a ```` block may hold ``` lines and a run
-    in the middle of a line opens or closes nothing. A backtick fence has no
-    backtick on its opening line; ```code``` is an inline span. An unclosed
-    fence ends where its blockquote or list item ends, else at the end.
+    Lines are read once, keeping the open blockquotes and list items as
+    CommonMark does. A fence opens at the start of a line's content (after its
+    container markers) and closes on a line holding only a run of the same
+    character at least as long as the opener, so a ```` block may hold ```
+    lines and a run in the middle of a line opens or closes nothing. A
+    backtick fence has no backtick on its opening line; ```code``` is an inline
+    span. A fence also ends where its blockquote or list item ends, else at the
+    end of the text. Tabs count to the next multiple of four columns.
     """
     fences: list[tuple[int, int]] = []
-    lines = _lines(text)
-    # Content indents (in columns) of the open list items, outermost first.
-    list_indents: list[int] = []
-    in_paragraph = False
-    n = 0
-    while n < len(lines):
-        start, end = lines[n]
-        first, lead = _skip_blanks(text, start, end, end - start + 1)
-        n += 1
-        if first == end:
-            in_paragraph = False
-            continue
-        fits = bisect.bisect_right(list_indents, lead)
-        outer = list_indents[fits - 1] if fits else 0
-        opener = _fence_opener(text, start, end, outer)
-        if opener is None:
-            i, col = _skip_blanks(text, start, end, outer) if outer else (start, 0)
-            j, cols = _skip_blanks(text, i, end, 3)
-            marker = _LIST_MARKER_RE.match(text, j, end)
-            if marker is not None:
-                del list_indents[fits:]
-                spaces = _skip_blanks(text, marker.end(), end, 4)[1]
-                list_indents.append(col + cols + marker.end() - j + spaces)
-            elif not in_paragraph or text[first] in "#>":
-                # A paragraph line directly after another continues its item;
-                # a heading or blockquote starts a new block.
-                del list_indents[fits:]
-            in_paragraph = text[first] != "#"
-            continue
-        depth, indent, char, length = opener
-        del list_indents[fits:]
-        if depth == 0 and indent > outer:
-            list_indents.append(indent)
-        in_paragraph = False
-        fence_end = len(text)
-        while n < len(lines):
-            line_start, line_end = lines[n]
-            i = _skip_quotes(text, line_start, line_end, depth)
-            if i is None:
-                fence_end = lines[n - 1][1]
-                break
-            if indent:
-                body, cols = _skip_blanks(text, i, line_end, indent)
-                if body < line_end and cols < indent:
-                    fence_end = lines[n - 1][1]
+    # Open containers, outermost first: -1 for a blockquote, else the columns
+    # from a list item's parent content to its own (marker and spaces).
+    containers: list[int] = []
+    quotes: list[int] = []  # indexes of the blockquotes in ``containers``
+    paragraph = False  # whether the innermost open block is a paragraph
+    fence: tuple[int, str, int, int] | None = None  # depth, char, length, closer indent
+    fence_start = prev_end = 0
+    for line_start, line_end in _lines(text):
+        raw = text[line_start:line_end]
+        s = raw.expandtabs(4)
+        last = len(s.rstrip(" "))  # the rest of the line from i is blank iff i >= last
+        tail = last
+        while tail > 0 and s[tail - 1] in (s[last - 1], " "):
+            tail -= 1
+
+        # Match the open containers: a blank line continues list items but
+        # ends blockquotes.
+        p = matched = 0
+        if last == 0:
+            matched = quotes[0] if quotes else len(containers)
+        else:
+            nb = _indent(s, 0)
+            for index, column in enumerate(containers):
+                if column < 0:
+                    if nb - p > 3 or nb >= len(s) or s[nb] != ">":
+                        break
+                    p = nb + 1
+                    if p < len(s) and s[p] == " ":
+                        p += 1
+                    nb = _indent(s, p)
+                    if nb >= last:
+                        # Blank after the marker: list items continue up to
+                        # the next blockquote, found without walking them.
+                        after = bisect.bisect_right(quotes, index)
+                        matched = quotes[after] if after < len(quotes) else len(containers)
+                        break
+                elif nb - p >= column:
+                    p += column
+                else:
                     break
-                i = body
-            n += 1
-            j = _skip_blanks(text, i, line_end, 3)[0]
-            run_end = j
-            while run_end < line_end and text[run_end] == char:
-                run_end += 1
-            closes = _skip_blanks(text, run_end, line_end, 4 * (line_end - run_end))[0] == line_end
-            if run_end - j >= length and closes:
-                fence_end = line_end
+                matched += 1
+
+        if fence is not None:
+            depth, char, length, limit = fence
+            if matched >= depth:
+                j = _indent(s, p)
+                k = j
+                while k < len(s) and s[k] == char:
+                    k += 1
+                if j - p <= limit and k - j >= length and k >= last:
+                    fences.append((fence_start, line_end))
+                    fence = None
+                prev_end = line_end
+                continue
+            fences.append((fence_start, prev_end))
+            fence = None
+            paragraph = False
+
+        if matched < len(containers):
+            if paragraph and p < last and not _starts_block(s, raw, p, last, tail):
+                prev_end = line_end  # a lazy continuation of the open paragraph
+                continue
+            del containers[matched:]
+            while quotes and quotes[-1] >= matched:
+                quotes.pop()
+            paragraph = False
+
+        # Open new containers.
+        while True:
+            j = _indent(s, p)
+            if j >= last or j - p > 3 or _is_thematic_break(s, j, tail):
                 break
-        fences.append((start, fence_end))
+            if s[j] == ">":
+                quotes.append(len(containers))
+                containers.append(-1)
+                p = j + 1
+                if p < len(s) and s[p] == " ":
+                    p += 1
+            else:
+                marker = _LIST_MARKER_RE.match(s, j)
+                if marker is None or (paragraph and not _list_interrupts(s, marker, last)):
+                    break
+                e = marker.end()
+                k = _indent(s, e)
+                content = e + 1 if k >= last or k - e >= 5 else k
+                containers.append(content - p)
+                p = content
+            paragraph = False
+
+        j = _indent(s, p)
+        # Fences are read leniently, as the earlier patterns did: indented by
+        # four or more columns when no paragraph is open, and by one tab right
+        # after a paragraph line.
+        limit = _paragraph_fence_limit(raw, s, p) if paragraph else len(s)
+        opener = _fence_open(s, p, limit)
+        if opener is not None:
+            char, length, indent = opener
+            fence = (len(containers), char, length, max(3, indent))
+            fence_start = line_start
+            paragraph = False
+        elif j >= last or (
+            j - p <= 3 and (_HEADING_RE.match(s, j) or _is_thematic_break(s, j, tail))
+        ):
+            paragraph = False
+        elif j - p > 3 and not paragraph:
+            paragraph = False  # an indented code line
+        else:
+            paragraph = True
+        prev_end = line_end
+    if fence is not None:
+        fences.append((fence_start, len(text)))
 
     spans: list[tuple[int, int]] = []
     prose_start = 0

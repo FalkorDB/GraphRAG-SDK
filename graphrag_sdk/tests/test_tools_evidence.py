@@ -323,6 +323,62 @@ class TestGroundAnswer:
         assert g.grounded and g.cited == [1] and g.invalid == []
         assert "code [9]" in g.answer
 
+    def test_tab_before_a_list_fence_does_not_raise_the_item_indent(self):
+        # The item's content starts at column 2; the rest of the tab indents
+        # the fence, so a body indented two columns is still in the fence.
+        g = ground_answer("- Setup\n\t~~~\n  code [9]\n  ~~~\nReal [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_only_line_is_blank(self):
+        # The blank line ends the list item, so "    ~~~" continues the
+        # paragraph "Text" rather than opening a fence in the item.
+        g = ground_answer("- item\n\t\t\nText\n    ~~~\n  Real [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_fence_in_a_list_item_inside_a_blockquote_hides_its_markers(self):
+        answer = "> - item\n>     `````\n>   code [9]\n>   `````\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    @pytest.mark.parametrize("rule", ["- - -", "* * *"])
+    def test_thematic_break_is_not_a_list_item(self, rule):
+        answer = f"{rule}\n  ~~~\ncode [9]\n  ~~~\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_indented_fence_right_after_a_paragraph_hides_its_markers(self):
+        answer = "Example:\n\t```python\n\tx = a[9]\n\t```\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == answer
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            # The item's indent counts from after the ">", wherever it sits.
+            "Intro.\n > 1. ```python\n>    x = a[9]\n>    ```\n\nReal [1].",
+            # A tab-indented fence also interrupts a paragraph in a list item.
+            "100. Example:\n\t```python\n\tx = a[9]\n\t```\n\nReal [1].",
+            # Only a list starting at 1 interrupts a paragraph, so the fence
+            # is at the top level.
+            "Notes\n2. Run the command:\n   ```python\nx = a[9]\n   ```\nReal [1].",
+        ],
+    )
+    def test_fence_after_list_and_quote_markers_hides_its_markers(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "a[9]" in g.answer
+
+    def test_blank_quoted_lines_after_deep_nesting_are_scanned_in_linear_time(self):
+        answer = "> " + "- " * 12_500 + "x\n" + ">\n" * 12_499 + "[1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert g.grounded and g.cited == [1]
+
     def test_deeply_nested_blockquote_markers_are_scanned_in_linear_time(self):
         answer = "> " * 20_000 + "text [1]"
         start = time.perf_counter()
