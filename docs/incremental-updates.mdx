@@ -47,7 +47,7 @@ The pipeline stores a SHA-256 `content_hash` on the Document. Re-ingesting or up
 
 The hash is written last, and only when every write was reported in full. A failed extraction, an edge the graph store dropped after a transient error, or a chunk left without an embedding withholds it, and `metadata["incomplete_writes"]` lists the shortfalls. The next `ingest()` or `update()` of that content then runs again and repairs the document instead of skipping it.
 
-Chunk ids are derived from the document id, the chunk's position and its text, so re-ingesting the same file writes onto the same chunk nodes. Inserting a paragraph re-ids every later chunk; only byte-identical files are a no-op.
+Chunk ids are derived from the document id, the chunk's position and its text, so re-ingesting the same file writes onto the same chunk nodes. Inserting a paragraph re-ids every later chunk; only byte-identical files are a no-op. Changed content under an existing id goes through `update()` even when you call `ingest()`, so the old version's chunks never stay beside the new ones.
 
 ---
 

@@ -136,7 +136,7 @@ await rag.ingest("report.txt", chunker=FixedSizeChunking(chunk_size=1000, chunk_
 
 A chunk's id is derived from the document id, its position and its text: `chunk-` followed by a SHA-256 prefix. Re-ingesting the same document therefore `MERGE`s onto the chunks already there instead of adding a second copy. `ContextualChunking` hashes the original chunk text, not the LLM-enriched one, so a differently worded summary does not mint a new id.
 
-Because position is part of the id, inserting a paragraph into an edited document re-ids every chunk after it; only byte-identical files are a no-op. Use `update()` to replace an edited document cleanly. Chunks written by `update()` are keyed on its transient pending id, so the live and pending versions never share chunk nodes during the cutover.
+Because position is part of the id, inserting a paragraph into an edited document re-ids every chunk after it; only byte-identical files are a no-op. An edited document is replaced, not appended to: `ingest()` routes it through `update()`, exactly as if you had called `update()` yourself. Chunks written by `update()` are keyed on its transient pending id, so the live and pending versions never share chunk nodes during the cutover.
 
 <Note>
 Graphs written before chunk ids were deterministic hold random chunk ids. The first re-ingest of such a document adds one more copy of its chunk layer (it matches nothing); from the second re-ingest on it is stable.
