@@ -327,6 +327,7 @@ _RESERVED_ATTRIBUTE_NAMES: frozenset[str] = frozenset(
         "said_chunk_ids",
         "said_facts",
         "said_descriptions",
+        "said_description_piece_counts",
     }
 )
 

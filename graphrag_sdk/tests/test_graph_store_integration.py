@@ -236,6 +236,37 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
 
         assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
 
+    async def test_writes_folded_in_one_call_each_keep_their_text(self, people):
+        await people.upsert_relationships(
+            [_works_at("c1", "engineer", "d-engineer"), _works_at("c2", "CEO", "d-CEO")]
+        )
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
+    async def test_a_description_only_the_removed_writer_said_goes(self, people):
+        await people.upsert_relationships([_works_at("c1", "CEO", "d-one")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-two")])
+        await people._conn.query("MATCH ()-[r:RELATES]->() SET r.embedding = vecf32([0.5, 0.5])")
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["CEO", "d-one", ["c1"], False]]
+
+    async def test_a_restored_description_keeps_its_piece_count(self, people):
+        joined = _works_at("c1", "engineer", "A | B")
+        joined.properties["description_piece_count"] = 2
+        await people.upsert_relationships([joined])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        result = await people._conn.query(
+            "MATCH ()-[r:RELATES]->() RETURN r.description, r.description_piece_count"
+        )
+        assert result.result_set == [["A | B", 2]]
+
     async def test_rewriting_a_chunk_replaces_its_entry(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
@@ -267,7 +298,8 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
         await people._conn.query(
             "MATCH ()-[r:RELATES]->() "
-            "SET r.said_chunk_ids = null, r.said_facts = null, r.said_descriptions = null"
+            "SET r.said_chunk_ids = null, r.said_facts = null, r.said_descriptions = null, "
+            "r.said_description_piece_counts = null"
         )
 
         await people.delete_stale_relationships(["alice"], ["c2"])

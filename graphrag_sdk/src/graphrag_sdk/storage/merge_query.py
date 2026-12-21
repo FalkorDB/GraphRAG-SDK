@@ -394,9 +394,10 @@ MAX_DESCRIPTION_MEMBERS = 20
 SAID_VERSION_KEY = "said_version"
 SAID_VERSION = 1
 
-#: On a RELATES edge, what each document's write said: three parallel lists,
+#: On a RELATES edge, what each document's write said: four parallel lists,
 #: one entry per write that carried a fact and source chunks -- the write's
-#: first source chunk, and the fact and description it wrote. The edge's own
+#: first source chunk, and the fact, description and description piece count
+#: (0 for none) it wrote. The edge's own
 #: ``fact`` and ``description`` are the last write's; when a delete or an
 #: update removes a document's chunks, its entries go and text only they
 #: supported is rebuilt from the entries left
@@ -405,7 +406,13 @@ SAID_VERSION = 1
 SAID_CHUNKS_KEY = "said_chunk_ids"
 SAID_FACTS_KEY = "said_facts"
 SAID_DESCRIPTIONS_KEY = "said_descriptions"
-RELATES_SAID_KEYS = (SAID_CHUNKS_KEY, SAID_FACTS_KEY, SAID_DESCRIPTIONS_KEY)
+SAID_PIECE_COUNTS_KEY = "said_description_piece_counts"
+RELATES_SAID_KEYS = (
+    SAID_CHUNKS_KEY,
+    SAID_FACTS_KEY,
+    SAID_DESCRIPTIONS_KEY,
+    SAID_PIECE_COUNTS_KEY,
+)
 
 
 def _tidy(text: str) -> str:

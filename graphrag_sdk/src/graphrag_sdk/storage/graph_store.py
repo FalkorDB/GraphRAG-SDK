@@ -38,9 +38,6 @@ from graphrag_sdk.storage.deduplicator import properties_to_carry
 from graphrag_sdk.storage.merge_query import (
     MAX_DESCRIPTION_MEMBERS,
     RELATES_SAID_KEYS,
-    SAID_CHUNKS_KEY,
-    SAID_DESCRIPTIONS_KEY,
-    SAID_FACTS_KEY,
     SAID_VERSION,
     SAID_VERSION_KEY,
     combined_descriptions,
@@ -179,28 +176,62 @@ _DESCRIPTION_SUMMARY_PROMPT = (
 _INDEX_READY_WAIT_S = 60.0
 
 
-def _relates_said(incoming: str) -> tuple[str, str]:
-    """Cypher recording what one RELATES write said (``RELATES_SAID_KEYS``):
-    the old lists to read before the write, and the SET items that replace the
-    entry of the write's first source chunk, or add one. ``contrib`` is the
-    write's ``source_chunk_ids``; a write without a fact or chunks records
-    nothing."""
-    read = ", " + ", ".join(f"coalesce(r.{k}, []) AS old_{k}" for k in RELATES_SAID_KEYS)
-    has = f"{incoming}.fact IS NOT NULL AND size(contrib) > 0"
-    kept = (
-        f"[i IN range(0, size(old_{SAID_CHUNKS_KEY}) - 1) "
-        f"WHERE old_{SAID_CHUNKS_KEY}[i] <> contrib[0]]"
+def _relates_said(said: str) -> tuple[str, str]:
+    """Cypher recording what each RELATES write in one call said
+    (``RELATES_SAID_KEYS``): the old lists and the edge's current description
+    to read before the write, and the SET items that replace the entries of
+    the writes' first source chunks, or add them. ``said`` is the
+    ``_said_records`` map sent with the row; a row without one records
+    nothing. A write without a description recorded the description, and
+    piece count, the edge kept."""
+    c, f, d, n = RELATES_SAID_KEYS
+    read = (
+        ", "
+        + ", ".join(f"coalesce(r.{k}, []) AS old_{k}" for k in RELATES_SAID_KEYS)
+        + f", r.description AS said_old_d, r.{DESCRIPTION_COUNT_KEY} AS said_old_n"
     )
+    kept = f"[i IN range(0, size(old_{c}) - 1) WHERE NOT old_{c}[i] IN {said}.c]"
     new = {
-        SAID_CHUNKS_KEY: "contrib[0]",
-        SAID_FACTS_KEY: f"{incoming}.fact",
-        SAID_DESCRIPTIONS_KEY: f"coalesce({incoming}.description, '')",
+        c: f"{said}.c",
+        f: f"{said}.f",
+        d: f"[x IN {said}.d | coalesce(x, said_old_d, '')]",
+        n: (
+            f"[i IN range(0, size({said}.d) - 1) | CASE WHEN {said}.d[i] IS NULL "
+            f"THEN coalesce(said_old_n, 0) ELSE {said}.n[i] END]"
+        ),
     }
     write = "".join(
-        f", r.{k} = CASE WHEN {has} THEN [i IN {kept} | old_{k}[i]] + [{new[k]}] ELSE r.{k} END"
+        f", r.{k} = CASE WHEN size(coalesce({said}.c, [])) > 0 "
+        f"THEN [i IN {kept} | old_{k}[i]] + {new[k]} ELSE r.{k} END"
         for k in RELATES_SAID_KEYS
     )
     return read, write
+
+
+def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """What each input write of one RELATES edge said, before the writes are
+    folded into one row: the write's first source chunk, its fact,
+    description and piece count (0 for none). Folding keeps only the last
+    write's text, so recorded after it, every chunk of the call would have
+    vouched for that text. A later write from the same first chunk replaces
+    an earlier one; a write without a fact or source chunks records nothing."""
+    by_chunk: dict[str, tuple[Any, Any, int]] = {}
+    for props in writes:
+        chunks = props.get("source_chunk_ids") or []
+        if props.get("fact") is None or not chunks:
+            continue
+        by_chunk.pop(chunks[0], None)
+        by_chunk[chunks[0]] = (
+            props["fact"],
+            props.get("description"),
+            props.get(DESCRIPTION_COUNT_KEY) or 0,
+        )
+    return {
+        "c": list(by_chunk),
+        "f": [v[0] for v in by_chunk.values()],
+        "d": [v[1] for v in by_chunk.values()],
+        "n": [v[2] for v in by_chunk.values()],
+    }
 
 
 class GraphStore:
@@ -1264,8 +1295,8 @@ class GraphStore:
 
         # What each document's write said, so removing one document's chunks
         # can take its text off an edge another document still supports.
-        batch_said_read, batch_said_write = _relates_said("item.properties")
-        item_said_read, item_said_write = _relates_said("props")
+        batch_said_read, batch_said_write = _relates_said("item.said")
+        item_said_read, item_said_write = _relates_said("$said")
 
         count = 0
         for rel_type, group in by_type.items():
@@ -1303,6 +1334,8 @@ class GraphStore:
                 tuple[str, str, Any],
                 tuple[GraphRelationship, dict[str, Any], int, set[Any] | None],
             ] = {}
+            # Each RELATES key's input writes as written, for _said_records.
+            writes: dict[tuple[str, str, Any], list[dict[str, Any]]] = {}
             for rel, sid, eid in cleaned_group:
                 props = self._clean_properties(rel.properties)
                 # A blank signed property (a relationship table's empty cell,
@@ -1324,6 +1357,8 @@ class GraphStore:
                     )
                 rel_key = merge_key_value(props.get("rel_type", "")) if is_relates else ""
                 key = (sid, eid, rel_key)
+                if is_relates:
+                    writes.setdefault(key, []).append(dict(props))
                 if key in folded:
                     first, acc, weight, seen = folded[key]
                     props, seen = self._fold_properties(
@@ -1338,14 +1373,23 @@ class GraphStore:
                 else:
                     folded[key] = (rel, props, 1, None)
             rows = [
-                (rel, sid, eid, props, weight)
-                for (sid, eid, _), (rel, props, weight, _) in folded.items()
+                (
+                    rel,
+                    sid,
+                    eid,
+                    props,
+                    _said_records(writes[key]) if is_relates else None,
+                    weight,
+                )
+                for key, (rel, props, weight, _) in folded.items()
+                for sid, eid, _ in (key,)
             ]
             for start in range(0, len(rows), self._BATCH_SIZE):
                 batch = rows[start : start + self._BATCH_SIZE]
                 batch_data = [
                     {"start_id": sid, "end_id": eid, "properties": props}
-                    for _, sid, eid, props, _ in batch
+                    | ({"said": said} if said is not None else {})
+                    for _, sid, eid, props, said, _ in batch
                 ]
                 src_label, tgt_label = self._REL_LABEL_HINTS.get(
                     rel_type, ("__Entity__", "__Entity__")
@@ -1419,7 +1463,7 @@ class GraphStore:
                         f"falling back to individual: {exc}"
                     )
                     # Per-item fallback
-                    for rel, sid, eid, props, weight in batch:
+                    for rel, sid, eid, props, said, weight in batch:
                         fb_src, fb_tgt = self._REL_LABEL_HINTS.get(
                             rel.type, ("__Entity__", "__Entity__")
                         )
@@ -1466,6 +1510,8 @@ class GraphStore:
                                 f"SET r += $properties"
                             )
                         params = {"start_id": sid, "end_id": eid, "properties": props}
+                        if said is not None:
+                            params["said"] = said
                         try:
                             await self._conn.query(q, params)
                             count += weight
@@ -2522,11 +2568,12 @@ class GraphStore:
         gone it is replaced by the latest remaining entry's fact and
         description. With no entry left (the rest of its support is a
         relationship table, or documents an earlier version wrote) it becomes
-        the bare ``(source, TYPE, target)``, the form a table writes. Text an
-        entry still says stays, embedding and all; a rebuilt edge loses its
+        the bare ``(source, TYPE, target)``, the form a table writes. A fact
+        and description a remaining entry still says together stay, embedding
+        and all; a rebuilt edge loses its
         embedding, so finalize() embeds the new fact.
         """
-        c, f, d = RELATES_SAID_KEYS
+        c, f, d, n = RELATES_SAID_KEYS
         await self._conn.query(
             "UNWIND $ids AS eid "
             "MATCH (e:__Entity__ {id: eid})-[r:RELATES]-(:__Entity__) "
@@ -2534,23 +2581,28 @@ class GraphStore:
             "WITH DISTINCT r "
             "MATCH (a)-[r]->(b) "
             f"WITH a, b, r, coalesce(r.{c}, []) AS sc, coalesce(r.{f}, []) AS sf, "
-            f"coalesce(r.{d}, []) AS sd "
-            "WITH a, b, r, sf, sd, sc, "
+            f"coalesce(r.{d}, []) AS sd, coalesce(r.{n}, []) AS sn "
+            "WITH a, b, r, sf, sd, sn, sc, "
             "[i IN range(0, size(sc) - 1) WHERE NOT sc[i] IN $old_chunks] AS kept "
             "WITH a, b, r, [i IN kept | sc[i]] AS ids, [i IN kept | sf[i]] AS facts, "
-            "[i IN kept | sd[i]] AS ds "
-            "WITH r, ids, facts, ds, NOT coalesce(r.fact, '') IN facts AS stale, "
+            "[i IN kept | sd[i]] AS ds, [i IN kept | coalesce(sn[i], 0)] AS ns "
+            "WITH a, b, r, ids, facts, ds, ns, "
+            "NOT any(i IN range(0, size(facts) - 1) WHERE facts[i] = coalesce(r.fact, '') "
+            "AND ds[i] = coalesce(r.description, '')) AS stale "
+            "WITH r, ids, facts, ds, ns, stale, "
             "CASE WHEN size(facts) > 0 THEN facts[size(facts) - 1] "
             "ELSE '(' + coalesce(r.src_name, a.name, a.id) + ', ' + "
             "coalesce(r.rel_type, '') + ', ' + coalesce(r.tgt_name, b.name, b.id) + ')' "
             "END AS rebuilt, "
-            "CASE WHEN size(ds) > 0 THEN ds[size(ds) - 1] ELSE '' END AS rebuilt_d "
-            f"SET r.{c} = ids, r.{f} = facts, r.{d} = ds, "
+            "CASE WHEN size(ds) > 0 THEN ds[size(ds) - 1] ELSE '' END AS rebuilt_d, "
+            "CASE WHEN size(ns) > 0 AND ns[size(ns) - 1] > 0 "
+            "THEN ns[size(ns) - 1] ELSE null END AS rebuilt_n "
+            f"SET r.{c} = ids, r.{f} = facts, r.{d} = ds, r.{n} = ns, "
             "r.embedding = CASE WHEN stale AND coalesce(r.fact, '') <> rebuilt "
             "THEN null ELSE r.embedding END, "
             "r.fact = CASE WHEN stale THEN rebuilt ELSE r.fact END, "
             "r.description = CASE WHEN stale THEN rebuilt_d ELSE r.description END, "
-            f"r.{DESCRIPTION_COUNT_KEY} = CASE WHEN stale THEN null "
+            f"r.{DESCRIPTION_COUNT_KEY} = CASE WHEN stale THEN rebuilt_n "
             f"ELSE r.{DESCRIPTION_COUNT_KEY} END, "
             "r.descriptions = CASE WHEN stale THEN null ELSE r.descriptions END",
             {"ids": candidate_ids, "old_chunks": old_chunk_ids},

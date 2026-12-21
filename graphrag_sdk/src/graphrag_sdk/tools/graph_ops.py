@@ -28,6 +28,7 @@ _BULKY_PROPS = frozenset(
         "said_chunk_ids",
         "said_facts",
         "said_descriptions",
+        "said_description_piece_counts",
     }
 )
 #: An entity card's properties also leave out what the card already shows or
