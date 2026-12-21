@@ -1358,8 +1358,8 @@ class GraphRAGToolkit:
         ctx = ctx or self._new_ctx()
         failed_after_write = False
         if inp.text is not None:
-            # Text would replace a file's document (reextract) or add a chunk to
-            # it and replace its content hash (a plain ingest): refused either way.
+            # Text would replace a file's document, whether by reextract or by a
+            # plain ingest of changed text: refused either way.
             await self._refuse_file_document(inp.document_id)
             if inp.reextract:
                 async with self._ingest_lock().exclusive():
@@ -1372,7 +1372,15 @@ class GraphRAGToolkit:
                     )
                 status = "reextracted" if result.replaced_existing else "ingested"
             else:
-                async with self._ingest_lock().shared():
+                # A stored document with new text is replaced through update(),
+                # so it holds the lock alone, as an update does.
+                stored = (
+                    inp.document_id is not None
+                    and await self._rag._graph_store.get_document_record(inp.document_id)
+                    is not None
+                )
+                hold = self._ingest_lock().exclusive() if stored else self._ingest_lock().shared()
+                async with hold:
                     result = await self._rag.ingest(
                         text=inp.text, document_id=inp.document_id, ctx=ctx
                     )
@@ -1426,8 +1434,8 @@ class GraphRAGToolkit:
     async def _refuse_file_document(self, document_id: str | None) -> None:
         """Refuse to ingest text under the id of a document read from a file.
 
-        ``reextract`` replaces the stored document with the text given, and a
-        plain ingest adds the text to it, so without this check text could
+        ``reextract`` replaces the stored document with the text given, and so
+        does a plain ingest of changed text, so without this check text could
         overwrite any file the operator ingested. This toolkit's files have
         ids starting with ``file:``. A document the SDK read from a file
         carries the name of its ``loader``, stores a path other than its id,
