@@ -5,8 +5,9 @@
 ``sample_pdf_isolated``) runs this file by its path with ``python -I``, so
 the child imports no part of ``graphrag_sdk``, only the PDF library. Its
 stdin holds one JSON line of options, then the PDF's bytes (none when the
-options name a file to open); it writes one JSON object to its original
-stdout, and anything the PDF library prints goes to stderr instead.
+options name a file to open, or an open file it inherited: ``fd``, read
+within ``max_bytes``); it writes one JSON object to its original stdout,
+and anything the PDF library prints goes to stderr instead.
 
 The child sets its own limits before it reads the PDF: CPU seconds
 (``RLIMIT_CPU``, on POSIX) and address space (``RLIMIT_AS``, Linux only:
@@ -17,6 +18,7 @@ wall time on every platform.
 Results: ``{"texts": [...], "count": n, "backend": name}`` (a sample also
 has ``"lengths"``, each page's length before it was cut), or
 ``{"error": kind, ...}`` where kind is ``too_many_pages``, ``too_much_text``,
+``too_large`` (the inherited file holds more than ``max_bytes``: ``size``),
 ``no_backend``, ``memory`` (with the ``limit`` in force), ``no_memory_limit``
 (one was asked for on Linux and could not be set, so nothing was read) or
 ``failed``. The parent turns them into the same errors an in-process read
@@ -166,14 +168,32 @@ def main() -> None:
     result_out.close()
 
 
+def _from_descriptor(fd: int, max_bytes: int | None) -> bytes | dict[str, Any]:
+    """The bytes of the open file ``fd`` from its start, or a ``too_large``
+    error when it holds more than ``max_bytes`` (it may have grown since the
+    parent checked its size)."""
+    with os.fdopen(fd, "rb") as fh:
+        fh.seek(0)
+        data = fh.read() if max_bytes is None else fh.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            return {"error": "too_large", "size": max(os.fstat(fd).st_size, len(data))}
+    return data
+
+
 def _result(opts: dict[str, Any], stdin: BinaryIO) -> dict[str, Any]:
     """The result for ``opts``, under the limits it sets. The PDF is ``opts``'
-    ``file`` (opened here) or the rest of ``stdin``, which is not read when
-    the limits cannot be set: the parent ignores what it could not send."""
+    ``file`` (opened here), its ``fd`` (inherited) or the rest of ``stdin``,
+    which is not read when the limits cannot be set: the parent ignores what
+    it could not send."""
     capped, refused = _apply_limits(opts)
     if refused:
         return refused
     try:
+        if opts.get("fd") is not None:
+            source = _from_descriptor(opts["fd"], opts.get("max_bytes"))
+            if isinstance(source, dict):
+                return source
+            return _read(source, opts)
         return _read(opts.get("file") or stdin.read(), opts)
     except MemoryError:  # reading the bytes, or parsing them
         return {"error": "memory", "limit": capped}

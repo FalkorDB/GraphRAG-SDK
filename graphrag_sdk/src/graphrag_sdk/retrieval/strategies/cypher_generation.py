@@ -141,6 +141,24 @@ _VARIABLE_LENGTH = re.compile(r"\s*(?:[^\s*{\[\]:]+\s*)?(?::[^*{\[\]]*)?\*([^{\[
 _RANGE = re.compile(r"\s*(?:([0-9]+)\s*)?(?:(\.\.)\s*(?:([0-9]+)\s*)?)?")
 #: What follows a relationship's brackets: ``]-`` or ``]->``.
 _AFTER_RELATIONSHIP = re.compile(r"\s*-")
+#: What follows a relationship's properties: its ``]``, then ``-`` or ``->``.
+_AFTER_PROPERTIES = re.compile(r"\s*\]\s*-")
+_BRACE = re.compile(r"[{}]")
+
+
+def _closing_braces(code: str) -> dict[int, int]:
+    """Where each ``{`` in ``code`` (from :func:`_code_only`) is closed: its
+    position to that of its ``}``. One pass, so a query is read in linear
+    time however many maps it opens."""
+    pairs: dict[int, int] = {}
+    open_at: list[int] = []
+    for brace in _BRACE.finditer(code):
+        if brace.group() == "{":
+            open_at.append(brace.start())
+        elif open_at:
+            pairs[open_at.pop()] = brace.start()
+    return pairs
+
 
 _WRITE_KEYWORDS = re.compile(
     r"\b(CREATE|DELETE|DETACH|SET|REMOVE|MERGE|DROP|CALL\s+db\.idx)\b",
@@ -467,6 +485,9 @@ You are a Cypher query generator for a FalkorDB graph database.
    columns without aliases when both are `.name`.
 3. Do NOT use the `path =` variable syntax. Instead use explicit node/edge variables.
 4. Keep queries simple: 1-2 MATCH clauses maximum. Add LIMIT 25 to prevent huge result sets.
+   A LIMIT must be a whole number, never a parameter or an expression. Do not
+   use UNION: write one query. Give a variable-length pattern an upper bound of
+   at most 5 hops, such as -[*1..3]-.
 5. Use CONTAINS for fuzzy name matching, and check aliases too, since a merged
    entity keeps its other names there. `aliases` may be a list or a single
    string, so read it through the CASE below, never `coalesce(e.aliases, [])`:
@@ -723,6 +744,7 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
     # A final LIMIT bounds only the last part of a UNION.
     if next(_clauses(_UNION, code), None) is not None:
         errors.append("UNION is not allowed in generated queries; write one query instead")
+    braces: dict[int, int] | None = None
     for opening in _RELATIONSHIP_OPEN.finditer(code):
         star = _VARIABLE_LENGTH.match(code, opening.end())
         if star is None:
@@ -731,6 +753,15 @@ def validate_cypher(cypher: str, ontology: Ontology | None = None, **legacy: Any
         # ``x - [k * 9][0]`` reads like ``-[k * 9]-`` up to there.
         if not star.group(2) and not _AFTER_RELATIONSHIP.match(code, star.end()):
             continue
+        # Properties close just before the "]-", while a map in a list is an
+        # operand (``x - [k * {w: 2}.w][0]``). An unclosed map is kept: the
+        # query fails anyway.
+        if star.group(2):
+            if braces is None:
+                braces = _closing_braces(code)
+            close = braces.get(star.start(2))
+            if close is not None and not _AFTER_PROPERTIES.match(code, close + 1):
+                continue
         hops = _RANGE.fullmatch(star.group(1))
         upper = hops and (hops.group(3) if hops.group(2) else hops.group(1))
         if not upper or int(upper) > MAX_GENERATED_HOPS:

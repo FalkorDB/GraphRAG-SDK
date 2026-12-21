@@ -19,6 +19,7 @@ from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.ingestion_planner import match_path
 from graphrag_sdk.ingestion.loaders.pdf_loader import (
+    PdfTooLargeError,
     join_pdf_pages,
     read_pdf_isolated,
     sample_pdf_isolated,
@@ -627,8 +628,9 @@ def sample_file(path: Path, max_chars: int) -> tuple[str, int, bool]:
     Text files are read only in a window around their middle (about
     ``4 * max_chars`` bytes), so a huge one costs no more than a small one.
     PDFs are sampled from a few middle pages, read in a child process with
-    time and memory limits (:func:`sample_pdf_isolated`), which is sent the
-    whole file and sends back less than ``2 * max_chars`` characters. This
+    time and memory limits (:func:`sample_pdf_isolated`), which reads the
+    open file itself (on POSIX; elsewhere it is sent the bytes) and sends
+    back less than ``2 * max_chars`` characters. This
     function sets no size cap; :func:`sample_confined`, which the tools use,
     refuses a PDF above ``max_file_bytes`` first. ``chars`` is the text
     length, estimated from the part read when ``estimated`` is True.
@@ -669,13 +671,18 @@ def _sample_open(
 def _pdf_sample(
     fh: BinaryIO, max_chars: int, *, rel: str = "", max_bytes: int | None = None
 ) -> tuple[str, int, bool]:
-    """A few middle pages of the PDF in ``fh``, read in a child process."""
-    texts, lengths, count = sample_pdf_isolated(
-        _read_capped(fh, rel, max_bytes),
-        name=rel,
-        max_chars=max_chars,
-        pages=_PDF_SAMPLE_PAGES,
-    )
+    """A few middle pages of the PDF in ``fh``, read in a child process
+    that is handed the open file, within ``max_bytes``."""
+    try:
+        texts, lengths, count = sample_pdf_isolated(
+            fh,
+            name=rel,
+            max_chars=max_chars,
+            pages=_PDF_SAMPLE_PAGES,
+            max_bytes=max_bytes,
+        )
+    except PdfTooLargeError as exc:
+        raise _too_large(rel, exc.size, exc.max_bytes) from None
     return _pages_sample(texts, lengths, count, max_chars)
 
 

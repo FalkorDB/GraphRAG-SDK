@@ -359,6 +359,8 @@ class TestBoundedQueries:
             "-[*0x2]->",
             "-[*..$n]->",
             "-[*1..07]->",
+            "-[r:RELATES* {k: {x: 1}}]->",  # a map in the properties
+            "-[*1..9 { k : 1 } ]-",
         ],
     )
     def test_a_path_needs_a_small_upper_bound(self, pattern):
@@ -377,6 +379,10 @@ class TestBoundedQueries:
             "MATCH (n:Person) RETURN size(n.vals) -[x IN n.vals | x * 9][0] AS d",
             "MATCH (a:Person)-[r:RELATES {w: 2 * 9}]->(b:Person) RETURN b.name AS name",
             "MATCH (n:Person) WITH n, 3 AS k RETURN n.total -[k * 9][0] AS d",
+            # A map is an operand: its "}" is not followed by the "]-" of properties.
+            "MATCH (n:Person) RETURN n.total - [n.w * {k: 2}.k][0] AS d",
+            "MATCH (n:Person) RETURN n.total -[n.w * {a: {b: 9}}.a.b][0] AS d",
+            "MATCH (n:Person) RETURN n.total - [n.w * {k: [1]}.k[0]][0] AS d",
         ],
     )
     def test_arithmetic_in_brackets_is_not_a_path(self, cypher):
@@ -408,6 +414,8 @@ class TestBoundedQueries:
             "-[r*1.." + " " * 50_000 + "x]-(b:Person)",
             "-[:A" + " " * 50_000 + "x]-(b:Person)",
             "- [(a)" * 10_000,  # comprehensions never closed
+            "-[x*{" * 20_000,  # maps never closed
+            "-[x*{" * 20_000 + "}" * 20_000,  # each closing at the end
         ],
     )
     def test_relationship_brackets_are_read_in_linear_time(self, tail):
@@ -782,6 +790,26 @@ class TestBuildSchemaPrompt:
         prompt = build_ontology_prompt(None, "List every person in the finance team.")
         assert "`description` only when the question asks what the entity is" in prompt
         assert not re.findall(r"RETURN[^\n`]*\b\w+\.description\b", prompt)
+
+    def test_the_query_bounds_are_stated_before_the_first_attempt(self):
+        # validate_cypher refuses a query past them: stated up front, the model
+        # does not spend a retry learning them, and no example breaks them.
+        import re
+
+        from graphrag_sdk.retrieval.strategies.cypher_generation import (
+            MAX_GENERATED_HOPS,
+            build_ontology_prompt,
+        )
+
+        prompt = build_ontology_prompt(None, "Who works with Alice?")
+        flat = " ".join(prompt.split())
+        assert "A LIMIT must be a whole number, never a parameter or an expression" in flat
+        assert "Do not use UNION" in flat
+        assert f"upper bound of at most {MAX_GENERATED_HOPS} hops" in flat
+        examples = re.findall(r"```cypher\n(.*?)```", prompt, re.DOTALL)
+        assert examples
+        for example in examples:
+            assert validate_cypher(example) == [], example
 
 
 class TestValidateCypherWithSchema:

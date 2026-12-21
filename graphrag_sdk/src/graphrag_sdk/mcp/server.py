@@ -471,11 +471,15 @@ async def _send_busy(send: Any) -> None:
     await send({"type": "http.response.body", "body": b"Too many connections"})
 
 
-async def _send_refusal(send: Any, status: int, text: bytes, *, retry: bool = False) -> None:
+async def _send_refusal(
+    send: Any, status: int, text: bytes, *, retry: bool = False, allow: bytes | None = None
+) -> None:
     """Answer a request whose body was not read, and close its connection."""
     headers = [(b"content-type", b"text/plain"), (b"connection", b"close")]
     if retry:
         headers.append((b"retry-after", b"5"))
+    if allow is not None:
+        headers.append((b"allow", allow))
     await send({"type": "http.response.start", "status": status, "headers": headers})
     await send({"type": "http.response.body", "body": text})
 
@@ -493,7 +497,9 @@ def _content_length(scope: Mapping[str, Any]) -> int | None:
 class _MessageLimits:
     """The SSE message endpoint behind limits that apply before MCP reads a byte.
 
-    A POST whose headers the transport would refuse (``check_headers``:
+    Any other method than POST is answered ``405`` with ``Allow: POST``, as
+    the transport (``mcp`` 2.4) answers it, and before the header check made
+    for a POST. A POST whose headers the transport would refuse (``check_headers``:
     Content-Type, and Host and Origin on a loopback server) is answered
     before it takes a place or a byte of its body is read. At most
     ``max_pending`` POSTs are read or handed to their stream at once (one
@@ -523,6 +529,9 @@ class _MessageLimits:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self._app(scope, receive, send)
+            return
+        if scope.get("method") != "POST":
+            await _send_refusal(send, 405, b"Method Not Allowed", allow=b"POST")
             return
         if self._check_headers is not None:
             refusal = await self._check_headers(scope)

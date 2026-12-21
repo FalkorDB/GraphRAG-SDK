@@ -1269,6 +1269,21 @@ class TestSSEConnections:
             writer.close()
         assert reached == ["POST"]
 
+    @pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
+    async def test_only_a_post_is_allowed_on_the_message_endpoint(self, reached, method):
+        """Another method is 405 with Allow: POST, as the transport answers it,
+        not 400 from the header check made for a POST."""
+        server = GraphRAGMCPServer(FakeRAG())
+        async with self.serve(server) as base:
+            host, port = base.removeprefix("http://").split(":")
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(f"{method} /messages/ HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            await writer.drain()
+            status, headers = await self.answer(reader)
+            writer.close()
+        assert status == b"405" and b"allow: post" in headers
+        assert reached == []
+
     async def test_a_body_sent_a_byte_at_a_time_takes_its_size_in_memory(self):
         """A million one-byte pieces held as a list took 90 MiB for 1 MiB."""
         import tracemalloc

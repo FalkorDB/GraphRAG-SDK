@@ -17,6 +17,7 @@ import pytest
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.ingestion.loaders.pdf_loader import (
     PdfLoader,
+    PdfTooLargeError,
     join_pdf_pages,
     read_pdf_isolated,
     read_pdf_pages,
@@ -562,6 +563,141 @@ class TestIsolatedPdf:
         assert doc.text == join_pdf_pages(expected[0], expected[2])
         with pytest.raises(LoaderError, match=r"^Failed to read PDF 'gone.pdf': "):
             read_pdf_isolated(tmp_path / "gone.pdf", name="gone.pdf")
+
+    #: A PDF library whose one page is the bytes it was given.
+    _ECHO_FITZ = """
+        class _Page:
+            def __init__(self, text):
+                self.text = text
+
+            def get_text(self, sort=False):
+                return self.text
+
+        class _Doc:
+            def __init__(self, data):
+                self.data = data
+
+            def __len__(self):
+                return 1
+
+            def __getitem__(self, i):
+                return _Page(self.data.decode())
+
+        def open(*args, stream=None, **kwargs):
+            return _Doc(stream)
+        """
+
+    @pytest.mark.skipif(os.name != "posix", reason="an open file is passed on only on POSIX")
+    def test_a_sample_reader_reads_the_open_file_itself(self, tmp_path, fake_pdf_library):
+        """This process passes the open file on and reads none of it."""
+        fake_pdf_library(fitz=self._ECHO_FITZ)
+        path = tmp_path / "a.pdf"
+        path.write_bytes(b"%PDF-1.4 hello")
+        with path.open("rb") as fh:
+
+            class NotHere:
+                def fileno(self):
+                    return fh.fileno()
+
+                def read(self, *args):
+                    raise AssertionError("the PDF was read in this process")
+
+            sample = sample_pdf_isolated(NotHere(), name="a.pdf", max_chars=100, pages=1)
+            assert sample[0] == ["%PDF-1.4 hello"]
+            fh.seek(5)  # read from its start, wherever the file stands
+            assert sample_pdf_isolated(fh, name="a.pdf", max_chars=100, pages=1)[0] == [
+                "%PDF-1.4 hello"
+            ]
+
+    def test_a_sample_over_max_bytes_is_refused_before_it_is_parsed(
+        self, tmp_path, fake_pdf_library
+    ):
+        fake_pdf_library(fitz="def open(*args, **kwargs):\n    raise AssertionError('parsed')\n")
+        path = tmp_path / "grew.pdf"
+        path.write_bytes(b"%PDF-1.4" + b"x" * 92)
+        with path.open("rb") as fh:
+            with pytest.raises(PdfTooLargeError, match="holds 100 bytes, over 10") as exc:
+                sample_pdf_isolated(fh, name="grew.pdf", max_chars=100, pages=1, max_bytes=10)
+        assert (exc.value.size, exc.value.max_bytes) == (100, 10)
+        with pytest.raises(PdfTooLargeError):
+            sample_pdf_isolated(
+                path.read_bytes(), name="grew.pdf", max_chars=1, pages=1, max_bytes=10
+            )
+
+    @pytest.mark.parametrize("limit", [2, None])
+    def test_at_most_pdf_max_readers_run_at_once(self, monkeypatch, limit):
+        """Every caller in the process shares the places: more wait their turn."""
+        import json
+        import threading
+
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        callers = 6
+        running = peak = 0
+        lock = threading.Lock()
+        # Each reader waits for others to run with it: as many as the limit allows.
+        together = threading.Barrier(limit or callers, timeout=10)
+
+        class Reader:
+            returncode = 0
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def communicate(self, data=None, timeout=None):
+                nonlocal running, peak
+                with lock:
+                    running += 1
+                    peak = max(peak, running)
+                try:
+                    together.wait()
+                    time.sleep(0.01)
+                finally:
+                    with lock:
+                        running -= 1
+                result = {"texts": [], "lengths": [], "count": 0, "backend": "pypdf"}
+                return json.dumps(result).encode(), b""
+
+            def poll(self):
+                return 0
+
+        monkeypatch.setattr(pdf_loader.subprocess, "Popen", Reader)
+        monkeypatch.setattr(pdf_loader, "PDF_MAX_READERS", limit)
+        results = []
+
+        def call():
+            try:
+                results.append(sample_pdf_isolated(b"%PDF", name="a.pdf", max_chars=10, pages=1))
+            except Exception as exc:  # reported below
+                results.append(exc)
+
+        threads = [threading.Thread(target=call) for _ in range(callers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+        assert results == [([], [], 0)] * callers
+        assert peak == (limit or callers)
+        assert pdf_loader._readers_running == 0
+
+    @pytest.mark.parametrize("bad", [0, -1, True, 2.5])
+    def test_the_reader_limit_is_positive_or_none(self, monkeypatch, bad):
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        monkeypatch.setattr(pdf_loader, "PDF_MAX_READERS", bad)
+        with pytest.raises(ValueError, match="PDF_MAX_READERS"):
+            read_pdf_isolated(b"%PDF", name="a.pdf")
+
+    def test_a_frozen_app_does_not_start_itself_as_the_reader(self, monkeypatch):
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        def started(*args, **kwargs):
+            raise AssertionError("the app was started as the reader")
+
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+        monkeypatch.setattr(pdf_loader.subprocess, "Popen", started)
+        with pytest.raises(LoaderError, match="frozen app has no Python interpreter"):
+            read_pdf_isolated(b"%PDF", name="a.pdf")
 
     @pytest.mark.parametrize(
         ("inherited", "value", "extra", "expected"),

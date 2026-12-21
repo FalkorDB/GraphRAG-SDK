@@ -242,6 +242,15 @@ class TestFiles:
         assert fs.read_confined(root, "notes/b.md", 100) == b"x" * 100
         assert fs.read_confined(root, "notes/b.md") == b"x" * 100
 
+    def test_a_pdf_that_grows_past_the_cap_is_not_previewed(self, corpus, tmp_path, monkeypatch):
+        # The size check passed, then the file grew: its reader refuses it.
+        root = fs.resolve_root(corpus)
+        grown = tmp_path / "grown.pdf"
+        grown.write_bytes(b"%PDF-1.4" + b"x" * 92)
+        monkeypatch.setattr(fs, "open_confined", lambda *a, **k: grown.open("rb"))
+        with pytest.raises(ToolError, match="larger than max_file_bytes"):
+            fs.sample_confined(root, "grown.pdf", 1000, 10)
+
     def test_a_small_text_file_that_grew_is_sampled_from_its_window(self):
         import io
 
@@ -969,8 +978,13 @@ class TestBoundedPreview:
         _text_pdf(root / "r.pdf", 9)
         result = await toolkit(FakeRAG(), root).preview_files()
         assert result.files[0].sample.startswith("page4")
-        # max_chars: the preview default.
-        assert calls == [("sample_pdf_isolated", {"name": "r.pdf", "max_chars": 1000, "pages": 3})]
+        # max_chars: the preview default; max_bytes: max_file_bytes.
+        assert calls == [
+            (
+                "sample_pdf_isolated",
+                {"name": "r.pdf", "max_chars": 1000, "pages": 3, "max_bytes": 50 * 1024 * 1024},
+            )
+        ]
         calls.clear()
         doc = fs.document_from_bytes("r.pdf", (root / "r.pdf").read_bytes())
         assert "page8" in doc.text and calls == [("read_pdf_isolated", {"name": "r.pdf"})]

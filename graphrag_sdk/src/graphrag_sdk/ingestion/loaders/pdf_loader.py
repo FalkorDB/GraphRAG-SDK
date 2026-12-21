@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Iterable
+import threading
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.exceptions import LoaderError
@@ -40,8 +42,17 @@ PDF_SAMPLE_SECONDS = 60
 #: that cannot set it reads nothing; ``None`` reads PDFs without the limit,
 #: and anything but ``None`` or a positive whole number raises ValueError.
 PDF_PARSE_MEMORY_BYTES: int | None = 2 * 1024**3
+#: Most reader processes that run at once, for every caller in this process
+#: together (previews and ingestion alike): another waits for one to end, so
+#: they hold at most this many times :data:`PDF_PARSE_MEMORY_BYTES`. Each
+#: reader is stopped after its own time limit, so the wait ends. Read when a
+#: reader starts; ``None`` runs any number.
+PDF_MAX_READERS: int | None = 4
 
 _WORKER = Path(__file__).with_name("_pdf_worker.py")
+#: The readers running now, under ``_readers``.
+_readers = threading.Condition()
+_readers_running = 0
 
 _NO_BACKEND = (
     "A PDF library is required for PDF loading. Install one of:\n"
@@ -52,6 +63,15 @@ _NO_BACKEND = (
 
 def _too_many_pages(name: str, count: int, max_pages: int) -> LoaderError:
     return LoaderError(f"PDF {name!r} has {count:,} pages, over max_pages={max_pages:,}.")
+
+
+class PdfTooLargeError(LoaderError):
+    """The PDF holds more than the ``max_bytes`` it was to be read within."""
+
+    def __init__(self, name: str, size: int, max_bytes: int) -> None:
+        super().__init__(f"PDF {name!r} holds {size:,} bytes, over {max_bytes:,}.")
+        self.size = size
+        self.max_bytes = max_bytes
 
 
 def _too_much_text(name: str, max_chars: int, page: int, count: int) -> LoaderError:
@@ -125,12 +145,19 @@ def read_pdf_isolated(
 
     Every page is read within ``max_pages`` and ``max_chars``, as
     :func:`read_pdf_pages` does, with the same errors. The child prefers
-    PyMuPDF and falls back to pypdf, as :class:`PdfLoader` does.
+    PyMuPDF and falls back to pypdf, as :class:`PdfLoader` does. At most
+    :data:`PDF_MAX_READERS` children run at once; a call waits for a place.
     Blocking: call it from a worker thread in async code.
 
+    The child is ``sys.executable -I``, so this process must run from a
+    Python interpreter that can import the PDF library. A frozen app
+    (``sys.frozen``, such as a PyInstaller build) has none and is refused; in
+    a host that embeds Python, ``sys.executable`` may name the host itself
+    (uWSGI does), and PDFs cannot be read this way there.
+
     Raises:
-        LoaderError: the PDF is over a limit, the parser failed, or the
-            child process was stopped.
+        LoaderError: the PDF is over a limit, the parser failed, the
+            child process was stopped, or no Python interpreter can start it.
         ImportError: neither PyMuPDF nor pypdf is installed.
         ValueError: ``memory_bytes`` (or :data:`PDF_PARSE_MEMORY_BYTES`) is
             neither None nor a positive whole number.
@@ -155,18 +182,26 @@ def read_pdf_isolated(
 
 
 def sample_pdf_isolated(
-    data: bytes,
+    data: bytes | BinaryIO,
     *,
     name: str,
     max_chars: int,
     pages: int,
     seconds: float | None = None,
     memory_bytes: int | None = None,
+    max_bytes: int | None = None,
 ) -> tuple[list[str], list[int], int]:
     """``(page texts, their lengths, page count)``: the text of up to
     ``pages`` middle pages of the PDF ``data``, read in a child process as
     :func:`read_pdf_isolated` reads a whole one (``seconds`` defaults to
     :data:`PDF_SAMPLE_SECONDS`).
+
+    ``data`` is the PDF's bytes or a file open for reading. On POSIX the
+    child reads that open file itself, from its start (it inherits the
+    descriptor), so this process never holds the bytes; elsewhere they are
+    read here and sent. A PDF of more than ``max_bytes`` bytes is refused
+    with :class:`PdfTooLargeError` before it is parsed, even one that grew
+    after its size was checked.
 
     Pages are read until their text holds ``max_chars`` characters. The
     child collapses each page's whitespace runs to one space and cuts it to
@@ -176,6 +211,7 @@ def sample_pdf_isolated(
     Blocking: call it from a worker thread in async code.
 
     Raises:
+        PdfTooLargeError: the PDF holds more than ``max_bytes``.
         LoaderError: the parser failed, or the child process was stopped.
         ImportError: neither PyMuPDF nor pypdf is installed.
         ValueError: ``memory_bytes`` (or :data:`PDF_PARSE_MEMORY_BYTES`) is
@@ -183,8 +219,20 @@ def sample_pdf_isolated(
     """
     if seconds is None:
         seconds = PDF_SAMPLE_SECONDS
-    opts = {"mode": "sample", "pages": pages, "max_chars": max_chars}
-    result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes)
+    opts: dict[str, Any] = {"mode": "sample", "pages": pages, "max_chars": max_chars}
+    fd = None
+    if not isinstance(data, bytes):
+        if os.name == "posix":
+            fd = data.fileno()
+            opts.update(fd=fd, max_bytes=max_bytes)
+            data = b""
+        else:  # no descriptor to pass on: read it here, as the child would
+            data = data.read() if max_bytes is None else data.read(max_bytes + 1)
+    if max_bytes is not None and len(data) > max_bytes:
+        raise PdfTooLargeError(name, len(data), max_bytes)
+    result = _run_reader(data, opts, name=name, seconds=seconds, memory_bytes=memory_bytes, fd=fd)
+    if result.get("error") == "too_large" and max_bytes is not None:
+        raise PdfTooLargeError(name, int(result["size"]), max_bytes)
     if result.get("error") is not None:
         raise LoaderError(f"Failed to read PDF {name!r}: {result['error']}")
     return list(result["texts"]), [int(n) for n in result["lengths"]], int(result["count"])
@@ -197,15 +245,18 @@ def _run_reader(
     name: str,
     seconds: float | None,
     memory_bytes: int | None,
+    fd: int | None = None,
 ) -> dict[str, Any]:
     """The child's result for ``opts``: the pages, or an over-limit error for
-    the caller to raise. Raises the errors any read can end in."""
+    the caller to raise. Raises the errors any read can end in. ``fd`` is an
+    open file the child inherits, to read the PDF from."""
     if seconds is None:
         seconds = PDF_PARSE_SECONDS
     if memory_bytes is None:
         memory_bytes = PDF_PARSE_MEMORY_BYTES
     # 0 would set no limit, so only None turns it off.
     memory_bytes = _check_limit("PDF_PARSE_MEMORY_BYTES (memory_bytes)", memory_bytes)
+    _check_limit("PDF_MAX_READERS", PDF_MAX_READERS)
     opts = {
         **opts,
         "seconds": max(1, int(seconds)),
@@ -216,27 +267,32 @@ def _run_reader(
     extra: dict[str, Any] = {}
     if sys.platform == "win32":
         extra["creationflags"] = subprocess.CREATE_NO_WINDOW
-    try:
-        proc = subprocess.Popen(
-            [exe, "-I", str(_WORKER)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            **extra,
-        )
-    except OSError as exc:
-        raise LoaderError(f"Could not start the process that reads PDF {name!r}: {exc}") from exc
-    try:
-        out, _ = proc.communicate(json.dumps(opts).encode() + b"\n" + data, timeout=seconds)
-    except subprocess.TimeoutExpired:
-        raise LoaderError(
-            f"PDF {name!r} took more than {seconds:g} s to read; its reader was stopped."
-        ) from None
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.communicate()
+    if fd is not None:
+        extra["pass_fds"] = (fd,)
+    with _reader_place():
+        try:
+            proc = subprocess.Popen(
+                [exe, "-I", str(_WORKER)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                **extra,
+            )
+        except OSError as exc:
+            raise LoaderError(
+                f"Could not start the process that reads PDF {name!r}: {exc}"
+            ) from exc
+        try:
+            out, _ = proc.communicate(json.dumps(opts).encode() + b"\n" + data, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            raise LoaderError(
+                f"PDF {name!r} took more than {seconds:g} s to read; its reader was stopped."
+            ) from None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
     try:
         result = json.loads(out.decode("utf-8", "surrogatepass")) if out else None
     except ValueError:
@@ -265,11 +321,32 @@ def _run_reader(
     return result
 
 
+@contextlib.contextmanager
+def _reader_place() -> Iterator[None]:
+    """Hold one of the :data:`PDF_MAX_READERS` places while a reader runs."""
+    global _readers_running
+    with _readers:
+        _readers.wait_for(lambda: PDF_MAX_READERS is None or _readers_running < PDF_MAX_READERS)
+        _readers_running += 1
+    try:
+        yield
+    finally:
+        with _readers:
+            _readers_running -= 1
+            _readers.notify_all()
+
+
 def _python() -> tuple[str, dict[str, str] | None]:
     """The interpreter to run the reader with, and its environment."""
     exe = sys.executable
     if not exe:
         raise LoaderError("No Python executable to read a PDF with (sys.executable is empty).")
+    if getattr(sys, "frozen", False):
+        # sys.executable is the app itself, which would run again, not the reader.
+        raise LoaderError(
+            "PDFs are read in a Python child process, and this frozen app has no "
+            "Python interpreter to start one with."
+        )
     base = getattr(sys, "_base_executable", None)
     if sys.platform == "win32" and base and os.path.normcase(base) != os.path.normcase(exe):
         # A Windows venv's python.exe starts the real interpreter as its own
@@ -324,6 +401,8 @@ class PdfLoader(LoaderStrategy):
             limits (:func:`read_pdf_isolated`), so one whose pages expand
             without end is stopped instead of exhausting this process. Use it
             for PDFs you did not write; ``GraphRAGToolkit`` always does.
+            The child runs on ``sys.executable``, which a frozen app cannot
+            start (see :func:`read_pdf_isolated`).
             Default ``False``: read in this process.
     """
 

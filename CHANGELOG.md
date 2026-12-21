@@ -55,7 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is larger), and a query without one gets `LIMIT 25`. A `LIMIT` that
   isn't a whole number, a variable-length path without an upper bound of at
   most 5 hops (in decimal digits), or a `UNION` (whose final `LIMIT` bounds
-  only its last part) is refused, so the model is asked again. A property,
+  only its last part) is refused, so the model is asked again; the generation
+  prompt states these rules, so the model need not learn them from a refusal.
+  A property,
   label or map key spelled `limit` is not taken for a `LIMIT`. A generated
   query runs for at most 10 seconds, also when the connection's
   `query_timeout_ms` is longer or sets none (`None` or `0`); with none, a
@@ -102,16 +104,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps any stricter limit it inherits. A preview sample is read through
   `sample_pdf_isolated()`, which cuts each page to the sample's size in the
   child, so the server receives less than twice the sample's characters
-  however much a page expands. The limits are `pdf_loader.PDF_PARSE_SECONDS`,
+  however much a page expands; on POSIX the child reads the file the preview
+  opened and checked, so the server never holds its bytes (a 30 MB PDF peaked
+  at 60 MB in the server when they were sent, 0.1 MB now). At most 4 readers
+  run at once, previews and ingestion together (`PDF_MAX_READERS`; the others
+  wait). The limits are `pdf_loader.PDF_PARSE_SECONDS`,
   `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES` (`None` reads without the
-  memory limit; on Linux a reader that cannot set it reads nothing).
+  memory limit; on Linux a reader that cannot set it reads nothing). The
+  reader runs as `sys.executable -I`, so the server must run on a Python
+  interpreter that can import the PDF library: a frozen app (PyInstaller) has
+  none and is refused with a `LoaderError`, and a host that embeds Python
+  under its own executable (uWSGI) cannot read PDFs this way.
 - **The SSE server bounds message POSTs before MCP reads them.**
   `max_concurrent_calls` counts a tool call only once MCP has parsed its
   message, so a client holding the token could keep any number of large or
   slow message bodies in memory first; only `mcp` 2.1+ caps a body (at 4 MiB),
   and `mcp>=2` allows 2.0. An SDK middleware in front of `/messages/`, after
   the token check and the transport's own Host, Origin and Content-Type
-  check, now reads at most 64 message POSTs at once
+  check (any other method than POST is answered `405` with `Allow: POST`
+  first, as the transport answers it), now reads at most 64 message POSTs at once
   (`max_pending_messages`, else `503` with `Retry-After`), at most 4 MiB of
   body each (`max_message_bytes`, else `413`, from `Content-Length` or as the
   body arrives), and each body whole within 30 s (`MESSAGE_READ_SECONDS`,
