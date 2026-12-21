@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+import re
+
 import tiktoken
 
 from graphrag_sdk.core.context import Context
@@ -34,6 +36,14 @@ _CONTEXT_PROMPT = (
     "this chunk can understand its place in the document. "
     "Reply with ONLY the context sentences, nothing else."
 )
+_PLACEHOLDER_RE = re.compile(r"\{(full_document|chunk_text)\}")
+
+
+def _render_context_prompt(full_document: str, chunk_text: str) -> str:
+    # Substitute in a single pass so placeholder-like text inside the
+    # document or chunk is never itself treated as a placeholder (#429).
+    values = {"full_document": full_document, "chunk_text": chunk_text}
+    return _PLACEHOLDER_RE.sub(lambda m: values[m.group(1)], _CONTEXT_PROMPT)
 
 
 class ContextualChunking(ChunkingStrategy):
@@ -194,12 +204,7 @@ class ContextualChunking(ChunkingStrategy):
         else:
             document_ref = document_text
 
-        prompts = [
-            _CONTEXT_PROMPT.replace("{full_document}", document_ref).replace(
-                "{chunk_text}", chunk.text
-            )
-            for chunk in raw_chunks.chunks
-        ]
+        prompts = [_render_context_prompt(document_ref, chunk.text) for chunk in raw_chunks.chunks]
 
         ctx.log(f"Generating context for {len(prompts)} chunks via LLM...")
         batch_results = await self.llm.abatch_invoke(prompts)
