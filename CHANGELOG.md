@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Structured `update()` detects typed value changes**
+  ([#433](https://github.com/FalkorDB/GraphRAG-SDK/issues/433)). The record
+  content hash now includes each value's type and structure, so a value such
+  as the list `["red", "blue"]` changing to the text `"['red', 'blue']"` is no
+  longer reported as `no_op`. Because the hash encoding changed, the first
+  `update()` or re-ingest of each existing structured source after upgrading
+  rewrites it once.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs
