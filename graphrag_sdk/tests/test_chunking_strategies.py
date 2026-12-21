@@ -225,6 +225,34 @@ class TestContextualChunking:
         assert llm.prompts
         assert "\ufffd" not in llm.prompts[0]
 
+    @pytest.mark.parametrize("chunk_size", [8, 1000])
+    @pytest.mark.parametrize(
+        "document",
+        [
+            "A {chunk_text} B",
+            "A {full_document} B",
+            "x {full_document} {chunk_text} y {chunk_text}",
+            "{{chunk_text}} {} {0} \\1 \\g<0> $chunk_text",
+        ],
+    )
+    async def test_literal_placeholders_in_source_are_not_substituted(
+        self, ctx, document, chunk_size
+    ):
+        """Placeholder-like text in the document or chunk stays literal (#429)."""
+        llm = _ContextualMockLLM()
+        base = FixedSizeChunking(chunk_size=chunk_size, chunk_overlap=2)
+        chunker = ContextualChunking(llm=llm, base_chunker=base)
+
+        raw_chunks = await base.chunk(document, ctx)
+        await chunker.chunk(document, ctx)
+
+        assert len(llm.prompts) == len(raw_chunks.chunks) >= 1
+        for prompt, raw in zip(llm.prompts, raw_chunks.chunks, strict=True):
+            assert f"<document>\n{document}\n</document>" in prompt
+            assert f"<chunk>\n{raw.text}\n</chunk>" in prompt
+            assert prompt.count("<document>") == 1
+            assert prompt.count("<chunk>") == 1
+
     async def test_context_prefix_prepended(self, ctx):
         chunker = ContextualChunking(llm=_ContextualMockLLM(), max_tokens=200, overlap_sentences=1)
         result = await chunker.chunk(SAMPLE_TEXT, ctx)
