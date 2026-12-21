@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Contextual chunking keeps literal prompt placeholders in source text**
+  ([#429](https://github.com/FalkorDB/GraphRAG-SDK/issues/429)). A document
+  or chunk containing `{chunk_text}` or `{full_document}` is now sent to the
+  LLM unchanged instead of being rewritten.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs
