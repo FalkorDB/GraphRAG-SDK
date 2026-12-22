@@ -1017,6 +1017,21 @@ class TestMarkdownReferenceDefinitions:
             ("code", "```\n[c]: /c\n```", []),
         ]
 
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("[a]: /a\n> [b]: /b\n", [("paragraph", "[a]: /a"), ("blockquote", "> [b]: /b")]),
+            ("[a]: /a\n- [b]: /b\n", [("paragraph", "[a]: /a"), ("list", "- [b]: /b")]),
+            ("> [q]: /q\n[r]: /r\n", [("blockquote", "> [q]: /q"), ("paragraph", "[r]: /r")]),
+            (
+                "> [q]: /q\n[r]: /r\n[s]: /s\n",
+                [("blockquote", "> [q]: /q"), ("paragraph", "[r]: /r\n[s]: /s")],
+            ),
+        ],
+    )
+    def test_a_definition_next_to_a_block_is_kept_once(self, text, expected):
+        assert [(kind, content) for kind, content, _ in self._elements(text)] == expected
+
     async def test_the_url_reaches_the_structural_chunks(self, ctx, tmp_path):
         path = tmp_path / "links.md"
         path.write_text("Read the [guide][docs].\n\n[docs]: https://example.com/guide\n")

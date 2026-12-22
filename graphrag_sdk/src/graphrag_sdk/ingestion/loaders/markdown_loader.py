@@ -109,18 +109,12 @@ def _bounded_table(table: Any, max_tokens: int) -> Any:
     return rule
 
 
-def _definition_blocks(env: dict[str, Any]) -> list[tuple[int, int]]:
+def _definition_lines(env: dict[str, Any]) -> list[tuple[int, int]]:
     """``(start, end)`` lines of the link reference definitions
     (``[docs]: https://...``) a parse read, in order. The parser makes no token
-    for them. Definitions on lines that follow each other are one block."""
+    for them."""
     found = [*env.get("references", {}).values(), *env.get("duplicate_refs", [])]
-    blocks: list[tuple[int, int]] = []
-    for start, end in sorted((ref["map"][0], ref["map"][1]) for ref in found):
-        if blocks and blocks[-1][1] == start:
-            blocks[-1] = (blocks[-1][0], end)
-        else:
-            blocks.append((start, end))
-    return blocks
+    return sorted((ref["map"][0], ref["map"][1]) for ref in found)
 
 
 class MarkdownLoader(LoaderStrategy):
@@ -268,11 +262,15 @@ class MarkdownLoader(LoaderStrategy):
                     )
                 )
 
-        definitions = deque(_definition_blocks(env))
+        definitions = deque(_definition_lines(env))
 
         def _emit_definitions(before: int) -> None:
+            """Emit the definitions above line ``before``. Ones on lines that
+            follow each other are one element."""
             while definitions and definitions[0][0] < before:
                 start, end = definitions.popleft()
+                while definitions and definitions[0][0] == end < before:
+                    end = definitions.popleft()[1]
                 _emit("paragraph", "\n".join(lines[start:end]))
 
         i = 0
