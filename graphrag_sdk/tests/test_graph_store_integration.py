@@ -194,3 +194,21 @@ class TestRelationshipCount:
         assert await store.upsert_relationships(rels) == 2
         result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
         assert result.result_set[0][0] == 1
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_two_nodes_with_one_id_do_not_hide_a_missing_endpoint(self, store, rel_type):
+        end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
+        await store.upsert_nodes(
+            [
+                GraphNode(id="apple", label="Person", properties={"name": "Apple"}),
+                GraphNode(id="apple", label="Organization", properties={"name": "Apple"}),
+                GraphNode(id="b", label=end_label, properties={"name": "b"}),
+            ]
+        )
+        rels = [
+            GraphRelationship(start_node_id=start, end_node_id="b", type=rel_type)
+            for start in ("apple", "absent")
+        ]
+        assert await store.upsert_relationships(rels) == 1
+        result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
+        assert result.result_set[0][0] == 2

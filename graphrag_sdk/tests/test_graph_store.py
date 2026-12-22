@@ -939,7 +939,7 @@ class TestGraphStoreUpsertRelationships:
         ]
         assert await graph_store.upsert_relationships(rels) == 1
         cypher, params = upsert_calls(mock_connection)[0][0]
-        assert cypher.endswith(" RETURN sum(item.weight)")
+        assert cypher.endswith(" WITH DISTINCT item RETURN sum(item.weight)")
         assert [item["weight"] for item in params["batch"]] == [1, 1]
 
     @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])

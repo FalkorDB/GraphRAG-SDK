@@ -1389,7 +1389,8 @@ class GraphStore:
                         f"SET r += item.properties"
                     )
                 # A row whose MATCH finds no endpoint is dropped, not an error.
-                query += " RETURN sum(item.weight)"
+                # DISTINCT: one that matches several nodes with its id counts once.
+                query += " WITH DISTINCT item RETURN sum(item.weight)"
                 attempted = sum(weight for *_, weight in batch)
                 try:
                     result = await self._conn.query(query, {"batch": batch_data})
