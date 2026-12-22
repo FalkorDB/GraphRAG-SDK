@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Markdown link reference definitions are kept.** The URL in `[docs]: https://...`
+- **Markdown link reference definitions are kept**
+  ([#561](https://github.com/FalkorDB/GraphRAG-SDK/pull/561)). The URL in `[docs]: https://...`
   was missing from the structural chunks.
 
 ## [1.8.1]
