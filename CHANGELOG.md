@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Extraction keeps large `INTEGER` attributes exact**
-  ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers above 2^53 are
-  no longer rounded, and values outside the signed 64-bit range are dropped.
+  ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers and integer
+  strings above 2^53 are no longer rounded, and values outside the signed 64-bit range are dropped.
 
 ## [1.8.1]
 
