@@ -11,6 +11,7 @@ This tutorial walks through installing GraphRAG SDK, starting FalkorDB, and buil
 ## 1. Prerequisites
 
 - **Python 3.10+**
+- **A C++11 or newer compiler** when pip builds the SDK's `hnswlib` dependency from source.
 - **FalkorDB 4.20 or later** (easiest via Docker -- see below). The 6.0.x line is supported too.
 - An **LLM API key** from one of the supported providers, for example:
   - OpenAI
@@ -21,17 +22,30 @@ This tutorial walks through installing GraphRAG SDK, starting FalkorDB, and buil
 
 ## 2. Installation
 
-Install the SDK with the LiteLLM provider:
+The base SDK depends on `hnswlib`. Version 0.8.0 ships on PyPI as source only.
+If you see `Unsupported compiler -- at least C++11 support is needed!`, install
+the compiler where you run pip, even if FalkorDB runs in a separate container.
+For example, in a Debian-based `python:3.11-slim` Dockerfile, put this before
+the pip step:
+
+```dockerfile
+RUN apt-get update && apt-get install -y --no-install-recommends g++
+```
+
+On macOS, install the Xcode Command Line Tools. On Windows, install the
+**Desktop development with C++** workload in Visual Studio Build Tools.
+
+Then install the SDK with the LiteLLM provider:
 
 ```bash
-pip install graphrag-sdk[litellm]
+pip install "graphrag-sdk[litellm]"
 ```
 
 Optional extras add the rest:
 
 | Extra | Adds |
 |-------|------|
-| `pdf` | PDF ingestion (`pip install graphrag-sdk[litellm,pdf]`) |
+| `pdf` | PDF ingestion (`pip install "graphrag-sdk[litellm,pdf]"`) |
 | `pdf-fast` | PyMuPDF, which `PdfLoader` prefers when installed (faster, keeps table layout; AGPL-3.0) |
 | `markdown` | `MarkdownLoader` |
 | `openrouter` | `OpenRouterLLM`, `OpenRouterEmbedder` |

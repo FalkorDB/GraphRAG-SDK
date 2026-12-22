@@ -35,18 +35,21 @@ asyncio.run(main())
 
 ## Installation
 
-```bash
-pip install graphrag-sdk[litellm]       # OpenAI, Azure, Anthropic, 100+ models
-pip install graphrag-sdk[openrouter]    # OpenRouter models
-pip install graphrag-sdk[pdf]           # PDF ingestion
-pip install graphrag-sdk[all]           # Common providers, PDF and the MCP server
-```
-
 ### Prerequisites
 
 - **Python** >= 3.10
+- **C++11 or newer compiler** to build `hnswlib` when pip cannot find a wheel. Install it in the Python build environment (for example, `g++` on Debian).
 - **FalkorDB server 4.20 or later**: `docker run -p 6379:6379 falkordb/falkordb:v4.22.2` (an older server is refused with `FalkorDBVersionError`)
 - An **LLM API key** (OpenAI, Azure OpenAI, OpenRouter, etc.)
+
+### Choose your extras
+
+```bash
+pip install "graphrag-sdk[litellm]"       # OpenAI, Azure, Anthropic, 100+ models
+pip install "graphrag-sdk[openrouter]"    # OpenRouter models
+pip install "graphrag-sdk[pdf]"           # PDF ingestion
+pip install "graphrag-sdk[all]"           # Common providers, PDF and the MCP server
+```
 
 ## Usage
 
