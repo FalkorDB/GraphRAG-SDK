@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Relation facts include `LIST` columns of relationship tables**
+- **The agent toolkit's `expand_triples` shows `LIST` columns of relationship tables**
   ([#555](https://github.com/FalkorDB/GraphRAG-SDK/pull/555)), with the items joined by commas.
 
 ## [1.8.1]
