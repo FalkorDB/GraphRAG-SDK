@@ -618,7 +618,13 @@ class IncompleteWrites(BaseModel):
     )
     relations_failed: int = Field(
         default=0,
-        description="Chunks whose relation extraction failed: entities kept, relations lost.",
+        description=(
+            "Chunks whose relation extraction failed, excluding chunks already counted "
+            "in extraction_failed."
+        ),
+    )
+    chunks_skipped: int = Field(
+        default=0, description="Chunks skipped during extraction because of the latency budget."
     )
     not_embedded: int = Field(
         default=0,
@@ -649,6 +655,7 @@ class IncompleteWrites(BaseModel):
         return cls(
             extraction_failed=len(extraction.get("failed_chunks") or []),
             relations_failed=len(extraction.get("relation_failed_chunks") or []),
+            chunks_skipped=extraction.get("chunks_skipped") or 0,
             not_embedded=max(chunks - embedded, 0) if counted else 0,
             reported=reported,
         )
@@ -663,7 +670,7 @@ class IngestedDocument(BaseModel):
     status: Literal["ingested", "unchanged", "reextracted", "updated", "incomplete", "failed"] = (
         Field(
             description=(
-                "updated: the file changed since its last ingest and was replaced. "
+                "updated: an existing file was reprocessed and replaced. "
                 "incomplete: stored, but some of it is missing (see incomplete)."
             )
         )

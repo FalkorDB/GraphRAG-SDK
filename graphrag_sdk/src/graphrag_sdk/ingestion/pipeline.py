@@ -511,7 +511,7 @@ class IngestionPipeline(LexicalGraphWriter):
             if mentions_shortfall:
                 incomplete_writes.append(mentions_shortfall)
             if _reported_short(indexed, len(chunks.chunks)):
-                incomplete_writes.append(f"chunks indexed {indexed}/{len(chunks.chunks)}")
+                incomplete_writes.append(f"chunks embedded {indexed}/{len(chunks.chunks)}")
 
             # Step 9b: only now record the content hash. Writing it in step 3
             # meant a failure in extraction or the graph write left a

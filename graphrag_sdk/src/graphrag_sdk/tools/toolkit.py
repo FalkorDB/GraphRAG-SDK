@@ -484,17 +484,12 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     The counts say which chunks lost what, not why: entity extraction may run
     on a local model, relation extraction may fail after an LLM answered the
     entity step, and a chunk has no embedding whether the embedding call or
-    the vector write failed. So the hint states the counts and names the
-    likely causes: an entity step or an embedding failing on every chunk
-    points to the setup (the model provider refusing calls, or the database
-    refusing writes), a failure on some chunks to something passing (a rate
-    limit, an unusable answer). Relation extraction failing on every chunk is
-    not enough on its own: with an LLM extractor the same model answered the
-    entity step. The cause itself is in the server log.
+    the vector write failed. State the counts and possible causes without
+    attributing a failure to a provider. The cause itself is in the server log.
 
     A document stored incompletely has no content hash for this input (an
     update removes it; an in-place ingest of new text may keep the earlier
-    text's), so ingesting it again extracts it in full without ``reextract``.
+    text's), so ingesting it again does not skip it based on the content hash.
     Text is retried with the same input, which takes the same path (in place,
     or replacing with ``reextract``). A batch of files is retried with only
     its incomplete files: repeating the whole batch with ``reextract`` would
@@ -511,6 +506,7 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     entities = sum(i.extraction_failed for i, _ in stored)
     relations = sum(i.relations_failed for i, _ in stored)
     embeddings = sum(i.not_embedded for i, _ in stored)
+    skipped = sum(i.chunks_skipped for i, _ in stored)
     lost = []
     if entities:
         lost.append(f"entity extraction failed for {entities} of {chunks} chunk(s)")
@@ -518,22 +514,28 @@ def _incomplete_hint(out: IngestResult) -> str | None:
         lost.append(f"relation extraction failed for {relations} of {chunks} chunk(s)")
     if embeddings:
         lost.append(f"{embeddings} of {chunks} chunk(s) were not embedded")
+    if skipped:
+        lost.append(f"extraction skipped {skipped} chunk(s) because of the latency budget")
     if out.document_id is not None:
-        again = "call ingest again with the same input, which extracts the document in full"
+        again = "call ingest again with the same input"
     else:
         incomplete = [d.path for d in out.documents if d.incomplete is not None]
         files = ", ".join(repr(p) for p in incomplete[:10])
         if len(incomplete) > 10:
             files += f" and {len(incomplete) - 10} more"
         again = (
-            f"call ingest again with only the incomplete file(s) ({files}), which extracts "
-            "them in full; reextract is not needed, and the files that completed need no retry"
+            f"call ingest again with only the incomplete file(s) ({files}); "
+            "reextract is not needed, and the files that completed need no retry"
         )
     if not lost:
         hints.append(f"Some graph writes came up short; {again}.")
         return " ".join(hints)
     summary = "; ".join(lost)
     hints.append(f"{summary[0].upper()}{summary[1:]}.")
+    if skipped:
+        hints.append("Allow more time for extraction before retrying.")
+        if not (entities or relations or embeddings):
+            return " ".join([*hints, f"Then {again}."])
     # A document of this call stored in full shows the setup works, if it had
     # chunks: an empty one made no model calls.
     complete = any(
@@ -547,19 +549,20 @@ def _incomplete_hint(out: IngestResult) -> str | None:
     every_embedding = 0 < chunks <= embeddings
     if not complete and (every_entity or every_embedding):
         causes = []
-        if every_entity or every_relation:
+        if every_entity:
+            causes.append(
+                "the local entity extractor or the model provider (API key, model, quota)"
+            )
+        elif every_relation:
             causes.append("the model provider refusing calls (API key, model, quota)")
         if every_embedding:
             causes.append(
-                "the database refusing the vector writes"
-                if causes
-                else "the embedding provider refusing calls or the database refusing the "
-                "vector writes"
+                "the embedding provider refusing calls or the database refusing the vector writes"
             )
         hints.append(
             "A failure on every chunk points to the setup rather than a passing problem: "
-            f"most likely {', or '.join(causes)}; the server log has the cause. Tell the "
-            f"user; once it is fixed, {again}."
+            f"possible causes include {', or '.join(causes)}. Check the server log for the cause. "
+            f"Tell the user; once it is fixed, {again}."
         )
     elif not complete and every_relation:
         hints.append(

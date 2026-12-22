@@ -73,17 +73,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"failed": 0`. A document stored with writes missing now has the status
   `incomplete` (for text, and per file in `documents`) and an `incomplete`
   field: the chunks whose entity extraction failed (`extraction_failed`),
-  whose relation extraction failed (`relations_failed`) and that this run did
-  not embed (`not_embedded`), and each shortfall as the pipeline reported it
-  (`reported`). The counts say which chunks lost what, not why, so the hint
-  states them and names the likely cause: an entity step or an embedding
-  failing on every chunk points to the setup (most likely the model provider
-  refusing calls, or for embeddings the database refusing the writes), a
-  failure on some chunks to something passing. Relation extraction failing on
-  every chunk is not taken as a setup problem on its own, since with an LLM
-  extractor the same model answered the entity step. Calling `ingest` again
-  extracts the document again in full; for a batch of files the hint names the
-  incomplete files to retry, so the ones that completed are left alone. The
+  whose relation extraction failed (`relations_failed`, excluding chunks
+  counted in `extraction_failed`), that were skipped by the extraction
+  latency budget (`chunks_skipped`), and that this run did not embed
+  (`not_embedded`), along with each reported shortfall (`reported`). The hint
+  distinguishes possible local extractor, provider, and database causes
+  without diagnosing them from the counts. Retrying reprocesses the input;
+  allow more time if extraction hit the latency budget. For a batch, the
+  hint names only the incomplete files to retry. The
   call still succeeds rather than returning an error, since the document's
   other writes were made. `GraphRAG.ingest()` still returns without raising;
   its result gains `metadata["chunks_embedded"]`, the chunks this run

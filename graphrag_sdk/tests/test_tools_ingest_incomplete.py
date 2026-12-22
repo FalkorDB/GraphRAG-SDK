@@ -266,12 +266,12 @@ class TestIncompleteIsAWrite:
             status="incomplete",
             chunks_indexed=1,
             incomplete=IncompleteWrites(
-                relations_failed=1, not_embedded=1, reported=["chunks indexed 0/1"]
+                relations_failed=1, not_embedded=1, reported=["chunks embedded 0/1"]
             ),
         )
         text = out.to_llm_text()
         assert "Stored document 'd1' incompletely" in text
-        assert "chunks indexed 0/1" in text
+        assert "chunks embedded 0/1" in text
 
     def test_no_report_means_complete(self):
         from graphrag_sdk.tools.models import IncompleteWrites
@@ -345,4 +345,24 @@ class TestTheHintStatesWhatIsKnown:
     def test_an_entity_step_failing_on_every_chunk_points_to_the_setup(self):
         hint = self._hint(extraction_failed=1)
         assert "Entity extraction failed for 1 of 1 chunk(s)" in hint
-        assert "points to the setup" in hint and "API key" in hint
+        assert "points to the setup" in hint and "local entity extractor" in hint
+        assert "most likely the model provider" not in hint
+
+    def test_budget_skips_tell_the_user_to_check_the_budget_before_retrying(self):
+        from graphrag_sdk.tools.models import IncompleteWrites, IngestResult
+        from graphrag_sdk.tools.toolkit import _incomplete_hint
+
+        report = {
+            "incomplete_writes": ["extraction skipped 1 chunk(s) (latency budget)"],
+            "extraction": {"chunks_skipped": 1},
+        }
+        out = IngestResult(
+            document_id="d1",
+            status="incomplete",
+            chunks_indexed=1,
+            incomplete=IncompleteWrites.from_metadata(report, 1),
+        )
+        hint = _incomplete_hint(out) or ""
+        assert "latency budget" in hint
+        assert "before retrying" in hint
+        assert "extracts the document in full" not in hint
