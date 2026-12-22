@@ -75,15 +75,17 @@ _OPENERS = frozenset(
 )
 #: A list bullet, numbered item, quote or heading prefix on a line.
 _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+")
-#: A year-first date (``2024-01-02``, ``2024/01/02``), kept whole so that its
+#: A year-first date (``2024-01-02``, ``2024/01/02``, ``2024.01.02``), kept whole so that its
 #: month and day cannot trade places.
-_DATE_RE = re.compile(r"(?<!\d)(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?!\d)")
+_DATE_RE = re.compile(r"(?<!\d)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\d)")
 #: Marks a negative figure once :func:`_mark_signs` has told signs from hyphens.
 _MINUS = "\u2212"
 #: A minus sign, as a character or a word, before a figure. A hyphen inside a
 #: range (``3-5``, ``5%-10%``), a date or an identifier (``INC-0314``) is not one.
 _SIGN_RE = re.compile(
-    r"(?<![\w)\]%°-])(?<!\d )(?<!\d[$€£¥])(?:-|(?:minus|negative)\s+)([$€£¥]?)(?=\d)", re.I
+    r"(?<![\w)\]%°-])(?<!\d )(?<!\d[$€£¥])(?<!\d[%°$€£¥] )"
+    r"(?:-|(?:minus|negative)\s+)([$€£¥]?)(?=\d)",
+    re.I,
 )
 #: A figure in a claim: ``20``, ``2.8``, ``1,200``, ``-5``, a date, the digits
 #: of ``INC-0314``.
