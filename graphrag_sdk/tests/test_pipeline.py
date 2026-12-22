@@ -1489,7 +1489,7 @@ class TestContentHashRequiresCompleteWrites:
         result = await self._pipeline(mock_graph_store, mock_vector_store).run("r.txt", ctx)
 
         assert not self._hash_written(mock_graph_store)
-        assert result.metadata["incomplete_writes"] == ["chunks indexed 0/3"]
+        assert result.metadata["incomplete_writes"] == ["chunks embedded 0/3"]
 
     async def test_stores_that_report_nothing_are_taken_at_their_word(
         self, ctx, mock_graph_store, mock_vector_store

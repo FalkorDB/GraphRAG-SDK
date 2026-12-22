@@ -101,7 +101,7 @@ result.chunks_indexed                         # 0
 result.metadata["skipped_unchanged"]          # True
 ```
 
-The hash is written **last**, and only when every write of the run was reported complete. A chunk that failed extraction, a `RELATES` or `MENTIONED_IN` edge the store dropped after a transient error, or a chunk left without an embedding all withhold it; `result.metadata["incomplete_writes"]` lists what came up short, and the next `ingest()` of the same file re-runs in full and replaces the document instead of skipping it: a Document without a hash is handed to `update()`, so anything the incomplete run wrote that the new run does not is removed, and the call returns an `UpdateResult`. If a chunk fails again it raises `ExtractionError` and the stored Document stays as it was. Deployments without an embedder are not penalised: no embedder means nothing was attempted, which still counts as complete. Changed text under an id that already holds a hash removes that hash before its first write, so a run that ends incomplete never leaves the document certified for its old text.
+The hash is written **last**, and only when every write of the run was reported complete. A chunk that failed extraction, a `RELATES` or `MENTIONED_IN` edge the store dropped after a transient error, or a chunk left without an embedding all withhold it. `result.metadata["incomplete_writes"]` lists what came up short. The next `ingest()` of the same file reprocesses it instead of treating it as unchanged: a Document without a hash is handed to `update()`, so anything the incomplete run wrote that the new run does not is removed, and the call returns an `UpdateResult`. If a chunk fails again it raises `ExtractionError` and the stored Document stays as it was; if the extraction latency budget ran out, allow more time before retrying. Deployments without an embedder are not penalised: no embedder means nothing was attempted, which still counts as complete. Changed text under an id that already holds a hash removes that hash before its first write, so a run that ends incomplete never leaves the document certified for its old text.
 
 To re-chunk or re-extract text that has not changed — after changing the ontology, chunker, extractor or model — use `update(..., force=True)`. See [Incremental Updates](/incremental-updates).
 
@@ -339,6 +339,7 @@ result.relationships_created      # RELATES + MENTIONED_IN edges written
 result.chunks_indexed             # chunks written (0 when skipped as unchanged)
 result.metadata["extraction"]     # per-chunk extraction report
 result.metadata.get("incomplete_writes")   # present only when something came up short
+result.metadata.get("chunks_embedded")     # chunks this run embedded (absent without an embedder, or when nothing was chunked)
 ```
 
 `ingest_sync()` mirrors `ingest()` for synchronous code, tables included.
