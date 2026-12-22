@@ -13,11 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#558](https://github.com/FalkorDB/GraphRAG-SDK/pull/558)) and encoding, when the
   fallback has them, instead of always using 384 tokens.
 
-## [1.8.1]
+## [1.9.0]
 
-This patch release restores the default GLiNER extractor on fresh installs
-with `torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
-document loading, and security.
+This release restores the default GLiNER extractor on fresh installs with
+`torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security. It is a minor release because the security
+hardening (#522) adds new public options (PDF, Markdown and MCP limits and
+`max_rows=`). 1.8.1 was never released.
 
 ### Fixed
 
