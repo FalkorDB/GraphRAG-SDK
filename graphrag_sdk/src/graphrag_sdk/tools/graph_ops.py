@@ -145,6 +145,17 @@ def _path_text(path: Any, max_chars: int) -> str:
     return to_jsonable(text, max_chars=max_chars)
 
 
+def _edge_value_text(value: Any, max_chars: int = 300) -> str:
+    """A relationship table's column value as text, ``""`` when there is
+    nothing to show. A list reads as its items, joined."""
+    if isinstance(value, list | tuple) and not _is_vector(value):
+        items = (_edge_value_text(v, max_chars) for v in value)
+        value = ", ".join(item for item in items if item)
+    if isinstance(value, str | int | float | bool):
+        return str(to_jsonable(value, max_chars=max_chars))
+    return ""
+
+
 def to_jsonable(value: Any, *, max_chars: int = MAX_CELL_CHARS) -> Any:
     """Convert a FalkorDB result value to JSON-safe data a model may read.
 
@@ -422,9 +433,9 @@ async def _walk_triples(
             if len(row) > 5 and isinstance(row[5], int):
                 seen_edges.append(row[5])
             values = "; ".join(
-                f"{k}: {to_jsonable(v, max_chars=300)}"
+                f"{k}: {text}"
                 for k, v in sorted(row[6] if len(row) > 6 and row[6] else [])
-                if isinstance(v, str | int | float | bool) and v != ""
+                if (text := _edge_value_text(v))
             )
             shown_fact = "; ".join(
                 p for p in (fact_body(str(fact or ""), str(rel_type)), values) if p
