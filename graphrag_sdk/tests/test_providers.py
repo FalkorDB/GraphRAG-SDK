@@ -319,7 +319,7 @@ class TestTransientEmbeddingError:
         length refusal: splitting the batch is what makes it pass."""
         from graphrag_sdk.core.providers._retry import is_transient_embedding_error
 
-        for count in ("401", "403"):
+        for count in ("401", "403", "401,000", "401 input", "403 total"):
             exc = Exception(
                 f"Error code: 400 - maximum context length is 8192 tokens, "
                 f"the input has {count} tokens"

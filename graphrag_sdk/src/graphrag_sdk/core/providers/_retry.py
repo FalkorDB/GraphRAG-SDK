@@ -303,7 +303,9 @@ _NON_TRANSIENT_STATUSES = frozenset({401, 403})
 #: and "401 tokens" are lengths, and a batch refused for its length can still
 #: be embedded by splitting it.
 _NON_TRANSIENT_STATUS_RE = re.compile(
-    r"(?<!\d)(?:401|403)(?!\d)(?!\s*(?:tokens?|characters?|chars?)\b)"
+    r"(?<!\d)(?:401|403)"
+    r"(?![\d,])"  # not a longer or grouped number: 4019, 401,000
+    r"(?!\s*(?:\w+\s+){0,2}(?:tokens?|characters?|chars?)\b)"  # not a count
 )
 #: Wording of a credential failure, whatever status the provider put on it.
 _NON_TRANSIENT_MARKERS = (
