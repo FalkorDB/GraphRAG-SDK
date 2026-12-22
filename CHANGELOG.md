@@ -7,19 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **Deleting or updating a document takes its text off a relationship another
-  document still supports**
-  ([#432](https://github.com/FalkorDB/GraphRAG-SDK/issues/432)). A `RELATES`
-  edge kept the `fact` and `description` of whichever document wrote it last,
-  so after that document was removed, retrieval still returned its text. Each
-  write is now recorded on the edge, cleanup restores the latest remaining
-  write's text (or the bare `(source, TYPE, target)` when only a table still
-  owns the edge), and the stale embedding is cleared so `finalize()` re-embeds
-  it. Edges last written before this version keep their text until written
-  again.
-
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs

@@ -303,6 +303,29 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
 
         assert await self._edge(people) == [["engineer", "d-partial", ["c0", "c1"], True]]
 
+    async def test_a_folded_description_only_write_keeps_its_chunks_fact(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        partial = _works_at("c1", "unused", "d-partial")
+        del partial.properties["fact"]
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO"), partial])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-partial", ["c1"], True]]
+
+    async def test_a_table_link_keeps_a_description_a_document_still_says(self, people):
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        link = _works_at("c3", "(Alice, WORKS_AT, Acme)", "unused")
+        del link.properties["description"]
+        await people.upsert_relationships([link])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [
+            ["(Alice, WORKS_AT, Acme)", "d-engineer", ["c1", "c3"], True]
+        ]
+
     async def test_rewriting_a_chunk_replaces_its_entry(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])

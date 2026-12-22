@@ -185,10 +185,11 @@ def _relates_said(said: str) -> tuple[str, str]:
     nothing.
 
     A write without a fact recorded the fact its chunk's earlier entry said,
-    else the one the edge kept, which its description now stands beside; a
-    replayed batch so records what the first run did. A write without a description recorded
-    the one its chunk's earlier entry said, or none: the description the
-    edge kept may be another document's, which this write does not support.
+    else the one an earlier write of the call or the edge left, which its
+    description now stands beside; folded or not, and replayed or not, the
+    write records the same. A write without a description recorded the one
+    its chunk's earlier entry said, or none: the description the edge kept
+    may be another document's, which this write does not support.
     """
     c, f, d, n = RELATES_SAID_KEYS
     read = (
@@ -206,7 +207,7 @@ def _relates_said(said: str) -> tuple[str, str]:
 
     new = {
         c: f"{said}.c",
-        f: f"[{each} | coalesce({said}.f[i], {earlier(f)}, said_old_f, '')]",
+        f: f"[{each} | coalesce({said}.f[i], {earlier(f)}, {said}.g[i], said_old_f, '')]",
         d: f"[{each} | coalesce({said}.d[i], {earlier(d)}, '')]",
         n: (
             f"[{each} | CASE WHEN {said}.d[i] IS NOT NULL THEN {said}.n[i] "
@@ -229,29 +230,34 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
     vouched for that text.
 
     A later write from the same first chunk replaces an earlier one, keeping
-    its description when it has none of its own. A write without a fact
-    records the fact an earlier write of the call left on the edge, or null
-    for ``_relates_said`` to fill in from the edge. A write without source
-    chunks, or with neither a fact nor a description, records nothing.
+    its fact and description when it has none of its own. A write without a
+    fact records null under ``f``, for ``_relates_said`` to fill in from its
+    chunk's stored entry first, then the fact an earlier write of the call
+    left (``g``), then the edge's. A write without source chunks, or with
+    neither a fact nor a description, records nothing.
     """
-    by_chunk: dict[str, tuple[Any, Any, int]] = {}
-    fact = None
+    by_chunk: dict[str, tuple[Any, Any, Any, int]] = {}
+    left = None
     for props in writes:
         chunks = props.get("source_chunk_ids") or []
-        fact = props.get("fact") if props.get("fact") is not None else fact
-        description = props.get("description")
-        if not chunks or (props.get("fact") is None and description is None):
+        fact, description = props.get("fact"), props.get("description")
+        inferred = left
+        left = fact if fact is not None else left
+        if not chunks or (fact is None and description is None):
             continue
         count = props.get(DESCRIPTION_COUNT_KEY) or 0
         earlier = by_chunk.pop(chunks[0], None)
+        if fact is None and earlier is not None:
+            fact, inferred = earlier[0], earlier[1]
         if description is None and earlier is not None:
-            description, count = earlier[1], earlier[2]
-        by_chunk[chunks[0]] = (fact, description, count)
+            description, count = earlier[2], earlier[3]
+        by_chunk[chunks[0]] = (fact, inferred, description, count)
     return {
         "c": list(by_chunk),
         "f": [v[0] for v in by_chunk.values()],
-        "d": [v[1] for v in by_chunk.values()],
-        "n": [v[2] for v in by_chunk.values()],
+        "g": [v[1] for v in by_chunk.values()],
+        "d": [v[2] for v in by_chunk.values()],
+        "n": [v[3] for v in by_chunk.values()],
     }
 
 
@@ -2583,16 +2589,19 @@ class GraphStore:
     ) -> None:
         """Take the removed chunks' entries off the surviving RELATES edges'
         records of what each document said (``RELATES_SAID_KEYS``), and
-        rebuild a ``fact`` no entry left says.
+        rebuild the text no entry left says.
 
         The edge's text is the last write's, so once that write's document is
-        gone it is replaced by the latest remaining entry's fact and
-        description. With no entry left (the rest of its support is a
-        relationship table, or documents an earlier version wrote) it becomes
-        the bare ``(source, TYPE, target)``, the form a table writes. A fact
-        and description a remaining entry still says together stay, embedding
-        and all; a rebuilt edge loses its
-        embedding, so finalize() embeds the new fact.
+        gone a fact no remaining entry says is replaced by the latest
+        remaining entry's fact; with no entry left (the rest of its support is
+        a relationship table, or documents an earlier version wrote) it
+        becomes the bare ``(source, TYPE, target)``, the form a table writes.
+        A description no remaining entry says is replaced, with its piece
+        count, by the latest remaining one said beside the edge's fact, else
+        the latest remaining one at all, else none; entries without one (a
+        node table's link) never displace one. A fact still said stays,
+        embedding and all; a rebuilt fact loses its embedding, so finalize()
+        embeds it.
         """
         c, f, d, n = RELATES_SAID_KEYS
         await self._conn.query(
@@ -2608,24 +2617,31 @@ class GraphStore:
             "WITH a, b, r, [i IN kept | sc[i]] AS ids, [i IN kept | sf[i]] AS facts, "
             "[i IN kept | sd[i]] AS ds, [i IN kept | coalesce(sn[i], 0)] AS ns "
             "WITH a, b, r, ids, facts, ds, ns, "
-            "NOT any(i IN range(0, size(facts) - 1) WHERE facts[i] = coalesce(r.fact, '') "
-            "AND ds[i] = coalesce(r.description, '')) AS stale "
-            "WITH r, ids, facts, ds, ns, stale, "
-            "CASE WHEN size(facts) > 0 THEN facts[size(facts) - 1] "
+            "NOT coalesce(r.fact, '') IN facts AS fact_stale, "
+            "coalesce(r.description, '') <> '' AND NOT r.description IN ds AS d_stale "
+            "WITH r, ids, facts, ds, ns, fact_stale, d_stale, "
+            "CASE WHEN NOT fact_stale THEN r.fact "
+            "WHEN size(facts) > 0 THEN facts[size(facts) - 1] "
             "ELSE '(' + coalesce(r.src_name, a.name, a.id) + ', ' + "
             "coalesce(r.rel_type, '') + ', ' + coalesce(r.tgt_name, b.name, b.id) + ')' "
-            "END AS rebuilt, "
-            "CASE WHEN size(ds) > 0 THEN ds[size(ds) - 1] ELSE '' END AS rebuilt_d, "
-            "CASE WHEN size(ns) > 0 AND ns[size(ns) - 1] > 0 "
-            "THEN ns[size(ns) - 1] ELSE null END AS rebuilt_n "
+            "END AS new_f, "
+            "[i IN range(0, size(ds) - 1) WHERE ds[i] <> ''] AS described "
+            "WITH r, ids, facts, ds, ns, fact_stale, d_stale, new_f, described, "
+            "[i IN described WHERE facts[i] = new_f] AS beside "
+            "WITH r, ids, facts, ds, ns, fact_stale, d_stale, new_f, "
+            "CASE WHEN size(beside) > 0 THEN beside[size(beside) - 1] "
+            "WHEN size(described) > 0 THEN described[size(described) - 1] "
+            "ELSE -1 END AS pick "
             f"SET r.{c} = ids, r.{f} = facts, r.{d} = ds, r.{n} = ns, "
-            "r.embedding = CASE WHEN stale AND coalesce(r.fact, '') <> rebuilt "
+            "r.embedding = CASE WHEN fact_stale AND coalesce(r.fact, '') <> new_f "
             "THEN null ELSE r.embedding END, "
-            "r.fact = CASE WHEN stale THEN rebuilt ELSE r.fact END, "
-            "r.description = CASE WHEN stale THEN rebuilt_d ELSE r.description END, "
-            f"r.{DESCRIPTION_COUNT_KEY} = CASE WHEN stale THEN rebuilt_n "
-            f"ELSE r.{DESCRIPTION_COUNT_KEY} END, "
-            "r.descriptions = CASE WHEN stale THEN null ELSE r.descriptions END",
+            "r.fact = new_f, "
+            "r.description = CASE WHEN NOT d_stale THEN r.description "
+            "WHEN pick < 0 THEN '' ELSE ds[pick] END, "
+            f"r.{DESCRIPTION_COUNT_KEY} = CASE WHEN NOT d_stale "
+            f"THEN r.{DESCRIPTION_COUNT_KEY} "
+            "WHEN pick < 0 OR ns[pick] = 0 THEN null ELSE ns[pick] END, "
+            "r.descriptions = CASE WHEN d_stale THEN null ELSE r.descriptions END",
             {"ids": candidate_ids, "old_chunks": old_chunk_ids},
         )
 
