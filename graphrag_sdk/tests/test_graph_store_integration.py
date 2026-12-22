@@ -326,6 +326,14 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
             ["(Alice, WORKS_AT, Acme)", "d-engineer", ["c1", "c3"], True]
         ]
 
+    async def test_an_empty_description_the_removed_writer_said_goes(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
     async def test_rewriting_a_chunk_replaces_its_entry(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])

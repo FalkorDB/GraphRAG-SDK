@@ -2618,7 +2618,7 @@ class GraphStore:
             "[i IN kept | sd[i]] AS ds, [i IN kept | coalesce(sn[i], 0)] AS ns "
             "WITH a, b, r, ids, facts, ds, ns, "
             "NOT coalesce(r.fact, '') IN facts AS fact_stale, "
-            "coalesce(r.description, '') <> '' AND NOT r.description IN ds AS d_stale "
+            "NOT coalesce(r.description, '') IN ds AS d_stale "
             "WITH r, ids, facts, ds, ns, fact_stale, d_stale, "
             "CASE WHEN NOT fact_stale THEN r.fact "
             "WHEN size(facts) > 0 THEN facts[size(facts) - 1] "
