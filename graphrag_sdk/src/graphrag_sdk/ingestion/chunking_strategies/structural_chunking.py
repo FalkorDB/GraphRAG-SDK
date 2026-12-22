@@ -60,7 +60,10 @@ class StructuralChunking(ChunkingStrategy):
                 )
             self.fallback_chunker = fallback_chunker
             self.max_tokens = getattr(fallback_chunker, "max_tokens", None) or 384
-            self.encoding_name = getattr(fallback_chunker, "encoding_name", None) or "cl100k_base"
+            encoding = getattr(fallback_chunker, "encoding_name", None)
+            self.encoding_name = (
+                encoding if encoding in tiktoken.list_encoding_names() else "cl100k_base"
+            )
         else:
             self.max_tokens = max_tokens if max_tokens is not StructuralChunking._UNSET else 384
             self.encoding_name = (

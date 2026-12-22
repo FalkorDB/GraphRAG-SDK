@@ -544,14 +544,14 @@ class TestStructuralChunking:
             ],
         )
         fallback = SentenceTokenCapChunking(
-            max_tokens=2, overlap_sentences=0, encoding_name="o200k_base"
+            max_tokens=2, overlap_sentences=0, encoding_name="p50k_base"
         )
         chunker = StructuralChunking(fallback_chunker=fallback)
         result = await chunker.chunk_document(doc, ctx)
 
         assert [c.text for c in result.chunks] == ["Hello.", "World."]
         assert all(c.metadata["token_count"] <= 2 for c in result.chunks)
-        assert chunker.encoding_name == "o200k_base"
+        assert chunker.encoding_name == "p50k_base"
 
     def test_fallback_without_a_token_cap_keeps_the_defaults(self):
         from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
@@ -561,6 +561,16 @@ class TestStructuralChunking:
 
         chunker = StructuralChunking(fallback_chunker=FixedSizeChunking(chunk_size=200))
         assert (chunker.max_tokens, chunker.encoding_name) == (384, "cl100k_base")
+
+    def test_fallback_encoding_unknown_to_tiktoken_is_not_used(self):
+        from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+
+        fallback = FixedSizeChunking(chunk_size=200)
+        fallback.encoding_name = "utf-8"
+        assert StructuralChunking(fallback_chunker=fallback).encoding_name == "cl100k_base"
 
     async def test_no_elements_fallback(self, ctx):
         from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
