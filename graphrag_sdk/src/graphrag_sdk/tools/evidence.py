@@ -76,8 +76,8 @@ _OPENERS = frozenset(
 #: A list bullet, numbered item, quote or heading prefix on a line.
 _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+")
 #: A year-first date (``2024-01-02``, ``2024/01/02``, ``2024.01.02``), kept whole so that its
-#: month and day cannot trade places.
-_DATE_RE = re.compile(r"(?<!\d)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\d)")
+#: month and day cannot trade places. ``2024.1.2.3`` is not one.
+_DATE_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\.?\d)")
 #: Marks a negative figure once :func:`_mark_signs` has told signs from hyphens.
 _MINUS = "\u2212"
 #: A minus sign, as a character or a word, before a figure. A hyphen inside a
