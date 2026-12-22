@@ -145,6 +145,9 @@ def _encode_cell(value: Any) -> bytes:
     Containers are walked with an explicit stack, so a deeply nested cell
     cannot exhaust the interpreter's recursion limit.
     """
+    if type(value) not in _CONTAINER_TAGS:
+        # Most cells are scalars: skip the container walk's setup.
+        return _encode_scalar(value)
     root: list[bytes] = []
     # Each open container: its tag, the items still to encode, the encodings
     # gathered so far, and its id for cycle detection.
@@ -178,11 +181,21 @@ def _encode_cell(value: Any) -> bytes:
     return root[0]
 
 
-def _feed_record(digest: hashlib._Hash, columns: list[str], record: dict[str, Any]) -> None:
-    """Fold one record into a digest, reading columns in declared order."""
+def _encode_columns(columns: list[str]) -> list[tuple[str, bytes]]:
+    """Pair each column with its encoded name, once per batch rather than per row."""
+    return [(column, _encode_cell(column)) for column in columns]
+
+
+def _feed_record(
+    digest: hashlib._Hash, columns: list[tuple[str, bytes]], record: dict[str, Any]
+) -> None:
+    """Fold one record into a digest, reading columns in declared order.
+
+    ``columns`` comes from :func:`_encode_columns`.
+    """
     cells = b"".join(
-        _encode_cell(column) + (_encode_cell(record[column]) if column in record else _MISSING)
-        for column in columns
+        name + (_encode_cell(record[column]) if column in record else _MISSING)
+        for column, name in columns
     )
     digest.update(_frame(b"W", cells))
 
@@ -196,8 +209,9 @@ def records_content_hash(batch: RecordBatch, mapping: RecordMapping) -> str:
     than duplicating the algorithm.
     """
     digest = _new_record_digest(mapping, batch.columns)
+    columns = _encode_columns(batch.columns)
     for record in batch:
-        _feed_record(digest, batch.columns, record)
+        _feed_record(digest, columns, record)
     return digest.hexdigest()
 
 
@@ -1165,8 +1179,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         as unchanged would skip an update that was needed.
         """
         digest = _new_record_digest(mapping, batch.columns)
+        columns = _encode_columns(batch.columns)
         for record in batch:
-            _feed_record(digest, batch.columns, record)
+            _feed_record(digest, columns, record)
         result.content_hash = digest.hexdigest()
 
         chunks: list[TextChunk] = []
