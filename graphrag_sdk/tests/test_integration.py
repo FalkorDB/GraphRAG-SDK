@@ -1748,6 +1748,49 @@ class TestIngestOfChangedDocument:
         record = await rag._graph_store.get_document_record("memo")
         assert record.content_hash == content_hash(v2)
 
+    async def test_structural_replacement_deleted_while_waiting_keeps_its_elements(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+        from graphrag_sdk.ingestion.ingestion_planner import IngestionPlan
+
+        class Structural:
+            async def plan(self, text, *, source=None, ctx=None):
+                return IngestionPlan(chunker="structural")
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        original_update = rag._update
+        elements: list[object] = []
+        original_chunk = StructuralChunking.chunk_document
+
+        async def deleted_first(*args, **kwargs):
+            await rag.delete_document("memo")
+            return await original_update(*args, **kwargs)
+
+        async def spy(self_chunker, document, ctx):
+            elements.append(document.elements)
+            return await original_chunk(self_chunker, document, ctx)
+
+        monkeypatch.setattr(rag, "_update", deleted_first)
+        monkeypatch.setattr(StructuralChunking, "chunk_document", spy)
+
+        result = await rag.ingest(
+            text="# Move\n\nAcme Corp moved to Berlin.\n\n# Later\n\n- one\n- two\n- three\n",
+            document_id="memo",
+            planner=Structural(),
+        )
+
+        assert result.metadata["plan"]["plan"]["chunker"] == "structural"
+        assert elements and elements[0], "the structural chunker lost the parsed elements"
+
     async def test_document_without_a_hash_is_replaced_not_appended(
         self, real_falkordb_rag_factory, scripted_llm
     ):

@@ -3537,6 +3537,7 @@ class GraphRAG:
         ctx: Context | None = None,
         _skip_post: bool = False,
         _defer_replacement: bool = False,
+        _loaded_document: DocumentOutput | None = None,
     ) -> IngestionResult | _DeferredReplacement:
         """Ingest a single source document.
 
@@ -3549,6 +3550,9 @@ class GraphRAG:
             _defer_replacement: Internal flag — when True, a document that
                 must be replaced is returned as a :class:`_DeferredReplacement`
                 for the caller to run once no other ingest is writing.
+            _loaded_document: Internal — the source as :meth:`update` already
+                loaded it (with any Markdown elements a structural plan
+                parsed), written as is rather than loaded again.
         """
         if ctx is None:
             ctx = Context()
@@ -3609,7 +3613,7 @@ class GraphRAG:
         # strategies the caller did not pass explicitly. Explicit overrides
         # always win; planner errors fall back to the per-strategy defaults
         # below (build via `or ...`), so behavior is never silently lost.
-        preloaded_document: DocumentOutput | None = None
+        preloaded_document = _loaded_document
         plan_report: dict[str, Any] | None = None
         needs_plan = auto and (chunker is None or extractor is None or resolver is None)
         unchanged = False
@@ -4836,6 +4840,7 @@ class GraphRAG:
                     extractor=extractor,
                     resolver=resolver,
                     ctx=ctx,
+                    _loaded_document=loaded_document,
                 )
                 assert not isinstance(ingest_result, _DeferredReplacement)
                 return UpdateResult(
