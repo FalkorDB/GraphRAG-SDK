@@ -2104,3 +2104,36 @@ class TestFirstTableWriteAndAReplacement:
         assert seen_by_updates == [0], "the replacement must wait for the table write"
         rows = await _rows(rag, "MATCH (o:Organization {name: 'Acme Corp'}) RETURN count(o)")
         assert rows == [[1]]
+
+    async def test_table_ingest_that_waited_for_an_update_resyncs(
+        self, real_falkordb_rag_factory, scripted_llm, orgs_csv, monkeypatch
+    ):
+        # The ingest finds no document and waits while an update writes the
+        # table; it must then re-sync rather than write the table a second time.
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        rag = real_falkordb_rag_factory(
+            llm=scripted_llm(), resolver=None, ontology=_ontology(ORGS)
+        )
+        writing = asyncio.Event()
+        runs = 0
+        original_run = StructuredIngestionPipeline.run
+
+        async def slow_run(self_pipeline, *args, **kwargs):
+            nonlocal runs
+            runs += 1
+            writing.set()
+            await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(orgs_csv)
+
+        await asyncio.gather(rag.update(orgs_csv, if_missing="ingest"), late_ingest())
+
+        assert runs == 1, "the waiting ingest must not write the table again"
+        rows = await _rows(rag, "MATCH (o:Organization {name: 'Acme Corp'}) RETURN count(o)")
+        assert rows == [[1]]

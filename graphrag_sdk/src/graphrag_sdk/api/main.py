@@ -2268,7 +2268,10 @@ class GraphRAG:
         document without a content hash (written by an SDK before 1.1.0,
         or by a run that reported incomplete writes) is replaced the same
         way, since its content cannot be compared. A batch runs its
-        replacements after its other sources, one at a time.
+        replacements after its other sources, one at a time. Unlike a direct
+        ``update()``, a chunk that fails extraction does not raise: as for
+        any ingest, the document is stored without a hash and the next
+        ingest repairs it.
 
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
@@ -3201,14 +3204,26 @@ class GraphRAG:
                 # pointing at the previous — possibly deleted — export.
                 await self._graph_store.set_document_path(resolved_id, source)
             return resynced
-        return await self._write_structured_source(
+        written = await self._write_structured_source(
             source,
             mapping,
             document_id=resolved_id,
             record_loader=record_loader,
             strict=strict,
             ctx=ctx,
+            _only_if_absent=True,
         )
+        if written is None:
+            # Written by an update while this waited for the lock: re-sync it.
+            return await self._ingest_structured(
+                source,
+                mapping,
+                document_id=document_id,
+                record_loader=record_loader,
+                strict=strict,
+                ctx=ctx,
+            )
+        return written
 
     async def _write_structured_source(
         self,
@@ -3219,8 +3234,12 @@ class GraphRAG:
         record_loader: RecordLoaderStrategy | None = None,
         strict: bool = False,
         ctx: Context | None = None,
-    ) -> StructuredIngestionResult:
+        _only_if_absent: bool = False,
+    ) -> StructuredIngestionResult | None:
         """Ingest a structured source through the deterministic write path.
+
+        With ``_only_if_absent``, returns None without writing when the
+        document exists once the write lock is held.
 
         Registers the mapping's ontology first. That is what makes the source
         queryable: the ontology store is what retrieval reads, so declaring that
@@ -3252,6 +3271,9 @@ class GraphRAG:
         # with each link's target as a reference node, which is also where the
         # source's signature is stamped on.
         async with self._write_lock().shared():
+            if _only_if_absent and document_id is not None:
+                if await self._graph_store.get_document_record(document_id) is not None:
+                    return None
             result = await pipeline.run(
                 source,
                 record_mapping_for(mapping),
@@ -3530,6 +3552,8 @@ class GraphRAG:
         """
         if ctx is None:
             ctx = Context()
+        # A retry re-plans from what the caller passed, not what a plan chose.
+        caller_strategies = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
 
         # Auto-detect loader from file extension. Shared with update()'s
         # Phase 1 via _default_loader_for so the rule lives in one place.
@@ -3680,6 +3704,9 @@ class GraphRAG:
                     resolver=resolver,
                     ctx=ctx,
                     loaded_document=preloaded_document,
+                    # Deleted while this waited for the lock: write it afresh.
+                    if_missing="ingest",
+                    require_complete_extraction=False,
                 )
             if plan_report is not None:
                 replaced.metadata["plan"] = plan_report
@@ -3721,9 +3748,7 @@ class GraphRAG:
                 text=text,
                 document_id=resolved_id,
                 loader=loader,
-                chunker=chunker,
-                extractor=extractor,
-                resolver=resolver,
+                **caller_strategies,
                 auto=auto,
                 planner=planner,
                 ctx=ctx,
@@ -4650,12 +4675,16 @@ class GraphRAG:
         strict_mapping: bool = False,
         ctx: Context | None = None,
         loaded_document: DocumentOutput | None = None,
+        require_complete_extraction: bool = True,
     ) -> UpdateResult:
         """:meth:`update`, optionally given the document already loaded.
 
         ``loaded_document`` is what ``ingest()`` loaded (and, for a structural
         plan, parsed) before it found the content changed and routed the
         document here, so it is not loaded a second time.
+        ``require_complete_extraction=False`` keeps ingest's contract for that
+        route: a chunk that fails extraction is left out and the document is
+        stored without a hash, so the next ingest repairs it.
         """
         preloaded_document = loaded_document
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
@@ -4787,6 +4816,7 @@ class GraphRAG:
                         strict=strict_mapping,
                         ctx=ctx,
                     )
+                    assert structured is not None
                     return UpdateResult(
                         document_info=DocumentInfo(
                             uid=resolved_id, path=doc_path, metadata=loaded_metadata
@@ -4959,7 +4989,7 @@ class GraphRAG:
             vector_store=self._vector_store,
             ontology=self._global_ontology,
             # The cutover deletes the old chunks and their facts.
-            require_complete_extraction=True,
+            require_complete_extraction=require_complete_extraction,
         )
 
         try:

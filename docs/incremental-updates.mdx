@@ -47,7 +47,7 @@ The pipeline stores a SHA-256 `content_hash` on the Document. Re-ingesting or up
 
 The hash is written last, and only when every write was reported in full. A failed extraction, an edge the graph store dropped after a transient error, or a chunk left without an embedding withholds it, and `metadata["incomplete_writes"]` lists the shortfalls. The next `ingest()` or `update()` of that content then runs again and repairs the document instead of skipping it.
 
-Chunk ids are derived from the document id, the chunk's position and its text, so re-ingesting the same file writes onto the same chunk nodes. Inserting a paragraph re-ids every later chunk; only byte-identical files are a no-op. Changed content under an existing id goes through `update()` even when you call `ingest()`, so the old version's chunks never stay beside the new ones.
+Chunk ids are derived from the document id, the chunk's position and its text, so re-ingesting the same file writes onto the same chunk nodes. Inserting a paragraph re-ids every later chunk; only byte-identical files are a no-op. Changed content under an existing id goes through `update()` even when you call `ingest()`, so the old version's chunks never stay beside the new ones. It keeps `ingest()`'s handling of a failed extraction: the document is written without a hash rather than raising `ExtractionError` as a direct `update()` does.
 
 ---
 
@@ -316,7 +316,7 @@ So an update doing orphan cleanup will always see at least one incident edge. Ra
 
 Concurrent updates to the **same** `document_id` are not supported: serialize them yourself.
 
-Within one `GraphRAG` instance, an `update()`, an `ingest()` that replaces changed content, and an ingest's crash recovery wait for that instance's running ingests (documents and tables) to finish writing, and new ingests wait while they run, so their orphan cleanup cannot delete an entity another ingest has written but not yet linked. An ingest that waited re-checks the stored document before writing, so it replaces a version an update wrote meanwhile instead of appending beside it. Separate processes or instances writing the same graph are not coordinated.
+Within one `GraphRAG` instance, an `update()`, an `ingest()` that replaces changed content, and an ingest's crash recovery wait for that instance's running ingests (documents and tables) to finish writing, and new ingests wait while they run, so their orphan cleanup cannot delete an entity another ingest has written but not yet linked. An ingest that waited re-checks the stored document before writing (documents and tables), so it replaces or re-syncs a version an update wrote meanwhile instead of writing beside it, and writes afresh a document deleted meanwhile. Separate processes or instances writing the same graph are not coordinated.
 
 ---
 

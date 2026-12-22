@@ -1670,6 +1670,84 @@ class TestIngestOfChangedDocument:
         record = await rag._graph_store.get_document_record("doc")
         assert record.content_hash == content_hash(v1)
 
+    async def test_auto_ingest_that_waited_for_an_update_keeps_its_plan(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.ingestion_planner import HeuristicIngestionPlanner
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v1")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            if kwargs.get("text") == v2:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(
+                text=v1, document_id="doc", auto=True, planner=HeuristicIngestionPlanner()
+            )
+
+        _, result = await asyncio.gather(
+            rag.update(text=v2, document_id="doc", if_missing="ingest"), late_ingest()
+        )
+
+        assert await _document_chunk_texts(rag, "doc") == [v1]
+        assert result.metadata["plan"]["plan"] is not None
+
+    async def test_changed_text_with_a_failed_chunk_is_written_without_a_hash(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        # ingest() writes what it could extract; routing a changed document
+        # through update() must not turn a failed chunk into an error.
+        llm = scripted_llm([("Acme Corp", "Organization", "v1")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v2 = "Acme Corp moved to Berlin."
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+
+        await rag.ingest(text=v2, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash is None
+
+    async def test_changed_text_deleted_while_waiting_is_written(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v2 = "Acme Corp moved to Berlin."
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        original_update = rag._update
+
+        async def deleted_first(*args, **kwargs):
+            await rag.delete_document("memo")
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(rag, "_update", deleted_first)
+
+        await rag.ingest(text=v2, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v2)
+
     async def test_document_without_a_hash_is_replaced_not_appended(
         self, real_falkordb_rag_factory, scripted_llm
     ):
