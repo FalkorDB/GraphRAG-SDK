@@ -24,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was raised from ("check that FalkorDB is running"), not "retry once"; one
   raised from the server's own reply is still a rejected query.
 
-## [1.8.1]
+## [1.9.0]
 
-This patch release restores the default GLiNER extractor on fresh installs
-with `torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
-document loading, and security.
+This release restores the default GLiNER extractor on fresh installs with
+`torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security. It is a minor release because the security
+hardening (#522) adds new public options (PDF, Markdown and MCP limits and
+`max_rows=`). 1.8.1 was never released.
 
 ### Fixed
 
