@@ -119,15 +119,15 @@ def _encode_scalar(value: Any, nested: bool = False) -> bytes:
         return _frame(b"A", bytes(value))
     # Dates, decimals, subclasses of built-ins (a namedtuple, an OrderedDict)
     # and loader-specific types: the qualified type keeps "2024-01-02" the date
-    # apart from "2024-01-02" the text. A cell reaches the graph through str(),
-    # and a container renders its items through repr(), so a nested value keeps
-    # both; a top-level one keeps only str(), as a default repr() carries a
-    # per-instance address. Each is normalised to an exact str, since a
-    # subclass's __str__ may return itself.
+    # apart from "2024-01-02" the text. A cell reaches the graph through str()
+    # and the chunk text through format(); a container renders its items through
+    # repr(). So a top-level value keeps str() and format(), skipping a default
+    # repr() that carries a per-instance address, and a nested value keeps str()
+    # and repr(). Each is normalised to an exact str, since a subclass's
+    # __str__ may return itself.
     name = f"{kind.__module__}.{kind.__qualname__}"
     texts = [name, str.__str__(str(value))]
-    if nested:
-        texts.append(str.__str__(repr(value)))
+    texts.append(str.__str__(repr(value) if nested else format(value, "")))
     return _frame(b"O", b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts))
 
 
