@@ -304,7 +304,7 @@ _NON_TRANSIENT_STATUSES = frozenset({401, 403})
 #: be embedded by splitting it.
 _NON_TRANSIENT_STATUS_RE = re.compile(
     r"(?<!\d)(?:401|403)"
-    r"(?![\d,])"  # not a longer or grouped number: 4019, 401,000
+    r"(?!\d)(?!,\d)"  # not a longer or grouped number: 4019, 401,000
     r"(?!\s*(?:\w+\s+){0,2}(?:tokens?|characters?|chars?)\b)"  # not a count
 )
 #: Wording of a credential failure, whatever status the provider put on it.
@@ -329,10 +329,14 @@ def is_transient_embedding_error(exc: Exception) -> bool:
     happens to carry a status number or a credential word is not mistaken
     for one of these.
     """
-    if _status_code(exc) in _NON_TRANSIENT_STATUSES:
+    status = _status_code(exc)
+    if status in _NON_TRANSIENT_STATUSES:
         return False
     msg = str(exc).lower()
-    if _NON_TRANSIENT_STATUS_RE.search(msg):
+    # A number in the message is read as a status only when the exception
+    # carries none: with one, that status decides, and the message is read
+    # for credential wording alone.
+    if status is None and _NON_TRANSIENT_STATUS_RE.search(msg):
         return False
     return not any(marker in msg for marker in _NON_TRANSIENT_MARKERS)
 

@@ -341,6 +341,29 @@ class TestTransientEmbeddingError:
 
         assert is_transient_embedding_error(_BadRequest("Incorrect API key provided")) is False
 
+    def test_a_status_before_a_comma_is_still_a_status(self):
+        """``403, access denied`` is a status with punctuation, not a count."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception("403, access denied")) is False
+        # A grouped count is still a count.
+        assert is_transient_embedding_error(Exception("the input has 403,000 tokens")) is True
+
+    def test_a_carried_status_decides_and_the_message_is_only_read_for_wording(self):
+        """A 400 that happens to name a status number in its text stays a 400:
+        the batch is split, not raised."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _BadRequest(Exception):
+            status_code = 400
+
+        length_refusal = _BadRequest(
+            "maximum context length 8192, the input has 403 total input embedding tokens"
+        )
+        assert is_transient_embedding_error(length_refusal) is True
+        # The credential wording still counts whatever the status.
+        assert is_transient_embedding_error(_BadRequest("authentication failed")) is False
+
     @pytest.mark.parametrize(
         "message",
         [
