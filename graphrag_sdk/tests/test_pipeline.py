@@ -1393,6 +1393,34 @@ class TestContentHashRequiresCompleteWrites:
         mock_graph_store.get_document_record.assert_awaited_once()
         mock_graph_store.clear_content_hash.assert_not_awaited()
 
+    async def test_changed_text_with_no_chunks_keeps_the_stored_hash(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """Text that chunks to nothing writes nothing, so the stored Document
+        still describes what the graph holds. Retiring its hash would mark a
+        complete document incomplete."""
+        from graphrag_sdk.core.models import DocumentRecord
+
+        mock_graph_store.get_document_record = AsyncMock(
+            return_value=DocumentRecord(path="r.txt", content_hash="hash-of-older-text")
+        )
+        pipeline = IngestionPipeline(
+            loader=StubLoader(" . "),  # StubChunker splits on "." and drops blanks
+            chunker=StubChunker(),
+            extractor=StubExtractor(),
+            resolver=StubResolver(),
+            graph_store=mock_graph_store,
+            vector_store=mock_vector_store,
+            ontology=Ontology(),
+        )
+
+        result = await pipeline.run("r.txt", ctx)
+
+        assert result.chunks_indexed == 0
+        mock_graph_store.clear_content_hash.assert_not_awaited()
+        mock_graph_store.upsert_nodes.assert_not_awaited()
+        mock_graph_store.upsert_relationships.assert_not_awaited()
+
     async def test_short_mention_count_is_not_reported_as_created(
         self, ctx, mock_graph_store, mock_vector_store
     ):

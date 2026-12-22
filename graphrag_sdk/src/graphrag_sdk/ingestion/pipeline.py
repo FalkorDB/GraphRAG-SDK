@@ -388,6 +388,9 @@ class IngestionPipeline(LexicalGraphWriter):
             chunks = await self.chunker.chunk_document(document, ctx)
 
             if not chunks.chunks:
+                # Nothing is written, so a stored Document keeps its
+                # content_hash: the graph still holds that text, whole. The
+                # hash is retired below only when this run is about to write.
                 ctx.log("No chunks produced, pipeline complete")
                 return IngestionResult(document_info=document.document_info)
 
