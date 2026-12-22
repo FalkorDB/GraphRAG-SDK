@@ -297,6 +297,59 @@ class TestSummarizeException:
         assert s.endswith("...")
 
 
+class TestTransientEmbeddingError:
+    """A token count is not an HTTP status: a batch refused for its length still splits."""
+
+    def test_a_context_length_error_is_transient(self):
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        exc = Exception(
+            "Error code: 400 - maximum context length is 8192 tokens, "
+            "the input has 14019 tokens"
+        )
+        assert is_transient_embedding_error(exc) is True
+
+    def test_a_token_count_containing_403_is_not_a_forbidden_status(self):
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception("the input has 4032 tokens")) is True
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Error code: 401 - Incorrect API key provided",
+            "Error code: 403 - permission denied",
+            "Invalid API key",
+            "unauthorized",
+        ],
+    )
+    def test_a_credential_error_is_not_transient(self, message):
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception(message)) is False
+
+    def test_a_batch_refused_for_its_length_is_embedded_by_splitting_it(self):
+        from graphrag_sdk.core.providers._retry import binary_split_retry_sync
+
+        calls: list[list[str]] = []
+
+        def embed(texts: list[str], **kwargs: Any) -> list[list[float]]:
+            calls.append(list(texts))
+            if len(texts) > 1:
+                raise Exception(
+                    "Error code: 400 - maximum context length is 8192 tokens, "
+                    "the input has 14019 tokens"
+                )
+            return [[float(len(text))] for text in texts]
+
+        assert binary_split_retry_sync(embed, ["a", "bb", "ccc"]) == [
+            [1.0],
+            [2.0],
+            [3.0],
+        ]
+        assert calls[0] == ["a", "bb", "ccc"]
+
+
 class TestLLMBatchItem:
     def test_ok_with_response(self):
         item = LLMBatchItem(index=0, response=LLMResponse(content="hi"))

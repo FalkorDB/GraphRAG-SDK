@@ -7,6 +7,7 @@ import builtins
 import email.utils
 import logging
 import math
+import re
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -296,6 +297,20 @@ def _provider_connection_errors() -> tuple[type[BaseException], ...]:
     return tuple(found)
 
 
+#: A status that fails the same way on every retry, matched as a whole number:
+#: a token count such as "14019 tokens" is not a 401, and a batch the provider
+#: refused for its length can still be embedded by splitting it.
+_NON_TRANSIENT_STATUS_RE = re.compile(r"(?<!\d)(?:401|403)(?!\d)")
+#: Wording of a credential failure, whatever status the provider put on it.
+_NON_TRANSIENT_MARKERS = (
+    "invalid api key",
+    "authentication",
+    "unauthorized",
+    "permission denied",
+    "invalid_api_key",
+)
+
+
 def is_transient_embedding_error(exc: Exception) -> bool:
     """Return True if the embedding error is transient (worth retrying via split).
 
@@ -304,16 +319,9 @@ def is_transient_embedding_error(exc: Exception) -> bool:
     single texts.
     """
     msg = str(exc).lower()
-    non_transient = (
-        "401",
-        "403",
-        "invalid api key",
-        "authentication",
-        "unauthorized",
-        "permission denied",
-        "invalid_api_key",
-    )
-    return not any(marker in msg for marker in non_transient)
+    if _NON_TRANSIENT_STATUS_RE.search(msg):
+        return False
+    return not any(marker in msg for marker in _NON_TRANSIENT_MARKERS)
 
 
 def binary_split_retry_sync(
