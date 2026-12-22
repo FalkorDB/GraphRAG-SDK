@@ -1590,6 +1590,8 @@ _UNUSABLE_STEP1_REPLIES = {
     "object_without_entities": '{"names": ["Alice"]}',
     "entities_not_array": '{"entities": "Alice"}',
     "entities_null": '{"entities": null}',
+    "array_of_strings": '["Alice", "Acme Corp"]',
+    "prose_with_json": 'Entities: [{"name": "Alice"',
 }
 
 
@@ -1613,8 +1615,15 @@ class TestUnusableStep1ReplyIsAFailedChunk:
 
     @pytest.mark.parametrize(
         "reply",
-        ["[]", '{"entities": []}', "```json\n[]\n```", '[{"name": "he", "type": "Person"}]'],
-        ids=["array", "object", "fenced", "only_invalid_names"],
+        [
+            "[]",
+            '{"entities": []}',
+            "```json\n[]\n```",
+            '[{"name": "he", "type": "Person"}]',
+            "",
+            "There are no entities in this text.",
+        ],
+        ids=["array", "object", "fenced", "only_invalid_names", "empty", "prose"],
     )
     async def test_valid_reply_without_entities_is_not_a_failure(self, ctx, reply):
         strategy = GraphExtraction(

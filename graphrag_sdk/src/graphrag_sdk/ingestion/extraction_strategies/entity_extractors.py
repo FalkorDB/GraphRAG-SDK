@@ -444,6 +444,7 @@ NER_PROMPT = (
     "  - confidence: a float 0-1 indicating how confident you are\n"
     "  - start: the character offset where the entity starts in the text\n"
     "  - end: the character offset where the entity ends in the text\n\n"
+    "If the text contains no such entities, return an empty array: []\n\n"
     "Return ONLY a JSON array of objects:\n"
     '[{{"name": "<entity_name>", "type": "<entity_type>", '
     '"description": "<brief description>", "confidence": 0.95, '
@@ -1000,15 +1001,21 @@ class LLMExtractor(EntityExtractor):
         """The NER reply as its list of entity records.
 
         The prompt asks for a JSON array; an object holding it under
-        ``entities`` is accepted too. Raises ``ValueError`` for anything
-        else: malformed, cut off at the output limit (a cut-off array does
-        not parse), another JSON type, or an object without an ``entities``
-        array. Such a reply is lost; it does not mean the chunk has no
-        entities.
+        ``entities`` is accepted too. An empty reply, or prose with no JSON
+        in it ("There are no entities in this text."), is read as no
+        entities: a chunk without entities answers that way on every retry.
+        Raises ``ValueError`` for anything else: malformed, cut off at the
+        output limit (a cut-off array does not parse), another JSON type,
+        an object without an ``entities`` array, or a non-empty array with
+        no entity objects (``["Alice"]``). Such a reply is lost; it does not
+        mean the chunk has no entities.
         """
+        text = _strip_markdown_fences(content)
         try:
-            data = json.loads(_strip_markdown_fences(content))
+            data = json.loads(text)
         except json.JSONDecodeError as exc:
+            if "[" not in text and "{" not in text:
+                return []
             raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
         if isinstance(data, dict):
             data = data.get("entities")
@@ -1016,6 +1023,8 @@ class LLMExtractor(EntityExtractor):
                 raise ValueError('a JSON object without an "entities" array')
         elif not isinstance(data, list):
             raise ValueError(f"a JSON {_json_type_name(data)}, not an array")
+        if data and not any(isinstance(item, dict) for item in data):
+            raise ValueError("an array without entity objects")
         return data
 
     @staticmethod

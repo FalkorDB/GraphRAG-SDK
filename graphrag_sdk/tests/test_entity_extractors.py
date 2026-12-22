@@ -67,8 +67,14 @@ class TestLLMExtractor:
 
     @pytest.mark.parametrize(
         "reply",
-        ["this is not json", '[{"name": "Alice", "type": "Per', "null", '{"entities": "Alice"}'],
-        ids=["malformed", "cut_off", "null", "entities_not_array"],
+        [
+            "Entities: [Alice, Acme",
+            '[{"name": "Alice", "type": "Per',
+            "null",
+            '{"entities": "Alice"}',
+            '["Alice", "Acme Corp"]',
+        ],
+        ids=["malformed", "cut_off", "null", "entities_not_array", "array_of_strings"],
     )
     async def test_unusable_reply_raises(self, reply):
         """Issue #425: an unusable reply is a failed call, not a chunk with no
@@ -81,8 +87,15 @@ class TestLLMExtractor:
                 text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
             )
 
-    async def test_valid_empty_reply_returns_empty(self):
-        extractor = LLMExtractor(MockLLM(responses=["[]"]))
+    @pytest.mark.parametrize(
+        "reply",
+        ["[]", "", "  \n", "There are no entities in this text."],
+        ids=["array", "empty", "whitespace", "prose"],
+    )
+    async def test_reply_without_entities_returns_empty(self, reply):
+        """A chunk without entities may be answered with nothing or a sentence,
+        the same on every retry: that is no entities, not a failed call."""
+        extractor = LLMExtractor(MockLLM(responses=[reply]))
         entities = await extractor.extract_entities(
             text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
         )
