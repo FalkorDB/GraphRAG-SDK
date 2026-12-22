@@ -314,6 +314,25 @@ def _json_text(item: dict[str, Any], key: str) -> str:
     return "" if value is None else str(value).strip()
 
 
+_JSON_NUMBER_PREFIX = re.compile(r"[-+0-9.eE]+")
+
+
+def _is_prose(text: str) -> bool:
+    """Whether a reply that is not JSON is free text rather than cut-off JSON.
+
+    Empty text is prose. Text holding a bracket, brace or quote, a prefix
+    of a JSON literal (``nul``) or a partial number is cut-off or malformed
+    JSON, not a statement.
+    """
+    if not text:
+        return True
+    if any(c in text for c in '[{"'):
+        return False
+    if any(lit.startswith(text) for lit in ("null", "true", "false")):
+        return False
+    return _JSON_NUMBER_PREFIX.fullmatch(text) is None
+
+
 def _json_type_name(value: Any) -> str:
     """The JSON name of a parsed value's type, for a log line."""
     if value is None:
@@ -1005,16 +1024,17 @@ class LLMExtractor(EntityExtractor):
         in it ("There are no entities in this text."), is read as no
         entities: a chunk without entities answers that way on every retry.
         Raises ``ValueError`` for anything else: malformed, cut off at the
-        output limit (a cut-off array does not parse), another JSON type,
-        an object without an ``entities`` array, or a non-empty array with
-        no entity objects (``["Alice"]``). Such a reply is lost; it does not
+        output limit (a cut-off array, string or literal does not parse),
+        another JSON type, an object without an ``entities`` array, or a
+        non-empty array with no named entity object (``["Alice"]``,
+        ``[{}]``). Such a reply is lost; it does not
         mean the chunk has no entities.
         """
         text = _strip_markdown_fences(content)
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            if "[" not in text and "{" not in text:
+            if _is_prose(text):
                 return []
             raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
         if isinstance(data, dict):
@@ -1023,8 +1043,8 @@ class LLMExtractor(EntityExtractor):
                 raise ValueError('a JSON object without an "entities" array')
         elif not isinstance(data, list):
             raise ValueError(f"a JSON {_json_type_name(data)}, not an array")
-        if data and not any(isinstance(item, dict) for item in data):
-            raise ValueError("an array without entity objects")
+        if data and not any(isinstance(item, dict) and _json_text(item, "name") for item in data):
+            raise ValueError("an array without named entity objects")
         return data
 
     @staticmethod

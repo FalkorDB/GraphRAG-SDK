@@ -1592,6 +1592,10 @@ _UNUSABLE_STEP1_REPLIES = {
     "entities_null": '{"entities": null}',
     "array_of_strings": '["Alice", "Acme Corp"]',
     "prose_with_json": 'Entities: [{"name": "Alice"',
+    "cut_off_string": '"Alice',
+    "cut_off_null": "nul",
+    "empty_object": "[{}]",
+    "objects_without_name": '[{"error": "rate limited"}]',
 }
 
 

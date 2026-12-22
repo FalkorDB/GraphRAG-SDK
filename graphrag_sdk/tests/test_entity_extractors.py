@@ -73,8 +73,24 @@ class TestLLMExtractor:
             "null",
             '{"entities": "Alice"}',
             '["Alice", "Acme Corp"]',
+            '"Alice',
+            "nul",
+            "-1e",
+            "[{}]",
+            '[{"error": "rate limited"}]',
         ],
-        ids=["malformed", "cut_off", "null", "entities_not_array", "array_of_strings"],
+        ids=[
+            "malformed",
+            "cut_off",
+            "null",
+            "entities_not_array",
+            "array_of_strings",
+            "cut_off_string",
+            "cut_off_null",
+            "cut_off_number",
+            "empty_object",
+            "objects_without_name",
+        ],
     )
     async def test_unusable_reply_raises(self, reply):
         """Issue #425: an unusable reply is a failed call, not a chunk with no
@@ -89,8 +105,8 @@ class TestLLMExtractor:
 
     @pytest.mark.parametrize(
         "reply",
-        ["[]", "", "  \n", "There are no entities in this text."],
-        ids=["array", "empty", "whitespace", "prose"],
+        ["[]", "", "  \n", "There are no entities in this text.", "No entities found."],
+        ids=["array", "empty", "whitespace", "prose", "prose_starting_with_n"],
     )
     async def test_reply_without_entities_returns_empty(self, reply):
         """A chunk without entities may be answered with nothing or a sentence,
