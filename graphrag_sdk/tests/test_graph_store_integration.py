@@ -172,3 +172,25 @@ class TestOneKeyTwiceInOneCall:
             )
         ).result_set
         assert rows == [[["c1", "c2"]], [["c3"]]]
+
+
+class TestRelationshipCount:
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted(self, store, rel_type):
+        end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
+        await store.upsert_nodes(
+            [
+                GraphNode(id="a", label="Person", properties={"name": "a"}),
+                GraphNode(id="b", label=end_label, properties={"name": "b"}),
+            ]
+        )
+
+        def rel(start, end):
+            return GraphRelationship(start_node_id=start, end_node_id=end, type=rel_type)
+
+        assert await store.upsert_relationships([rel("a", "absent")]) == 0
+        # A repeat counts, as it does when both are written.
+        rels = [rel("a", "b"), rel("a", "b"), rel("a", "absent"), rel("absent", "b")]
+        assert await store.upsert_relationships(rels) == 2
+        result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
+        assert result.result_set[0][0] == 1

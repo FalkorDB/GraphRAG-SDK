@@ -311,7 +311,7 @@ class TestOneKeyTwiceInOneCall:
             ]
         )
         batch = upsert_calls(mock_connection)[0][0][1]["batch"]
-        assert batch == [{"start_id": "a", "end_id": "b", "properties": {"w": 2}}]
+        assert batch == [{"start_id": "a", "end_id": "b", "properties": {"w": 2}, "weight": 2}]
 
     @staticmethod
     def _fail_batches(mock_connection):
@@ -926,6 +926,41 @@ class TestGraphStoreUpsertRelationships:
         params = mock_connection.query.call_args[0][1]
         assert len(params["batch"]) == 1
         assert params["batch"][0]["start_id"] == "ok"
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted(self, graph_store, mock_connection, rel_type):
+        async def one_matched(cypher, params=None):
+            return MagicMock(result_set=[] if _is_index_housekeeping(cypher) else [[1]])
+
+        mock_connection.query = AsyncMock(side_effect=one_matched)
+        rels = [
+            GraphRelationship(start_node_id="present", end_node_id=end, type=rel_type)
+            for end in ("also-present", "absent")
+        ]
+        assert await graph_store.upsert_relationships(rels) == 1
+        cypher, params = upsert_calls(mock_connection)[0][0]
+        assert cypher.endswith(" RETURN sum(item.weight)")
+        assert [item["weight"] for item in params["batch"]] == [1, 1]
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted_one_by_one(
+        self, graph_store, mock_connection, rel_type
+    ):
+        """The per-item fallback counts what each query matched, too."""
+
+        async def fail_batch(cypher, params=None):
+            if _is_index_housekeeping(cypher):
+                return MagicMock(result_set=[])
+            if "UNWIND $batch" in cypher:
+                raise Exception("fail")
+            return MagicMock(result_set=[[0 if params["end_id"] == "absent" else 1]])
+
+        mock_connection.query = AsyncMock(side_effect=fail_batch)
+        rels = [
+            GraphRelationship(start_node_id="present", end_node_id=end, type=rel_type)
+            for end in ("also-present", "absent", "also-present")
+        ]
+        assert await graph_store.upsert_relationships(rels) == 2
 
     async def test_upsert_empty_relationships(self, graph_store, mock_connection):
         result = await graph_store.upsert_relationships([])

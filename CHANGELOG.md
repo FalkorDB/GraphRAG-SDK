@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`GraphStore.upsert_relationships` counts only the relationships it wrote.** One
+  whose start or end node is missing was counted, although nothing was written.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs
