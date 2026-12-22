@@ -93,6 +93,8 @@ dev = [
     "jsonschema>=4.0",
     # Runs tests/test_mcp_server.py in CI; same pin as the mcp extra.
     "mcp>=2,<3",
+    # Builds CHANGELOG.md from changelog.d/ fragments at release time.
+    "towncrier>=24.7",
 ]
 
 [project.urls]
@@ -107,6 +109,50 @@ graphrag-mcp = "graphrag_sdk.mcp.__main__:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/graphrag_sdk"]
+
+[tool.towncrier]
+# Run from graphrag_sdk/: `towncrier build --version X.Y.Z`.
+# See changelog.d/README.md for the fragment rules.
+name = "GraphRAG SDK"
+directory = "../changelog.d"
+filename = "../CHANGELOG.md"
+template = "../changelog.d/template.md"
+start_string = "## [Unreleased]\n"
+title_format = "## [{version}]"
+issue_format = ""
+ignore = ["README.md", "template.md"]
+wrap = false
+all_bullets = false
+
+[[tool.towncrier.type]]
+directory = "added"
+name = "Added"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "changed"
+name = "Changed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "deprecated"
+name = "Deprecated"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "removed"
+name = "Removed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "fixed"
+name = "Fixed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "security"
+name = "Security"
+showcontent = true
 
 [tool.ruff]
 target-version = "py310"
