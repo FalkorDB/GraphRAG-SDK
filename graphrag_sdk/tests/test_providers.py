@@ -314,6 +314,33 @@ class TestTransientEmbeddingError:
 
         assert is_transient_embedding_error(Exception("the input has 4032 tokens")) is True
 
+    def test_a_count_of_401_or_403_tokens_is_not_a_status(self):
+        """A length refusal that reports exactly 401 or 403 tokens is still a
+        length refusal: splitting the batch is what makes it pass."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        for count in ("401", "403"):
+            exc = Exception(
+                f"Error code: 400 - maximum context length is 8192 tokens, "
+                f"the input has {count} tokens"
+            )
+            assert is_transient_embedding_error(exc) is True
+
+    def test_the_status_the_exception_carries_counts_without_a_number_in_the_text(self):
+        """An openai APIStatusError keeps the raw body as its message, so a 403
+        can read only "Forbidden": the status itself has to be read."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _Status(Exception):
+            status_code = 403
+
+        assert is_transient_embedding_error(_Status("Forbidden")) is False
+        # A 400 that names a credential failure in its text still counts.
+        class _BadRequest(Exception):
+            status_code = 400
+
+        assert is_transient_embedding_error(_BadRequest("Incorrect API key provided")) is False
+
     @pytest.mark.parametrize(
         "message",
         [
