@@ -94,7 +94,7 @@ dev = [
     # Runs tests/test_mcp_server.py in CI; same pin as the mcp extra.
     "mcp>=2,<3",
     # Builds CHANGELOG.md from changelog.d/ fragments at release time.
-    "towncrier>=24.7",
+    "towncrier>=24.8.0",
 ]
 
 [project.urls]
