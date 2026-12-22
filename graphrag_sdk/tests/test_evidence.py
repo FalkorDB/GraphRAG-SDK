@@ -100,6 +100,19 @@ def test_a_name_is_found_only_as_a_whole_name():
     assert find_spans(text, "Ann") == [(17, 20)]
 
 
+def test_a_name_is_found_where_its_case_fold_changes_length():
+    # "Weißenburg" folds to "weissenburg"; "WEISSENBURG" is the same name.
+    text = "A meeting in WEISSENBURG."
+    assert find_spans(text, "Weißenburg") == [(13, 24)]
+    assert evidence_text(text, find_spans(text, "Weißenburg")) == text
+    # An earlier expansion in the text must not shift the span.
+    text = "Groß: Weißenburg, WEISSENBURG."
+    assert find_spans(text, "WEISSENBURG") == [(6, 16), (18, 29)]
+    # A match that would end inside "ß" is not a match.
+    assert find_spans("Weißenburg", "Weis") == []
+    assert find_spans("Weissenburger", "Weißenburg") == []
+
+
 def test_a_name_in_capitals_is_never_found_all_lowercase():
     assert find_spans("They told us to go. The US agreed.", "US") == [(24, 26)]
     assert find_spans("they told us to go.", "US") == []
