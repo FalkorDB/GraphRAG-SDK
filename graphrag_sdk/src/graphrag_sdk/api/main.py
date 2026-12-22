@@ -282,6 +282,13 @@ _QUESTION_REWRITE_PROMPT = (
 )
 
 
+def _record_identity(record: Any) -> tuple[str | None, str | None] | None:
+    """What an ingest's new/unchanged/changed decision depended on."""
+    if record is None:
+        return None
+    return (record.content_hash or None, record.path or None)
+
+
 @dataclasses.dataclass(frozen=True)
 class _DeferredReplacement:
     """A changed document's replacement, held back by a batch ingest.
@@ -3127,7 +3134,7 @@ class GraphRAG:
         # that crashed past its commit marker still shows a Document, and a
         # cutover that crashed mid-way shows none. Read after recovery, the
         # record says what is actually there.
-        await self._phase0_recover_prior_operations(resolved_id, ctx)
+        await self._recover_before_ingest(resolved_id, ctx)
         existing_record = await self._graph_store.get_document_record(resolved_id)
         # Same guard the prose path applies. Without it a stable
         # document_id silently rebinds to a different file: measured, a renamed
@@ -3244,13 +3251,14 @@ class GraphRAG:
         # list of links. The write path wants it flattened into nodes and edges
         # with each link's target as a reference node, which is also where the
         # source's signature is stamped on.
-        result = await pipeline.run(
-            source,
-            record_mapping_for(mapping),
-            ctx,
-            document_id=document_id,
-            strict=strict,
-        )
+        async with self._write_lock().shared():
+            result = await pipeline.run(
+                source,
+                record_mapping_for(mapping),
+                ctx,
+                document_id=document_id,
+                strict=strict,
+            )
         # A table's rows are entities like any document's, and only finalize()
         # resolves them against the rest of the graph. Arm the reminder the same
         # way the prose path does; see _warn_if_finalize_missing.
@@ -3333,13 +3341,14 @@ class GraphRAG:
             stale_properties.update(
                 previous.signed_name(prop) for prop in previous.typed_properties
             )
-        result = await pipeline.run(
-            source,
-            mapping,
-            ctx,
-            strict=strict,
-            stale_properties=sorted(stale_properties),
-        )
+        async with self._write_lock().shared():
+            result = await pipeline.run(
+                source,
+                mapping,
+                ctx,
+                strict=strict,
+                stale_properties=sorted(stale_properties),
+            )
         if not result.incomplete_writes:
             current_relation_properties = {
                 (relationship_type, mapping.signed_name(prop))
@@ -3537,7 +3546,7 @@ class GraphRAG:
         # id, finish that recovery before starting a fresh ingest. Cheap
         # (a few Cypher round-trips with empty result sets) on the common
         # path where no recovery is needed.
-        await self._phase0_recover_prior_operations(resolved_id, ctx)
+        await self._recover_before_ingest(resolved_id, ctx)
         # Path-conflict guard: refuse to silently rebind an existing id to a
         # different source path. Catches accidental aliasing across files;
         # legitimate rebinds should go through ``update()``.
@@ -3695,12 +3704,32 @@ class GraphRAG:
         # planner parsed from the text for a structural plan; its text is the
         # caller's text, so identity and content hash are unchanged.
         async with self._write_lock().shared():
-            if preloaded_document is not None:
-                result = await pipeline.run(
-                    source, ctx, document_info=doc_info, loaded_document=preloaded_document
-                )
-            else:
-                result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
+            # An update may have written this id while the ingest waited for the
+            # lock; the new-or-unchanged decision above is then stale.
+            now = await self._graph_store.get_document_record(resolved_id)
+            stale = _record_identity(now) != _record_identity(existing)
+            if not stale:
+                if preloaded_document is not None:
+                    result = await pipeline.run(
+                        source, ctx, document_info=doc_info, loaded_document=preloaded_document
+                    )
+                else:
+                    result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
+        if stale:
+            return await self._ingest_single(
+                source,
+                text=text,
+                document_id=resolved_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                auto=auto,
+                planner=planner,
+                ctx=ctx,
+                _skip_post=_skip_post,
+                _defer_replacement=_defer_replacement,
+            )
         if plan_report is not None:
             result.metadata["plan"] = plan_report
         elif unchanged and needs_plan:
@@ -4394,6 +4423,23 @@ class GraphRAG:
     # Backwards-compat alias — older tests / external callers may reference
     # the prior name. Cheap to keep, single line.
     _phase0_recover_prior_pending = _phase0_recover_prior_operations
+
+    async def _recover_before_ingest(self, resolved_id: str, ctx: Context) -> None:
+        """Phase 0 for an ingest, run under :meth:`_write_lock` alone.
+
+        Recovery can delete orphaned entities, so like an update it waits for
+        the running ingests. The lock is only taken when there is something to
+        recover; Phase 0 checks again once it holds it.
+        """
+        store = self._graph_store
+        if (
+            not await store.has_pending_delete(resolved_id)
+            and await store.find_pending(resolved_id) is None
+            and await store.get_cleanup_state(resolved_id) is None
+        ):
+            return
+        async with self._write_lock().exclusive():
+            await self._phase0_recover_prior_operations(resolved_id, ctx)
 
     async def update(
         self,
