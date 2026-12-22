@@ -564,6 +564,66 @@ class TestClaimChecks:
         g = ground_answer("Version 2.8 is mentioned in it [1].", contract())
         assert [u.missing for u in g.unsupported] == [["2.8"]]
 
+    @pytest.mark.parametrize(
+        ("evidence", "claim", "missing"),
+        [
+            ("a balance of 5 dollars", "-5 dollars", ["-5"]),
+            ("a balance of -5 dollars", "5 dollars", ["5"]),
+            ("a balance of 8 dollars", "-5 dollars", ["-5"]),
+            ("a balance of −1,200.00 dollars", "1200 dollars", ["1200"]),
+            ("a balance of −1,200.00 dollars", "-1200 dollars", []),
+            ("a balance of -$5", "$5", ["5"]),
+            ("a balance of -$5", "$-5", []),
+            ("a balance of minus 5 dollars", "-5 dollars", []),
+            ("a balance of -5 dollars", "negative 5 dollars", []),
+            ('{"balance":-5}', "-5 dollars", []),
+            ("a balance of 5 dollars, after -5 in May", "5 dollars", []),
+        ],
+    )
+    def test_a_figure_needs_the_same_sign(self, evidence, claim, missing):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"Globex had {evidence}.")
+        g = ground_answer(f"Globex had a balance of {claim} [1].", led)
+        assert [u.missing for u in g.unsupported] == ([missing] if missing else [])
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim"),
+        [
+            ("3-5 weeks", "5 weeks"),
+            ("3 to 5 weeks", "3-5 weeks"),
+            ("5%-10% of it", "10% of it"),
+            ("$5-$10 a unit", "$10 a unit"),
+            ("10 -20 units", "20 units"),
+            ("ticket INC-0314", "ticket 0314"),
+            ("the years 2020-2024", "the year 2024"),
+        ],
+    )
+    def test_a_hyphen_is_not_a_minus_sign(self, evidence, claim):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"Globex needs {evidence}.")
+        assert ground_answer(f"Globex needs {claim} [1].", led).unsupported == []
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim", "missing"),
+        [
+            ("2024-01-02", "2024-02-01", ["2024-02-01"]),
+            ("2024-01-31", "2024-31-01", ["2024-31-01"]),
+            ("2024-01-02 and 2023-02-01", "2024-02-01", ["2024-02-01"]),
+            ("2024-01-02", "2024-01-02", []),
+            ("2024-01-02T10:00:00Z", "2024-01-02", []),
+            ("2024/01/02", "2024-01-02", []),
+            ("2024-1-2", "2024-01-02", []),
+            ("02.01.2024", "2024-01-02", []),
+            ("01/02/2024", "2024-01-02", []),
+            ("2024-01-02", "2024", []),
+        ],
+    )
+    def test_a_date_keeps_the_order_of_its_parts(self, evidence, claim, missing):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"The contract starts on {evidence}.")
+        g = ground_answer(f"The contract starts on {claim} [1].", led)
+        assert [u.missing for u in g.unsupported] == ([missing] if missing else [])
+
     def test_claim_without_its_own_citation_is_listed(self):
         answer = "Sofia Marquez signed HG-2025-118 [2]. Riverside lost power for 4 hours."
         g = ground_answer(answer, contract())

@@ -75,8 +75,19 @@ _OPENERS = frozenset(
 )
 #: A list bullet, numbered item, quote or heading prefix on a line.
 _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+")
-#: A figure in a claim: ``20``, ``2.8``, ``1,200``, the digits of ``INC-0314``.
-_FIGURE_RE = re.compile(r"\d+(?:[.,]\d+)*")
+#: A year-first date (``2024-01-02``, ``2024/01/02``), kept whole so that its
+#: month and day cannot trade places.
+_DATE_RE = re.compile(r"(?<!\d)(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?!\d)")
+#: Marks a negative figure once :func:`_mark_signs` has told signs from hyphens.
+_MINUS = "\u2212"
+#: A minus sign, as a character or a word, before a figure. A hyphen inside a
+#: range (``3-5``, ``5%-10%``), a date or an identifier (``INC-0314``) is not one.
+_SIGN_RE = re.compile(
+    r"(?<![\w)\]%°-])(?<!\d )(?<!\d[$€£¥])(?:-|(?:minus|negative)\s+)([$€£¥]?)(?=\d)", re.I
+)
+#: A figure in a claim: ``20``, ``2.8``, ``1,200``, ``-5``, a date, the digits
+#: of ``INC-0314``.
+_FIGURE_RE = re.compile(rf"{_DATE_RE.pattern}|{_MINUS}?\d+(?:[.,]\d+)*")
 #: A word; a capitalised one after the first word of a sentence is a name.
 _WORD_RE = re.compile(r"[^\W\d_][\w'’-]*")
 #: Sentences a check reports, at most, per kind.
@@ -128,8 +139,8 @@ _CLAUSE_BREAK_RE = re.compile(
     re.I,
 )
 #: Curly and other look-alike apostrophes and quotes, read as straight ones so
-#: ``O’Brien`` matches ``O'Brien``.
-_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "´": "'", "“": '"', "”": '"'})
+#: ``O’Brien`` matches ``O'Brien``. The minus sign is read as a hyphen.
+_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "´": "'", "“": '"', "”": '"', "−": "-"})
 #: Words that end a company's name without being part of it ("Sensara GmbH"
 #: is "Sensara"). Words of fewer than three letters (``AG``, ``Co``) are never
 #: checked anyway.
@@ -673,7 +684,8 @@ def _claim_terms(sentence: str, common: frozenset[str] = frozenset()) -> list[st
     2.8 ships") it is taken as an ordinary word.
     """
     terms: list[str] = []
-    for figure in _FIGURE_RE.findall(sentence):
+    for match in _FIGURE_RE.finditer(_mark_signs(sentence)):
+        figure = match.group().replace(_MINUS, "-")
         if figure not in terms:
             terms.append(figure)
     words = [re.sub(r"['’]s$", "", w).strip("'’-") for w in _WORD_RE.findall(sentence)]
@@ -696,6 +708,11 @@ def _claim_terms(sentence: str, common: frozenset[str] = frozenset()) -> list[st
     return terms
 
 
+def _mark_signs(text: str) -> str:
+    """``-5``, ``-$5`` and ``minus 5`` with :data:`_MINUS` next to the digits."""
+    return _SIGN_RE.sub(rf"\1{_MINUS}", text)
+
+
 def _drop_trailing_zeros(text: str) -> str:
     """``2.80`` -> ``2.8`` and ``40.0`` -> ``40``, so equal figures compare equal."""
     return _TRAILING_ZEROS_RE.sub(lambda m: m[1] + (f".{m[2]}" if m[2] else ""), text)
@@ -703,26 +720,42 @@ def _drop_trailing_zeros(text: str) -> str:
 
 def _normalise_evidence(content: str) -> str:
     """Evidence text as :func:`_in_evidence` reads it: lower-case, straight
-    quotes, no thousands separators, no trailing zeros on decimals."""
-    text = content.lower().translate(_QUOTES)
+    quotes, marked minus signs, no thousands separators, no trailing zeros on
+    decimals."""
+    text = _mark_signs(content.lower().translate(_QUOTES))
     # A thousands separator is dropped even when a unit follows it at once
     # ("10,000km"): a word boundary after the group is not required, only that
     # the group is exactly three digits ("1,2345" keeps its comma).
     return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text))
 
 
+def _date_in_evidence(date: re.Match[str], text: str) -> bool:
+    """A date must appear with its parts in the same order, whatever the
+    separator or zero padding. A year-last date (``01/02/2024``) does not say
+    which part is the month, so it matches either reading."""
+    year, _, *parts = date.groups()
+    if year not in text:
+        return False
+    first, second = (rf"0?{int(part)}" for part in parts)
+    orders = ((year, first, second), (first, second, year), (second, first, year))
+    return any(re.search(rf"(?<!\d){'[-/.]'.join(o)}(?!\d)", text) is not None for o in orders)
+
+
 def _in_evidence(term: str, text: str) -> bool:
-    """A figure must appear as a number (``2.8`` matches ``2.80``). A name
+    """A figure must appear as a number with the same sign (``2.8`` matches
+    ``2.80``, ``-5`` does not match ``5``), and a date in the same order. A name
     must have every word of three or more letters in the text as a whole
     word ("Corvane Systems" needs both; "Smith" alone still needs "smith"),
     except a company's legal form at its end ("Acme Corporation" matches
     "Acme Corp."). Case is ignored; ``text`` is normalised by
     :func:`_normalise_evidence`."""
     # A plain substring test first: it rules out most terms much faster.
-    if term[0].isdigit():
-        figure = _drop_trailing_zeros(term.replace(",", ""))
+    if date := _DATE_RE.fullmatch(term):
+        return _date_in_evidence(date, text)
+    if term.removeprefix("-")[:1].isdigit():
+        figure = _drop_trailing_zeros(term.replace(",", "")).replace("-", _MINUS)
         return figure in text and (
-            re.search(rf"(?<![\d.]){re.escape(figure)}(?!\d|[.,]\d)", text) is not None
+            re.search(rf"(?<![\d.{_MINUS}]){re.escape(figure)}(?!\d|[.,]\d)", text) is not None
         )
     words = [w.lower() for w in term.split() if len(w) >= 3]
     while len(words) > 1 and words[-1] in _LEGAL_SUFFIXES:
