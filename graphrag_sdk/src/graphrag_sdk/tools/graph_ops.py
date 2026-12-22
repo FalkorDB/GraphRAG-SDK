@@ -147,8 +147,11 @@ def _path_text(path: Any, max_chars: int) -> str:
 
 def _edge_value_text(value: Any, max_chars: int = 300) -> str:
     """A relationship table's column value as text, ``""`` when there is
-    nothing to show. A list reads as its items, joined."""
-    if isinstance(value, list | tuple) and not _is_vector(value):
+    nothing to show. A list reads as its items, joined. An embedding holds
+    floats, so a long list of integers is shown."""
+    if isinstance(value, list | tuple) and not (
+        _is_vector(value) and any(isinstance(v, float) for v in value)
+    ):
         items = (_edge_value_text(v, max_chars) for v in value)
         value = ", ".join(item for item in items if item)
     if isinstance(value, str | int | float | bool):
