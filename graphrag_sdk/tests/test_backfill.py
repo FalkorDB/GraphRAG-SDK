@@ -11,6 +11,7 @@ Exercises:
 from __future__ import annotations
 
 import json
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -774,3 +775,141 @@ class TestBackfillRelationPattern:
 # from the chunks. The Attribute-Semantic tests are removed; coverage
 # of the LLM-coercion path lives in test_attribute_prompt for the
 # parser side and in TestAddAttributeAtomic for the end-to-end shape.
+
+
+# ── Null / malformed backfill response fields ────────────────────
+
+
+class TestBackfillNullFields:
+    """A present field that is null or not of the expected JSON type is a
+    failed, retryable chunk: it lands in ``failed_chunks`` and is never
+    marked done. A missing key or ``[]`` / ``{}`` is still a valid empty
+    result."""
+
+    @staticmethod
+    def _entity_rows(rag):
+        rag._graph_store.list_chunks_for_entity_backfill = AsyncMock(
+            return_value=[{"chunk_id": "c1", "chunk_text": "Bob runs Acme"}]
+        )
+        rag._graph_store.upsert_nodes = AsyncMock(return_value=1)
+        rag._graph_store.upsert_relationships = AsyncMock(return_value=1)
+
+    @staticmethod
+    def _link_rows(rag):
+        rag._graph_store.list_chunks_for_relation_pattern_backfill = AsyncMock(
+            return_value=[
+                {
+                    "chunk_id": "c1",
+                    "chunk_text": "Alice joined Acme.",
+                    "pairs": [
+                        {
+                            "src_id": "alice",
+                            "src_name": "Alice",
+                            "tgt_id": "acme",
+                            "tgt_name": "Acme",
+                        }
+                    ],
+                }
+            ]
+        )
+        rag._graph_store.upsert_relationships = AsyncMock(return_value=1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [None, 3, "Bob", {"name": "Bob"}])
+    async def test_entity_backfill_malformed_entities_fails_chunk(self, rag, bad, caplog):
+        rag.llm = MockLLM(responses=[json.dumps({"entities": bad})])
+        self._entity_rows(rag)
+        with caplog.at_level(logging.WARNING):
+            result = await rag.backfill_entity("Person", scope="all")
+        assert "backfill response field 'entities'" in caplog.text
+        assert result.failed_chunks == ["c1"]
+        assert result.chunks_scanned == 0
+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()
+        rag._graph_store.upsert_nodes.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resp", [{}, {"entities": []}, []])
+    async def test_entity_backfill_missing_or_empty_entities_is_done(self, rag, resp):
+        rag.llm = MockLLM(responses=[json.dumps(resp)])
+        self._entity_rows(rag)
+        result = await rag.backfill_entity("Person", scope="all")
+        assert result.failed_chunks == []
+        assert result.chunks_scanned == 1
+        rag._graph_store.mark_chunk_extracted.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [None, 3, "Alice", {"src": "Alice"}])
+    async def test_relation_backfill_malformed_links_fails_chunk(self, rag, bad, caplog):
+        rag.llm = MockLLM(responses=[json.dumps({"links": bad})])
+        self._link_rows(rag)
+        with caplog.at_level(logging.WARNING):
+            result = await rag.backfill_relation_pattern("WORKS_AT", "Person", "Company")
+        assert "backfill response field 'links'" in caplog.text
+        assert result.failed_chunks == ["c1"]
+        assert result.chunks_scanned == 0
+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()
+        rag._graph_store.upsert_relationships.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resp", [{}, {"links": []}])
+    async def test_relation_backfill_missing_or_empty_links_is_done(self, rag, resp):
+        rag.llm = MockLLM(responses=[json.dumps(resp)])
+        self._link_rows(rag)
+        result = await rag.backfill_relation_pattern("WORKS_AT", "Person", "Company")
+        assert result.failed_chunks == []
+        assert result.chunks_scanned == 1
+        rag._graph_store.mark_chunk_extracted.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [None, [], "Alice", 3])
+    async def test_add_attribute_malformed_results_does_not_commit(self, rag, bad, caplog):
+        from graphrag_sdk.ingestion.backfill import OntologyEvolutionError
+
+        rag.llm = MockLLM(responses=[json.dumps({"results": bad})])
+        rag._graph_store.list_chunks_for_attribute_backfill = AsyncMock(
+            return_value=[
+                {
+                    "chunk_id": "c1",
+                    "chunk_text": "Alice is an engineer.",
+                    "entities": [{"id": "alice", "name": "Alice"}],
+                }
+            ]
+        )
+        with caplog.at_level(logging.WARNING), pytest.raises(OntologyEvolutionError) as excinfo:
+            await rag.add_attribute("Person", Attribute(name="role", type="STRING"))
+        assert excinfo.value.failed_chunks == ["c1"]
+        assert "backfill response field 'results'" in caplog.text
+        rag._graph_store.mark_chunk_extracted.assert_not_awaited()
+        rag._ontology_store.add_entity_property.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resp", [{}, {"results": {}}])
+    async def test_add_attribute_missing_or_empty_results_commits(self, rag, resp):
+        rag.llm = MockLLM(responses=[json.dumps(resp)])
+        rag._graph_store.list_chunks_for_attribute_backfill = AsyncMock(
+            return_value=[{"chunk_id": "c1", "chunk_text": "", "entities": []}]
+        )
+        await rag.add_attribute("Person", Attribute(name="role", type="STRING"))
+        rag._ontology_store.add_entity_property.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("payload", "key", "expected", "want"),
+        [
+            ({"entities": None}, "entities", list, ValueError),
+            ({"links": None}, "links", list, ValueError),
+            ({"results": None}, "results", dict, ValueError),
+            ({}, "entities", list, []),
+            ({}, "results", dict, {}),
+            (None, "entities", list, []),
+            ([{"name": "Bob"}], "entities", list, []),
+            ({"entities": [{"name": "Bob"}]}, "entities", list, [{"name": "Bob"}]),
+        ],
+    )
+    def test_backfill_field_helper(self, payload, key, expected, want):
+        from graphrag_sdk.api.main import _backfill_field
+
+        if want is ValueError:
+            with pytest.raises(ValueError, match="backfill response field"):
+                _backfill_field(payload, key, expected)
+        else:
+            assert _backfill_field(payload, key, expected) == want

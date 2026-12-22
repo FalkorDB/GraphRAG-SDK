@@ -18,7 +18,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from typing import Any, ClassVar
 
-from graphrag_sdk.core.exceptions import ModelImportError, ModelLoadError, ModelMissingError
+from graphrag_sdk.core.exceptions import (
+    ExtractionError,
+    ModelImportError,
+    ModelLoadError,
+    ModelMissingError,
+)
 from graphrag_sdk.core.models import ExtractedEntity
 from graphrag_sdk.core.providers import LLMInterface
 
@@ -970,9 +975,17 @@ class LLMExtractor(EntityExtractor):
             text=text,
         )
         response = await self._llm.ainvoke(prompt)
-        return self._parse_response(
+        entities, malformed = self._parse_ner(
             response.content, entity_types, source_chunk_id, self._threshold
         )
+        if malformed:
+            # Raised, not returned empty: a caller (GraphExtraction, the
+            # composite extractor) already counts a raising extractor as a
+            # failed chunk, and an empty list would read as "found nothing".
+            raise ExtractionError(
+                f"LLM NER returned a malformed entities field for chunk {source_chunk_id}"
+            )
+        return entities
 
     @staticmethod
     def _parse_response(
@@ -982,16 +995,38 @@ class LLMExtractor(EntityExtractor):
         threshold: float = 0.75,
     ) -> list[ExtractedEntity]:
         """Parse JSON array of entities from LLM response."""
+        return LLMExtractor._parse_ner(content, entity_types, source_chunk_id, threshold)[0]
+
+    @staticmethod
+    def _parse_ner(
+        content: str,
+        entity_types: list[str],
+        source_chunk_id: str,
+        threshold: float = 0.75,
+    ) -> tuple[list[ExtractedEntity], bool]:
+        """Parse the NER response into ``(entities, malformed)``.
+
+        ``malformed`` is True when the response is an object whose ``entities``
+        field is present but not a JSON array (``null``, a number, a string):
+        that is a broken field, not a valid empty result (#422). A missing key
+        or an empty array is not malformed.
+        """
         text = _strip_markdown_fences(content)
 
         try:
             data = json.loads(text)
         except json.JSONDecodeError:
             logger.warning("LLM NER returned invalid JSON, skipping chunk %s", source_chunk_id)
-            return []
+            return [], False
 
+        malformed = False
         if not isinstance(data, list):
-            data = data.get("entities", []) if isinstance(data, dict) else []
+            raw = data.get("entities") if isinstance(data, dict) else None
+            if isinstance(raw, list):
+                data = raw
+            else:
+                malformed = isinstance(data, dict) and "entities" in data
+                data = []
 
         entities: list[ExtractedEntity] = []
         for item in data:
@@ -1025,7 +1060,7 @@ class LLMExtractor(EntityExtractor):
                     **extra,
                 )
             )
-        return entities
+        return entities, malformed
 
 
 # ── spaCy Extractor ──────────────────────────────────────────────
