@@ -671,6 +671,10 @@ _MAX_TOKENS_REJECTED = (
     "litellm.BadRequestError: OpenAIException - Unsupported parameter: 'max_tokens' "
     "is not supported with this model. Use 'max_completion_tokens' instead."
 )
+_TEMPERATURE_DEPRECATED = (
+    'litellm.BadRequestError: AnthropicException - {"type":"error","error":'
+    '{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}'
+)
 
 
 class TestRejectedParams:
@@ -683,6 +687,12 @@ class TestRejectedParams:
         assert rejected_params(
             _Rejected("O-series models don't support temperature=0.0. Only temperature=1")
         ) == {"temperature"}
+
+    def test_reads_a_deprecated_temperature(self):
+        """Newer Claude models word the rejection as a deprecation."""
+        from graphrag_sdk.core.providers._sampling import rejected_params
+
+        assert rejected_params(_Rejected(_TEMPERATURE_DEPRECATED)) == {"temperature"}
 
     def test_other_failures_name_nothing(self):
         from graphrag_sdk.core.providers._sampling import rejected_params
@@ -919,6 +929,22 @@ class TestOpenRouterLearnsRejectedParams:
         mock_openai.OpenAI.return_value = mock_client
         with patch.dict("sys.modules", {"openai": mock_openai}):
             llm = OpenRouterLLM(model="openai/some-new-model", api_key="test")
+            assert llm.invoke("hi").content == "ok"
+
+        sent = [c.kwargs for c in mock_client.chat.completions.create.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
+
+    def test_invoke_drops_a_deprecated_temperature(self):
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [
+            _Rejected(_TEMPERATURE_DEPRECATED),
+            _mock_openai_completion_response("ok"),
+        ]
+        mock_openai.OpenAI.return_value = mock_client
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            llm = OpenRouterLLM(model="anthropic/claude-opus-4.7", api_key="test")
             assert llm.invoke("hi").content == "ok"
 
         sent = [c.kwargs for c in mock_client.chat.completions.create.call_args_list]
