@@ -21,12 +21,14 @@ belongs to:
 
 Write the entry Markdown exactly as it should appear in `CHANGELOG.md`, without
 the leading `- ` bullet. Include the PR or issue link yourself; nothing is
-appended. Indent continuation lines by two spaces, as in `CHANGELOG.md`:
+appended. Continuation lines need no indentation; the build indents them under
+the bullet (a fragment whose continuation lines are already indented by two
+spaces is left as is):
 
 ```markdown
 **Extraction treats `null` text fields as absent**
-  ([#523](https://github.com/FalkorDB/GraphRAG-SDK/pull/523)) rather than
-  turning them into the string `"None"`.
+([#523](https://github.com/FalkorDB/GraphRAG-SDK/pull/523)) rather than
+turning them into the string `"None"`.
 ```
 
 For a second entry of the same type in one PR, add a counter:
