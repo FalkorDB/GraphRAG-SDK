@@ -578,6 +578,11 @@ class TestClaimChecks:
             ("a balance of -5 dollars", "negative 5 dollars", []),
             ('{"balance":-5}', "-5 dollars", []),
             ("a balance of 5 dollars, after -5 in May", "5 dollars", []),
+            ("a balance of –5 dollars", "-5 dollars", []),
+            ("a balance of –5 dollars", "5 dollars", ["5"]),
+            ("a balance of ‒$5", "-$5", []),
+            ("a balance of －5 dollars", "–5 dollars", []),
+            ("a balance of 8 dollars", "minus 5 dollars", ["5"]),
         ],
     )
     def test_a_figure_needs_the_same_sign(self, evidence, claim, missing):
@@ -597,12 +602,38 @@ class TestClaimChecks:
             ("10 -20 units", "20 units"),
             ("ticket INC-0314", "ticket 0314"),
             ("the years 2020-2024", "the year 2024"),
+            ("3–5 weeks", "5 weeks"),
+            ("5%–10% of it", "10% of it"),
         ],
     )
     def test_a_hyphen_is_not_a_minus_sign(self, evidence, claim):
         led = EvidenceLedger()
         led.add(tool="retrieve", kind="passage", content=f"Globex needs {evidence}.")
         assert ground_answer(f"Globex needs {claim} [1].", led).unsupported == []
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim"),
+        [
+            # A column of figures, or a range: the text does not say which.
+            ("Net change 120 -5", "The net change was -5"),
+            ("Net change 120 -5", "The net change was 5"),
+            ("Margins 12% -3% 7%", "The margin was -3%"),
+            ("Net change 120 –5", "The net change was -5"),
+            # The word may describe the results, or mean a subtraction.
+            ("After the negative 2023 results, staff left.", "The 2023 results were weak"),
+            ("The 2023 results were weak.", "Staff left after the negative 2023 results"),
+            ("It rose 5 points, minus 3 points from fees.", "Fees took 3 points"),
+            ("The tolerance is +/-5%.", "The tolerance is ±5%"),
+            ("The tolerance is +/-5%.", "The tolerance is 5%"),
+            ("The tolerance is +-5%.", "The tolerance is 5%"),
+            ("The tolerance is ±5%.", "The tolerance is +/-5%"),
+            ("The offer ran from day 10 -2024-01-02.", "The offer ran until 2024-01-02"),
+        ],
+    )
+    def test_a_sign_that_can_be_read_two_ways_matches_either(self, evidence, claim):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=evidence)
+        assert ground_answer(f"{claim} [1].", led).unsupported == []
 
     @pytest.mark.parametrize(
         ("evidence", "claim", "missing"),

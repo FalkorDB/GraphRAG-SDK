@@ -80,16 +80,25 @@ _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+")
 _DATE_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\.?\d)")
 #: Marks a negative figure once :func:`_mark_signs` has told signs from hyphens.
 _MINUS = "\u2212"
-#: A minus sign, as a character or a word, before a figure. A hyphen inside a
-#: range (``3-5``, ``5%-10%``), a date or an identifier (``INC-0314``) is not one.
+#: Marks a figure whose sign the text leaves open; it matches either sign.
+_EITHER = "\u00b1"
+#: Hyphens and the dashes typeset text uses for a minus sign, as a regex class body.
+_DASHES = r"\-\u2010-\u2013\uff0d"
+#: What stands before a figure as its sign. ``either`` is a sign that can be read
+#: two ways: ``+/-5``, a word (``minus 5``, but also ``the negative 2023 results``)
+#: or a dash after a figure and a space (a column ``120 -5`` or a range ``10 -20``).
+#: Any other dash is a minus sign, unless it is inside a range (``3-5``,
+#: ``5%-10%``), a date or an identifier (``INC-0314``).
 _SIGN_RE = re.compile(
-    r"(?<![\w)\]%°-])(?<!\d )(?<!\d[$€£¥])(?<!\d[%°$€£¥] )"
-    r"(?:-|(?:minus|negative)\s+)([$€£¥]?)(?=\d)",
+    rf"(?:(?P<either>\+/?[{_DASHES}]|{_EITHER}|(?<!\w)(?:minus|negative)\s+"
+    rf"|(?<=\d )[{_DASHES}]|(?<=\d[%°$€£¥] )[{_DASHES}])"
+    rf"|(?<![\w)\]%°{_DASHES}])(?<!\d[$€£¥])[{_DASHES}])"
+    r"(?P<currency>[$€£¥]?)(?=\d)(?!\d{4}[-/.]\d{1,2}[-/.]\d)",
     re.I,
 )
 #: A figure in a claim: ``20``, ``2.8``, ``1,200``, ``-5``, a date, the digits
 #: of ``INC-0314``.
-_FIGURE_RE = re.compile(rf"{_DATE_RE.pattern}|{_MINUS}?\d+(?:[.,]\d+)*")
+_FIGURE_RE = re.compile(rf"{_DATE_RE.pattern}|[{_MINUS}{_EITHER}]?\d+(?:[.,]\d+)*")
 #: A word; a capitalised one after the first word of a sentence is a name.
 _WORD_RE = re.compile(r"[^\W\d_][\w'’-]*")
 #: Sentences a check reports, at most, per kind.
@@ -711,8 +720,9 @@ def _claim_terms(sentence: str, common: frozenset[str] = frozenset()) -> list[st
 
 
 def _mark_signs(text: str) -> str:
-    """``-5``, ``-$5`` and ``minus 5`` with :data:`_MINUS` next to the digits."""
-    return _SIGN_RE.sub(rf"\1{_MINUS}", text)
+    """Signs as one mark next to the digits: :data:`_MINUS` for ``-5`` and
+    ``-$5``, :data:`_EITHER` for ``+/-5`` and ``minus 5``."""
+    return _SIGN_RE.sub(lambda m: m["currency"] + (_EITHER if m["either"] else _MINUS), text)
 
 
 def _drop_trailing_zeros(text: str) -> str:
@@ -747,7 +757,8 @@ def _date_in_evidence(date: re.Match[str], text: str) -> bool:
 
 def _in_evidence(term: str, text: str) -> bool:
     """A figure must appear as a number with the same sign (``2.8`` matches
-    ``2.80``, ``-5`` does not match ``5``), and a date in the same order. A name
+    ``2.80``, ``-5`` does not match ``5``) unless either text leaves the sign
+    open (:data:`_EITHER`), and a date in the same order. A name
     must have every word of three or more letters in the text as a whole
     word ("Corvane Systems" needs both; "Smith" alone still needs "smith"),
     except a company's legal form at its end ("Acme Corporation" matches
@@ -756,10 +767,17 @@ def _in_evidence(term: str, text: str) -> bool:
     # A plain substring test first: it rules out most terms much faster.
     if date := _DATE_RE.fullmatch(term):
         return _date_in_evidence(date, text)
-    if term.removeprefix("-")[:1].isdigit():
-        figure = _drop_trailing_zeros(term.replace(",", "")).replace("-", _MINUS)
+    digits = term.lstrip(f"-{_EITHER}")
+    if digits[:1].isdigit():
+        if term.startswith("-"):
+            before = f"(?<=[{_MINUS}{_EITHER}])"
+        elif term.startswith(_EITHER):
+            before = r"(?<![\d.])"
+        else:
+            before = rf"(?<![\d.{_MINUS}])"
+        figure = _drop_trailing_zeros(digits.replace(",", ""))
         return figure in text and (
-            re.search(rf"(?<![\d.{_MINUS}]){re.escape(figure)}(?!\d|[.,]\d)", text) is not None
+            re.search(rf"{before}{re.escape(figure)}(?!\d|[.,]\d)", text) is not None
         )
     words = [w.lower() for w in term.split() if len(w) >= 3]
     while len(words) > 1 and words[-1] in _LEGAL_SUFFIXES:
@@ -856,8 +874,9 @@ def _check_claims(answer: str, ledger: EvidenceLedger) -> tuple[list[str], list[
         for term in terms:
             if (key, term) not in found:
                 found[key, term] = _in_evidence(term, cited_text)
-            if not found[key, term]:
-                missing.append(term)
+            shown = term.removeprefix(_EITHER)
+            if not found[key, term] and shown not in missing:
+                missing.append(shown)
         if missing and len(unsupported) < _MAX_FLAGGED:
             unsupported.append(UnsupportedClaim(sentence, missing))
     return uncited, unsupported
