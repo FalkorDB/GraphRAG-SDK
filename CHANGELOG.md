@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Markdown link reference definitions are kept.** The URL in `[docs]: https://...`
+  was missing from the structural chunks.
+
 ## [1.8.1]
 
 This patch release restores the default GLiNER extractor on fresh installs

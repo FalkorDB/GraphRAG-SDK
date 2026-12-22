@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -108,12 +109,27 @@ def _bounded_table(table: Any, max_tokens: int) -> Any:
     return rule
 
 
+def _definition_blocks(env: dict[str, Any]) -> list[tuple[int, int]]:
+    """``(start, end)`` lines of the link reference definitions
+    (``[docs]: https://...``) a parse read, in order. The parser makes no token
+    for them. Definitions on lines that follow each other are one block."""
+    found = [*env.get("references", {}).values(), *env.get("duplicate_refs", [])]
+    blocks: list[tuple[int, int]] = []
+    for start, end in sorted((ref["map"][0], ref["map"][1]) for ref in found):
+        if blocks and blocks[-1][1] == start:
+            blocks[-1] = (blocks[-1][0], end)
+        else:
+            blocks.append((start, end))
+    return blocks
+
+
 class MarkdownLoader(LoaderStrategy):
     """Load text and structural elements from a markdown file.
 
     Parses the markdown structure (headers and paragraphs) to build
     a flat list of ``DocumentElement``s. Each element contains ``breadcrumbs``
     representing its header hierarchy, enabling precise structural chunking.
+    Link reference definitions (``[docs]: https://...``) are kept as paragraphs.
 
     A file of more than ``max_lines`` lines, or one whose parse would make
     more than ``max_tokens`` parser tokens, is read as plain text (no
@@ -200,8 +216,9 @@ class MarkdownLoader(LoaderStrategy):
                 _token_budget(self.max_tokens),
                 {"alt": _BUDGET_ALT},
             )
+        env: dict[str, Any] = {}
         try:
-            tokens = md.parse(text)
+            tokens = md.parse(text, env)
             # The rule checks before each block; the last one may pass it.
             if self.max_tokens is not None and len(tokens) > self.max_tokens:
                 raise _OverBudget
@@ -251,9 +268,21 @@ class MarkdownLoader(LoaderStrategy):
                     )
                 )
 
+        definitions = deque(_definition_blocks(env))
+
+        def _emit_definitions(before: int) -> None:
+            while definitions and definitions[0][0] < before:
+                start, end = definitions.popleft()
+                _emit("paragraph", "\n".join(lines[start:end]))
+
         i = 0
         while i < len(tokens):
             token = tokens[i]
+            if token.map:
+                _emit_definitions(token.map[0])
+                # The ones inside this block are in its own lines.
+                while definitions and definitions[0][0] < token.map[1]:
+                    definitions.popleft()
 
             if token.type == "heading_open":
                 level = int(token.tag[1:])
@@ -306,4 +335,5 @@ class MarkdownLoader(LoaderStrategy):
 
             i += 1
 
+        _emit_definitions(len(lines))
         return elements
