@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`GraphStore.upsert_relationships` counts only the relationships it wrote.** One
-  whose start or end node is missing was counted, although nothing was written.
+- **`GraphStore.upsert_relationships` counts only the relationships it wrote**
+  ([#560](https://github.com/FalkorDB/GraphRAG-SDK/pull/560)). One whose start or end node is
+  missing was counted, although nothing was written.
 
 ## [1.8.1]
 
