@@ -949,8 +949,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             await self._mark_content_hash(doc_info.uid, result.content_hash)
             return result
         kept_apart = await self._keys_kept_apart(batch, mapping)
+        joining = await self._references_joining_documents(batch, mapping)
         nodes, references, edges, keyed = self._map_records(
-            batch, mapping, doc_info, result, kept_apart
+            batch, mapping, doc_info, result, kept_apart, joining
         )
 
         # A foreign key arriving AFTER its target's source must attach to the real
@@ -1117,6 +1118,53 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             )
         return kept_apart
 
+    async def _references_joining_documents(
+        self, batch: RecordBatch, mapping: RecordMapping
+    ) -> set[tuple[str, str]]:
+        """``(label, key)`` of foreign keys that point at an entity a document named.
+
+        A foreign key with no name column often holds one (``employer`` reads
+        ``Acme Corp``), and the link has always reached the node a document
+        mentioned under it: the id the key derives as a name. A key normalisation
+        changes now derives its exact id instead (see :func:`key_entity_id`), so
+        it keeps that plain id when the node there is a document's alone -- no
+        table keys it -- and no other key of this batch derives it too, which
+        would make the document's entity both. A key one of this table's rows
+        writes is left to the row.
+        """
+        candidates: dict[str, set[str]] = {}
+        spellings: dict[tuple[str, str], set[str]] = {}
+        rows: set[tuple[str, str]] = set()
+        for record in batch:
+            if not cell_text(record, mapping.anchor.key):
+                continue  # skipped by _walk_records: nothing of it is mapped
+            for node in mapping.nodes:
+                key = cell_text(record, node.key)
+                if not key:
+                    continue
+                spellings.setdefault((node.label, compute_entity_id(key, node.label)), set()).add(
+                    key
+                )
+                if not node.reference:
+                    rows.add((node.label, key))
+                elif compute_entity_id(key) != key:
+                    candidates.setdefault(node.label, set()).add(key)
+        joining: set[tuple[str, str]] = set()
+        for label, keys in candidates.items():
+            plain = {
+                compute_entity_id(key, label): key
+                for key in keys
+                if (label, key) not in rows
+                and len(spellings[(label, compute_entity_id(key, label))]) == 1
+            }
+            held = await self.graph_store.keys_held_at(label, list(plain))
+            joining.update(
+                (label, plain[node_id])
+                for node_id, (held_key, _, _) in held.items()
+                if held_key is None
+            )
+        return joining
+
     async def _retract_blank_cells(self, nodes: list[GraphNode]) -> int:
         """Take a column off the rows whose cell is empty in this export.
 
@@ -1237,6 +1285,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         doc_info: DocumentInfo,
         result: StructuredIngestionResult,
         kept_apart: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
+        joining: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[
         list[GraphNode],
         list[ReferenceNode],
@@ -1286,9 +1335,12 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 if not node_id or node_id in ambiguous:
                     # A key standing in for a name, or a foreign key carrying
                     # none, must not take the id another key's name derives.
-                    node_id = key_entity_id(
-                        raw_key, node.label, distinct=(node.label, raw_key) in kept_apart
-                    )
+                    if node.reference and (node.label, raw_key) in joining:
+                        node_id = compute_entity_id(raw_key, node.label)
+                    else:
+                        node_id = key_entity_id(
+                            raw_key, node.label, distinct=(node.label, raw_key) in kept_apart
+                        )
                     # Only a name no other row shares takes its id; an
                     # ambiguous one is left to the keys, this one included.
                     holders = named_ids.get(node_id, {raw_key})

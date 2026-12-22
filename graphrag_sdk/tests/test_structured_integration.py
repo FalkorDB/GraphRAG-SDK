@@ -25,7 +25,11 @@ from __future__ import annotations
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
-from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
+from graphrag_sdk.ingestion import structured_pipeline
+from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
+    DEFAULT_ENTITY_TYPES,
+    compute_entity_id,
+)
 from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
 from graphrag_sdk.ingestion.structured_pipeline import key_entity_id
 
@@ -2207,6 +2211,47 @@ class TestDistinctKeysStayDistinctInTheGraph:
         )
         assert rows == [[key_entity_id("ab-1", "Part", distinct=True), 10, "red", 3]]
 
+    @pytest.mark.parametrize("first", ["parts", "catalog"])
+    async def test_a_node_two_tables_collapsed_splits_on_re_sync(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path, monkeypatch, first
+    ):
+        """Before #420, ``catalog.csv``'s ``ab-1`` and ``parts.csv``'s ``AB-1``
+        wrote one node. Forced re-syncs, in either order, leave two nodes that
+        stay put rather than moving the merged one between the two ids."""
+        catalog = TableMapping(
+            source="catalog.csv",
+            label="Part",
+            key="part_no",
+            properties={"colour": Column("colour")},
+            standalone=True,
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, catalog)
+        )
+        paths = {"parts": tmp_path / "parts.csv", "catalog": tmp_path / "catalog.csv"}
+        paths["parts"].write_text("part_no,price\nAB-1,20\n", encoding="utf-8")
+        paths["catalog"].write_text("part_no,colour\nab-1,red\n", encoding="utf-8")
+        await rag.ingest(str(paths["catalog"]))
+        with monkeypatch.context() as legacy:
+            legacy.setattr(
+                structured_pipeline,
+                "key_entity_id",
+                lambda key, label, distinct=False: compute_entity_id(key, label),
+            )
+            await rag.ingest(str(paths["parts"]))
+        query = "MATCH (p:Part) RETURN p.id, p.entity_key, p.parts__price, p.catalog__colour"
+        assert await _rows(rag, query) == [["ab-1__part", "AB-1", 20, "red"]]
+
+        second = "catalog" if first == "parts" else "parts"
+        expected = [
+            ["ab-1__part", "ab-1", None, "red"],
+            [key_entity_id("AB-1", "Part"), "AB-1", 20, None],
+        ]
+        for _ in range(2):
+            for table in (first, second):
+                await rag.update(str(paths[table]), force=True)
+            assert sorted(await _rows(rag, query)) == expected
+
     async def test_a_key_does_not_land_on_another_keys_named_row(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
     ):
@@ -2400,3 +2445,62 @@ class TestDistinctKeysStayDistinctInTheGraph:
         await rag.ingest(str(path))
         rows = await _rows(rag, "MATCH (p:Part) RETURN p.id, p.parts__price, p.named__colour")
         assert rows == [["ab-1__part", 20, "red"]]
+
+    EMPLOYEES = TableMapping(
+        source="employees.csv",
+        label="Person",
+        key="employee_id",
+        links=[Link("WORKS_AT", to="Organization", by="employer")],
+    )
+
+    async def _ingest_employers(self, rag, tmp_path, *employers: str) -> list[list]:
+        await _rows(
+            rag,
+            "CREATE (:__Entity__:Organization "
+            "{id: 'acme_corp__organization', name: 'Acme Corp', description: 'a memo'})",
+        )
+        path = tmp_path / "employees.csv"
+        rows = "".join(f"e{n},{employer}\n" for n, employer in enumerate(employers))
+        path.write_text("employee_id,employer\n" + rows, encoding="utf-8")
+        await rag.ingest(str(path))
+        return await _rows(
+            rag,
+            "MATCH (p:Person)-[:RELATES {rel_type:'WORKS_AT'}]->(o:Organization) "
+            "RETURN p.entity_key, o.id, o.description ORDER BY p.entity_key",
+        )
+
+    async def test_a_foreign_key_still_joins_an_entity_a_document_named(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """``employer`` holds a name; the organisation a memo mentioned under
+        it is what the link points at, as before #420."""
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.EMPLOYEES)
+        )
+        rows = await self._ingest_employers(rag, tmp_path, "Acme Corp")
+        assert rows == [["e0", "acme_corp__organization", "a memo"]]
+        assert await _rows(rag, "MATCH (o:Organization) RETURN count(o)") == [[1]]
+
+        # A re-sync finds it by the key it now carries and stays on it.
+        await rag.update(str(tmp_path / "employees.csv"), force=True)
+        assert await _rows(
+            rag,
+            "MATCH (p:Person)-[:RELATES {rel_type:'WORKS_AT'}]->(o:Organization) "
+            "RETURN p.entity_key, o.id, o.description",
+        ) == [["e0", "acme_corp__organization", "a memo"]]
+        assert await _rows(rag, "MATCH (o:Organization) RETURN count(o)") == [[1]]
+
+    async def test_two_foreign_keys_of_one_spelling_leave_the_documents_entity(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """``Acme Corp`` and ``ACME CORP`` are two keys; the memo's node cannot
+        be both, so neither link picks it."""
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.EMPLOYEES)
+        )
+        rows = await self._ingest_employers(rag, tmp_path, "Acme Corp", "ACME CORP")
+        assert rows == [
+            ["e0", key_entity_id("Acme Corp", "Organization"), None],
+            ["e1", key_entity_id("ACME CORP", "Organization"), None],
+        ]
+        assert await _rows(rag, "MATCH (o:Organization) RETURN count(o)") == [[3]]
