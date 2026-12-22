@@ -740,7 +740,9 @@ def _date_in_evidence(date: re.Match[str], text: str) -> bool:
         return False
     first, second = (rf"0?{int(part)}" for part in parts)
     orders = ((year, first, second), (first, second, year), (second, first, year))
-    return any(re.search(rf"(?<!\d){'[-/.]'.join(o)}(?!\d)", text) is not None for o in orders)
+    return any(
+        re.search(rf"(?<!\d)(?<!\d\.){'[-/.]'.join(o)}(?!\.?\d)", text) is not None for o in orders
+    )
 
 
 def _in_evidence(term: str, text: str) -> bool:
