@@ -58,6 +58,34 @@ class TestTypesAreReadNotGuessed:
         rows = [{"c": "1"}, {"c": "2"}, {"c": "not a number"}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ["02134", "10001"],
+            ["2024_01", "2024_02"],
+            ["+44 20 7946 0958", "+49 30 1234567"],
+            ["212 555 1234", "2125551235"],
+            ["12\u00a034", "56\u00a078"],
+        ],
+    )
+    def test_a_code_that_parses_as_a_number_stays_text(self, values):
+        """Read as INTEGER, "2024_01" is stored as 202401 and a phone number
+        loses its spaces and its plus: the text the file held is gone."""
+        rows = [{"c": v} for v in values]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
+
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [
+            (["1 234 567", "-12 345", "999"], "INTEGER"),
+            (["1\u00a0234", " 42 "], "INTEGER"),
+            (["1 234,5", "12 345.67", "0.5"], "FLOAT"),
+        ],
+    )
+    def test_spaces_that_group_thousands_are_still_a_number(self, values, expected):
+        rows = [{"c": v} for v in values]
+        assert profile_columns(batch_of(rows))[0].inferred_type == expected
+
     def test_an_empty_column_is_a_string(self):
         rows = [{"c": ""}, {"c": ""}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
