@@ -26,6 +26,8 @@ from graphrag_sdk.utils.cypher import sanitize_cypher_label
 # Property types a column may declare. Deliberately small, and matching the
 # uppercase convention the ontology already uses for Attribute.type.
 COLUMN_TYPES: frozenset[str] = frozenset({"STRING", "INTEGER", "FLOAT", "BOOLEAN", "DATE", "LIST"})
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
 
 # Keys the SDK writes on every entity node. A mapping that declared one of these
 # as a property name would shadow a system value, so they are rejected. ``name``
@@ -281,13 +283,19 @@ class Column:
         try:
             if self.type == "INTEGER":
                 if isinstance(raw, str):
-                    return int(_normalise_number(raw, integral=True))
-                # int() truncates: a JSON export's 3.7 would load as 3 and
-                # nothing would say so. Anything that does not round-trip is
-                # not an integer, whatever numeric type carried it.
-                whole = int(raw)
-                if whole != raw:
-                    raise ValueError(f"not a whole number: {raw!r}")
+                    whole = int(_normalise_number(raw, integral=True))
+                else:
+                    # int() truncates: a JSON export's 3.7 would load as 3 and
+                    # nothing would say so. Anything that does not round-trip is
+                    # not an integer, whatever numeric type carried it.
+                    whole = int(raw)
+                    if whole != raw:
+                        raise ValueError(f"not a whole number: {raw!r}")
+                # FalkorDB stores signed 64-bit integers. A bigger one passed
+                # here and failed at the write, after the document and chunks
+                # were already stored (#428).
+                if not _INT64_MIN <= whole <= _INT64_MAX:
+                    raise ValueError("outside the signed 64-bit range FalkorDB stores")
                 return whole
             if self.type == "FLOAT":
                 value = float(raw) if not isinstance(raw, str) else float(_normalise_number(raw))
