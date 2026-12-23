@@ -110,6 +110,8 @@ def test_a_name_is_found_where_its_case_fold_changes_length():
     assert find_spans(text, "WEISSENBURG") == [(6, 16), (18, 29)]
     # A match that would end inside "ß" is not a match.
     assert find_spans("Weißenburg", "Weis") == []
+    # Nor when that end is also a word boundary, so only the fold check rejects it.
+    assert find_spans("Groß", "Gros") == []
     assert find_spans("Weissenburger", "Weißenburg") == []
 
 
