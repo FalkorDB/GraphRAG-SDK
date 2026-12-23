@@ -185,7 +185,12 @@ class ContextualChunking(ChunkingStrategy):
                 f"Document ({len(doc_tokens)} tokens) exceeds max_document_tokens "
                 f"({self.max_document_tokens}); truncating for context prompts."
             )
-            document_ref = enc.decode(doc_tokens[: self.max_document_tokens])
+            # Decode the token bytes rather than the tokens: enc.decode() replaces a
+            # character the cut falls inside with U+FFFD, which is absent from the
+            # document and reads as corruption to the LLM.
+            document_ref = enc.decode_bytes(doc_tokens[: self.max_document_tokens]).decode(
+                "utf-8", errors="ignore"
+            )
         else:
             document_ref = document_text
 

@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
+import io
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
@@ -63,6 +65,34 @@ def cell_text(record: dict[str, Any], column: str | None) -> str:
         return ""
     value = record.get(column)
     return "" if value is None else str(value).strip()
+
+
+_DELIMITERS = ",;\t|"
+
+
+def _header_width(sample: str, delimiter: str) -> int:
+    """How many fields the first record of ``sample`` has, read quote-aware."""
+    try:
+        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
+        return len(next(reader, []))
+    except csv.Error:
+        return 0
+
+
+def _fallback_delimiter(sample: str) -> str:
+    """Pick tab or comma when ``csv.Sniffer`` gives up.
+
+    The sniffer wants every sampled row to agree, so one short row defeats it.
+    Tab is chosen only when the header, read quote-aware, splits into several
+    fields on tab and not on comma. Every other file gets comma, as before: a
+    header that splits on comma is read as CSV, and ``;`` and ``|`` turn up
+    inside ordinary header text ("size (S|M|L)", "notes;2024"), so a header
+    that splits on them is not evidence enough. Only the header is looked at,
+    so where the sample happens to end cannot change the choice.
+    """
+    if _header_width(sample, "\t") > 1 and _header_width(sample, ",") == 1:
+        return "\t"
+    return ","
 
 
 class RecordLoaderStrategy(ABC):
@@ -136,11 +166,12 @@ class CsvRecordLoader(RecordLoaderStrategy):
         if not sample:
             return ","
         try:
-            return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+            return csv.Sniffer().sniff(sample, delimiters=_DELIMITERS).delimiter
         except csv.Error:
-            return ","
+            return _fallback_delimiter(sample)
 
-    async def load_records(self, source: str, ctx: Context) -> RecordBatch:
+    def _scan(self, source: str) -> tuple[str, list[str], int]:
+        """Check the file and count its records; blocking, so run in a thread."""
         path = Path(source)
         if not path.is_file():
             raise FileNotFoundError(f"structured source not found: {source}")
@@ -189,6 +220,13 @@ class CsvRecordLoader(RecordLoaderStrategy):
                 f"{source} has duplicate column names {repeated}; a mapping reads a "
                 "column by name, so two columns cannot share one"
             )
+        return delimiter, columns, record_count
+
+    async def load_records(self, source: str, ctx: Context) -> RecordBatch:
+        # The scan reads the whole file, so it runs in a thread like the text,
+        # Markdown and PDF loaders, and other coroutines keep running meanwhile.
+        delimiter, columns, record_count = await asyncio.to_thread(self._scan, source)
+        path = Path(source)
 
         def open_records() -> Iterator[dict[str, Any]]:
             with path.open("r", encoding=self._encoding, newline="") as fresh:
