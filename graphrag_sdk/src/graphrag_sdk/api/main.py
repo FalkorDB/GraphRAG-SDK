@@ -1059,9 +1059,16 @@ class GraphRAG:
         the rename, and a collision with an existing attribute would
         overwrite values on the data graph.
 
+        A table mapping that writes ``old_name`` is updated to write
+        ``new_name`` (see ``TableMapping.stored_as``), so re-ingests and later
+        instances use the new name. A declaration passed as ``ontology=`` still
+        wins over the stored mapping, so update it in your code too.
+
         Refused while a relationship table resolves an endpoint by
         ``old_name``: its stored mapping still names the old key. Drop the
-        relationship table first with :meth:`drop_table`.
+        relationship table first with :meth:`drop_table`. Also refused for a
+        property that holds a table's row key or link key, and for a
+        ``new_name`` that a table cannot write (not an identifier, or reserved).
 
         v1: entity owners only. Relation-attribute evolution raises
         ``NotImplementedError`` — workaround is ``delete_all()`` followed by
@@ -1094,9 +1101,16 @@ class GraphRAG:
             [(owner_label, old_name)],
             f"rename_attribute({owner_label!r}, {old_name!r}, {new_name!r})",
         )
+        mappings = self._table_mappings_after(
+            owner_label,
+            old_name,
+            new_name,
+            f"rename_attribute({owner_label!r}, {old_name!r}, {new_name!r})",
+        )
         nodes_touched = await self._graph_store.rename_node_property(
             owner_label, old_name, new_name
         )
+        await self._replace_table_mappings(mappings)
         await self._ontology_store.rename_property_label(kind, owner_label, old_name, new_name)
         logger.info(
             "rename_attribute %s.%s → %s: %d nodes touched",
@@ -1106,6 +1120,46 @@ class GraphRAG:
             nodes_touched,
         )
         return await self._refresh_global_ontology()
+
+    def _table_mappings_after(
+        self, label: str, name: str, new_name: str | None, action: str
+    ) -> list[TableMapping]:
+        """The table mappings that write ``label.name``, as ``action`` leaves them.
+
+        Each one writes ``new_name`` instead, or nothing when it is ``None``.
+        Raises, before anything is written, if ``name`` is a key or a table
+        cannot write ``new_name``.
+        """
+        changed: list[TableMapping] = []
+        for mapping in self._global_ontology.tables:
+            keys = {(n.label, n.signed(n.key_property)) for n in record_mapping_for(mapping).nodes}
+            if (label, name) in keys:
+                raise ValueError(
+                    f"Cannot {action}: {mapping.source!r} stores its row key or a link key "
+                    f"as {label}.{name} and would write it again on the next ingest. "
+                    f"drop_table({mapping.source!r}) first."
+                )
+            if mapping.label != label:
+                continue
+            for prop in mapping.typed_properties:
+                if mapping.signed_name(prop) != name:
+                    continue
+                properties = dict(mapping.properties)
+                stored_as = dict(mapping.stored_as)
+                stored_as.pop(prop, None)
+                if new_name is None:
+                    del properties[prop]
+                elif new_name != f"{mapping.signature}__{prop}":
+                    stored_as[prop] = new_name
+                changed.append(
+                    dataclasses.replace(mapping, properties=properties, stored_as=stored_as)
+                )
+        return changed
+
+    async def _replace_table_mappings(self, mappings: list[TableMapping]) -> None:
+        for mapping in mappings:
+            await self._ontology_store.replace_table_mapping(mapping)
+            self._natural_mappings.pop(os.path.basename(os.path.normpath(mapping.source)), None)
 
     async def rename_relation(self, old: str, new: str) -> Ontology:
         """Rename a relation type. Recreates every ``[:old]`` edge as
@@ -1142,8 +1196,14 @@ class GraphRAG:
         the two steps leaves the data graph already cleaned and a retry
         completes the ontology side.
 
+        A table mapping that writes ``name`` stops declaring that property, so
+        re-ingests and later instances leave it out. The column stays in the
+        source file. A declaration passed as ``ontology=`` still wins over the
+        stored mapping, so update it in your code too.
+
         Refused while a relationship table resolves an endpoint by ``name``;
-        drop the relationship table first with :meth:`drop_table`.
+        drop the relationship table first with :meth:`drop_table`. Also refused
+        for a property that holds a table's row key or link key.
 
         v1: entity owners only. Relation-attribute evolution raises
         ``NotImplementedError`` — workaround is ``delete_all()`` followed by
@@ -1161,7 +1221,11 @@ class GraphRAG:
         self._refuse_removing_an_endpoint_key(
             [(owner_label, name)], f"drop_attribute({owner_label!r}, {name!r})"
         )
+        mappings = self._table_mappings_after(
+            owner_label, name, None, f"drop_attribute({owner_label!r}, {name!r})"
+        )
         nodes_touched = await self._graph_store.drop_node_property(owner_label, name)
+        await self._replace_table_mappings(mappings)
         await self._ontology_store.drop_entity_property(owner_label, name)
         logger.info("drop_attribute %s.%s: %d nodes touched", owner_label, name, nodes_touched)
         return await self._refresh_global_ontology()
