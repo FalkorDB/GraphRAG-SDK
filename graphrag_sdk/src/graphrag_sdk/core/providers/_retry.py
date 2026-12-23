@@ -305,7 +305,10 @@ _NON_TRANSIENT_STATUSES = frozenset({401, 403})
 _NON_TRANSIENT_STATUS_RE = re.compile(
     r"(?<!\d)(?:401|403)"
     r"(?!\d)(?!,\d)"  # not a longer or grouped number: 4019, 401,000
-    r"(?!\s*(?:\w+\s+){0,2}(?:tokens?|characters?|chars?)\b)"  # not a count
+    # Not a count. Only the plural unit, and at most two words before it:
+    # "401 tokens" and "401 input tokens" are lengths, while "401 invalid
+    # token" is a credential failure that the singular word must not hide.
+    r"(?!\s*(?:\w+\s+){0,2}(?:tokens|characters|chars)\b)"
 )
 #: Wording of a credential failure, whatever status the provider put on it.
 _NON_TRANSIENT_MARKERS = (
@@ -314,6 +317,7 @@ _NON_TRANSIENT_MARKERS = (
     "incorrect api key",
     "authentication",
     "unauthorized",
+    "forbidden",
     "permission denied",
     "invalid_api_key",
 )
@@ -333,10 +337,11 @@ def is_transient_embedding_error(exc: Exception) -> bool:
     if status in _NON_TRANSIENT_STATUSES:
         return False
     msg = str(exc).lower()
-    # A number in the message is read as a status only when the exception
-    # carries none: with one, that status decides, and the message is read
-    # for credential wording alone.
-    if status is None and _NON_TRANSIENT_STATUS_RE.search(msg):
+    # A 4xx status decides on its own. A status the provider could not map
+    # does not: LiteLLM raises ``APIConnectionError`` with ``status_code``
+    # 500 whatever the real reply was, so a gateway's 403 reaches us as a
+    # 500 whose text is the only place the status appears.
+    if (status is None or status >= 500) and _NON_TRANSIENT_STATUS_RE.search(msg):
         return False
     return not any(marker in msg for marker in _NON_TRANSIENT_MARKERS)
 

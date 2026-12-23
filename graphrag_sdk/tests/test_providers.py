@@ -304,8 +304,7 @@ class TestTransientEmbeddingError:
         from graphrag_sdk.core.providers._retry import is_transient_embedding_error
 
         exc = Exception(
-            "Error code: 400 - maximum context length is 8192 tokens, "
-            "the input has 14019 tokens"
+            "Error code: 400 - maximum context length is 8192 tokens, the input has 14019 tokens"
         )
         assert is_transient_embedding_error(exc) is True
 
@@ -335,6 +334,7 @@ class TestTransientEmbeddingError:
             status_code = 403
 
         assert is_transient_embedding_error(_Status("Forbidden")) is False
+
         # A 400 that names a credential failure in its text still counts.
         class _BadRequest(Exception):
             status_code = 400
@@ -363,6 +363,30 @@ class TestTransientEmbeddingError:
         assert is_transient_embedding_error(length_refusal) is True
         # The credential wording still counts whatever the status.
         assert is_transient_embedding_error(_BadRequest("authentication failed")) is False
+
+    def test_a_status_the_provider_could_not_map_lets_the_text_decide(self):
+        """LiteLLM's ``APIConnectionError`` carries ``status_code`` 500 whatever
+        the real reply was, so a gateway's 403 reaches us as a 500 whose text is
+        the only place the status appears."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _ConnectionError(Exception):
+            status_code = 500
+
+        exc = _ConnectionError("litellm.APIConnectionError: <title>403 Forbidden</title>")
+        assert is_transient_embedding_error(exc) is False
+        # A 500 that names no status is still worth retrying by splitting.
+        assert is_transient_embedding_error(_ConnectionError("upstream connect error")) is True
+
+    def test_a_singular_unit_word_does_not_hide_a_status(self):
+        """``401 invalid token`` names a credential failure, not a count."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception("401 invalid token")) is False
+        assert is_transient_embedding_error(Exception("403 expired access token")) is False
+        assert is_transient_embedding_error(Exception("403 Forbidden tokens")) is False
+        # A plural unit after the number is still a count.
+        assert is_transient_embedding_error(Exception("the input has 401 tokens")) is True
 
     @pytest.mark.parametrize(
         "message",
