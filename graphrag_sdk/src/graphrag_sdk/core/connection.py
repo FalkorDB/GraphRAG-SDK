@@ -88,6 +88,13 @@ class ConnectionConfig:
     ssl_keyfile: str | None = None
     ssl_check_hostname: bool = True
 
+    def __post_init__(self) -> None:
+        # ``_with_retries`` runs ``retry_count`` attempts in total, so a zero
+        # skipped the call and failed with "without an exception" - a failure
+        # that never happened. Reject it at construction instead.
+        if self.retry_count < 1:
+            raise ValueError("retry_count must be >= 1")
+
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> ConnectionConfig:
         """Create a ConnectionConfig from a ``redis://`` or ``rediss://`` URL.
