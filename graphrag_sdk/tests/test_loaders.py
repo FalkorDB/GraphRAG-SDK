@@ -138,6 +138,12 @@ class TestTextLoader:
         result = await loader.load(str(file), ctx)
         assert "café" in result.text
 
+    async def test_byte_order_mark_is_not_part_of_the_text(self, ctx, tmp_path):
+        file = tmp_path / "notes.txt"
+        file.write_bytes("Café notes".encode("utf-8-sig"))
+        result = await TextLoader().load(str(file), ctx)
+        assert result.text == "Café notes"
+
     async def test_document_info_has_uid(self, ctx, tmp_path):
         file = tmp_path / "uid.txt"
         file.write_text("content")
@@ -867,6 +873,22 @@ class TestMarkdownLoader:
         loader = MarkdownLoader()
         with pytest.raises(LoaderError, match="File not found"):
             await loader.load("/nonexistent.md", ctx)
+
+    async def test_byte_order_mark_does_not_hide_the_first_heading(self, ctx, tmp_path):
+        """A file saved as "UTF-8 with BOM" gives the same document as plain UTF-8."""
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        text = "# Handbook\n\nIntro.\n\n## Leave\n\nTwenty days.\n"
+        plain, marked = tmp_path / "plain.md", tmp_path / "marked.md"
+        plain.write_bytes(text.encode("utf-8"))
+        marked.write_bytes(text.encode("utf-8-sig"))
+
+        expected = await MarkdownLoader().load(str(plain), ctx)
+        result = await MarkdownLoader().load(str(marked), ctx)
+
+        assert result.text == text
+        assert result.elements == expected.elements
+        assert result.elements[-1].breadcrumbs == ["Handbook", "Leave"]
 
     async def test_undecodable_file_raises_loader_error(self, ctx, tmp_path):
         from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
