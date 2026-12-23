@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.8.1]
+## [1.9.0]
 
-This patch release restores the default GLiNER extractor on fresh installs
-with `torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
-document loading, and security.
+This release restores the default GLiNER extractor on fresh installs with
+`torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security. It is a minor release because the security
+hardening (#522) adds new public options (PDF, Markdown and MCP limits and
+`max_rows=`). 1.8.1 was never released.
 
 ### Fixed
 
@@ -116,6 +118,29 @@ document loading, and security.
   no attribute 'script'`) and ingestion with the default extractor failed. The
   SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
   `"torch<2.16"` to work around it.
+- **The toolkit's and MCP server's `ingest` no longer report a document as
+  ingested when its model calls failed.** With a key the model provider
+  rejected, the local entity step still wrote entities, every LLM and
+  embedding call failed, and the pipeline withheld the content hash and logged
+  "left incomplete writes", yet `ingest` replied `"status": "ingested"` with
+  `"failed": 0`. A document stored with writes missing now has the status
+  `incomplete` (for text, and per file in `documents`) and an `incomplete`
+  field: the chunks whose entity extraction failed (`extraction_failed`),
+  whose relation extraction failed (`relations_failed`, excluding chunks
+  counted in `extraction_failed`), that were skipped by the extraction
+  latency budget (`chunks_skipped`), and that this run did not embed
+  (`not_embedded`), along with each reported shortfall (`reported`). The hint
+  distinguishes possible local extractor, provider, and database causes
+  without diagnosing them from the counts. Retrying reprocesses the input;
+  allow more time if extraction hit the latency budget. For a batch, the
+  hint names only the incomplete files to retry. The
+  call still succeeds rather than returning an error, since the document's
+  other writes were made. `GraphRAG.ingest()` still returns without raising;
+  its result gains `metadata["chunks_embedded"]`, the chunks this run
+  embedded, beside `chunks_indexed`, which counts the chunks written to the
+  graph. The key is absent when the document was skipped as unchanged, when
+  the chunker produced no chunks, or when there is no embedder; read it with
+  `.get()`.
 
 ### Security
 

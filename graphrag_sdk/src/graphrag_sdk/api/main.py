@@ -3817,16 +3817,14 @@ class GraphRAG:
         parent_ctx = ctx or Context()
         sem = asyncio.Semaphore(max_concurrency)
 
-        def _failed(src: str, exc: Exception) -> Exception:
-            logger.warning(
-                "Ingestion failed for source %r: %s: %s",
-                src,
-                type(exc).__name__,
-                exc,
-            )
+        def _failed(index: int, exc: Exception) -> Exception:
+            # A source path, or an error message that echoes it, can carry
+            # private data: log only its position and the error class. The
+            # caller gets the exception itself in the result.
+            logger.warning("Ingestion failed for batch source #%d (%s)", index, type(exc).__name__)
             return exc
 
-        async def _one(src: str) -> IngestionResult | _DeferredReplacement | Exception:
+        async def _one(index: int, src: str) -> IngestionResult | _DeferredReplacement | Exception:
             async with sem:
                 try:
                     return await self._ingest_single(
@@ -3843,22 +3841,22 @@ class GraphRAG:
                         _defer_replacement=True,
                     )
                 except Exception as exc:
-                    return _failed(src, exc)
+                    return _failed(index, exc)
 
         first: list[IngestionResult | _DeferredReplacement | Exception | None] = list(
-            await asyncio.gather(*[_one(s) for s in sources])
+            await asyncio.gather(*[_one(i, s) for i, s in enumerate(sources)])
         )
         # Replacements run after every other ingest of the batch has finished,
         # one at a time: see _DeferredReplacement.
         results: list[IngestionResult | Exception] = []
-        for i, src in enumerate(sources):
+        for i in range(len(sources)):
             outcome = first[i]
             first[i] = None
             if isinstance(outcome, _DeferredReplacement):
                 try:
                     outcome = await outcome.run()
                 except Exception as exc:
-                    outcome = _failed(src, exc)
+                    outcome = _failed(i, exc)
             results.append(outcome)
 
         # Post-batch: only run ensure_indices and config write if at least

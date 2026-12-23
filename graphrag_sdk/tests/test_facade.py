@@ -1587,9 +1587,13 @@ class TestGraphRAGBatchIngestPartialFailure:
         assert isinstance(results[0], IngestionResult)
         assert isinstance(results[1], Exception)
 
-        # Per-source failure logged at WARNING
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("missing.txt" in r.getMessage() for r in warnings)
+        # Per-source failure logged at WARNING, by position and error class
+        # only: the path, or an error message echoing it, may be private.
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        failure_logs = [m for m in warnings if "batch source #1" in m]
+        assert failure_logs and type(results[1]).__name__ in failure_logs[0]
+        assert not any("missing.txt" in m for m in warnings)
+        assert "missing.txt" in str(results[1])  # the caller still gets the error
 
     async def test_all_sources_fail_skips_post_batch_steps(self, graphrag):
         """If every source fails, ensure_indices/_write_graph_config must not run."""
@@ -2281,7 +2285,7 @@ class TestGraphRAGUpdate:
 
         assert result.no_op is False
         assert result.replaced_existing is True
-        assert any(s.startswith("chunks indexed 0/") for s in result.metadata["incomplete_writes"])
+        assert any(s.startswith("chunks embedded 0/") for s in result.metadata["incomplete_writes"])
         # The cutover still happens — crash-safety is untouched — but uncertified.
         graphrag._graph_store.rollforward_cutover.assert_awaited_once()
         assert graphrag._graph_store.rollforward_cutover.await_args.kwargs["content_hash"] is None
