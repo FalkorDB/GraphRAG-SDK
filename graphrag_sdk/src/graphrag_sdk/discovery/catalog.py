@@ -196,6 +196,9 @@ class DBpediaCatalog(Catalog):
         if cached is not None:
             return list(cached)
         types = self._query_dbpedia_types(name)
+        if types is None:
+            # Not an answer about ``name``: leave it uncached so a later call asks again.
+            return []
         with self._lock:
             self._entity_cache[name] = types
         return list(types)
@@ -255,9 +258,10 @@ class DBpediaCatalog(Catalog):
 
     # ── DBpedia SPARQL: link_entity helper ────────────────────────
 
-    def _query_dbpedia_types(self, name: str) -> list[str]:
+    def _query_dbpedia_types(self, name: str) -> list[str] | None:
         """SPARQL DBpedia for an entity matching ``name`` and return
-        the local names of its ``dbo:`` types.
+        the local names of its ``dbo:`` types, or ``None`` when the
+        lookup failed.
 
         We map ``http://dbpedia.org/ontology/Person`` → ``"Person"`` —
         the local name. Schema.org and DBpedia ontology types share the
@@ -288,7 +292,7 @@ class DBpediaCatalog(Catalog):
                 name,
                 exc,
             )
-            return []
+            return None
         bindings = payload.get("results", {}).get("bindings", [])
         types: list[str] = []
         seen: set[str] = set()

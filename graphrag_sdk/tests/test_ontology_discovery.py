@@ -1686,6 +1686,43 @@ class TestDBpediaCatalog:
             again.clear()
             assert cat.link_entity("Einstein") == ["Person"]
 
+    def test_link_entity_asks_again_after_a_failed_lookup(self, tmp_path) -> None:
+        """A failed request says nothing about the name, so it is not cached as a miss."""
+        from unittest.mock import MagicMock, patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        answer = _make_mock_urlopen(sparql_types_for={"Einstein": ["Person"]})
+        responses = iter([TimeoutError("timed out"), answer])
+
+        def flaky(*args, **kwargs):
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response(*args, **kwargs)
+
+        spy = MagicMock(side_effect=flaky)
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=spy):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            assert cat.link_entity("Einstein") == []
+            assert cat.link_entity("Einstein") == ["Person"]
+            # The answer is cached as usual.
+            assert cat.link_entity("Einstein") == ["Person"]
+        assert spy.call_count == 2
+
+    def test_link_entity_caches_a_name_dbpedia_does_not_know(self, tmp_path) -> None:
+        """An empty answer is an answer: it is cached like any other."""
+        from unittest.mock import MagicMock, patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        spy = MagicMock(side_effect=_make_mock_urlopen())
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=spy):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            assert cat.link_entity("Someone Not In KB") == []
+            assert cat.link_entity("Someone Not In KB") == []
+        assert spy.call_count == 1
+
     def test_lookup_returns_schema_org_provenance(self, catalog) -> None:
         """Person comes from Schema.org's JSON-LD vocabulary."""
         person = catalog.lookup("Person")
