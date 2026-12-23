@@ -2053,3 +2053,75 @@ class TestTheFinalizeReminderCountsTables:
 
         assert result.relationships_written == 1
         assert rag._docs_since_dedup == 0
+
+
+# ── Renaming or dropping a mapped attribute (issue #434) ──────────
+
+
+_STAFF = TableMapping(
+    source="employees.csv",
+    label="Person",
+    key="employee_id",
+    name="full_name",
+    properties={"age": Column("age", "INTEGER")},
+    standalone=True,
+)
+
+
+def _write_staff(path, age: int) -> str:
+    path.write_text(f"employee_id,full_name,age\nE-1,Alice,{age}\n", encoding="utf-8")
+    return str(path)
+
+
+async def _alice(rag) -> dict:
+    result = await rag._conn.query("MATCH (p:Person {name: 'Alice'}) RETURN properties(p)")
+    return result.result_set[0][0]
+
+
+async def _person_attributes(rag) -> set[str]:
+    ontology = await rag.get_ontology()
+    person = next(e for e in ontology.entities if e.label == "Person")
+    return {p.name for p in person.properties}
+
+
+@pytest.mark.parametrize("new_name", ["years", "employees__years"])
+async def test_a_renamed_table_attribute_stays_renamed_on_reopen(
+    real_falkordb_rag_factory, llm, tmp_path, new_name
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.rename_attribute("Person", "employees__age", new_name)
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), connection=first._conn.config
+    )
+    await reopened.ingest(_write_staff(csv, 31))
+
+    alice = await _alice(reopened)
+    assert alice[new_name] == 31
+    assert "employees__age" not in alice
+    attributes = await _person_attributes(reopened)
+    assert new_name in attributes
+    assert "employees__age" not in attributes
+
+
+async def test_a_dropped_table_attribute_stays_dropped_on_reopen(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.drop_attribute("Person", "employees__age")
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), connection=first._conn.config
+    )
+    await reopened.ingest(_write_staff(csv, 31))
+
+    assert "employees__age" not in await _alice(reopened)
+    assert "employees__age" not in await _person_attributes(reopened)

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Renamed or dropped table attributes stay that way**
+  ([#434](https://github.com/FalkorDB/GraphRAG-SDK/issues/434)).
+  `rename_attribute()` and `drop_attribute()` now update the stored table
+  mapping, so a re-ingest or a new instance no longer restores the old name. A
+  rename is recorded in the new `TableMapping.stored_as` field. Both calls now
+  raise `ValueError` for a property that holds a table's row key or link key.
+  If you declare the table with `ontology=`, update that declaration as well.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with

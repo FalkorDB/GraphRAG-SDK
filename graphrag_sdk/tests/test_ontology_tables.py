@@ -11,11 +11,15 @@ The store tests require ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
-from graphrag_sdk import Column, Entity, Link, Ontology
+from graphrag_sdk import Attribute, Column, Entity, GraphRAG, Link, Ontology
+from graphrag_sdk.core.connection import ConnectionConfig
 from graphrag_sdk.core.tables import MappingError, TableMapping, safe_property_name, signature_for
 from graphrag_sdk.discovery.pipeline import _ensure_sdk_managed_attributes
+from graphrag_sdk.ingestion.mapping import record_mapping_for
 
 HR = TableMapping(
     source="hr.csv",
@@ -75,7 +79,8 @@ class TestEveryFieldIsPersisted:
 
         with open(ontology_store.__file__) as source:
             text = source.read()
-        skip = {"properties", "links"}  # their own nodes, not scalar properties
+        # Their own nodes, or (stored_as) a property of one, not t.<field>.
+        skip = {"properties", "links", "stored_as"}
         missing = [
             field.name
             for field in dataclasses.fields(TableMapping)
@@ -596,3 +601,73 @@ class TestTheKeyDefaultsToTheName:
             [compute_entity_id("Northwind Energy", "Organization"), "Northwind Energy", "Norway"]
         ]
         await rag.close()
+
+
+class TestRenameAndDropReachTheMapping:
+    """``rename_attribute`` / ``drop_attribute`` rewrite the stored mapping, or a
+    later instance registers it again and brings the old attribute back.
+    """
+
+    @pytest.fixture
+    def rag(self, mock_connection, llm, embedder):
+        mock_connection.config = ConnectionConfig(graph_name="unit-test")
+        rag = GraphRAG(connection=mock_connection, llm=llm, embedder=embedder)
+        rag._global_ontology = Ontology(
+            entities=[
+                Entity(
+                    label="Person",
+                    properties=[
+                        Attribute(name="hr__employee_id", type="STRING"),
+                        Attribute(name="hr__age", type="INTEGER"),
+                    ],
+                )
+            ],
+            tables=[
+                TableMapping(
+                    source="hr.csv",
+                    label="Person",
+                    key="employee_id",
+                    name="full_name",
+                    properties={"age": Column("age", "INTEGER")},
+                    standalone=True,
+                )
+            ],
+        )
+        rag._ontology_initialized = True
+        rag._graph_store.rename_node_property = AsyncMock(return_value=1)
+        rag._graph_store.drop_node_property = AsyncMock(return_value=1)
+        rag._ontology_store.rename_property_label = AsyncMock()
+        rag._ontology_store.drop_entity_property = AsyncMock()
+        rag._ontology_store.replace_table_mapping = AsyncMock()
+        rag._ontology_store.load = AsyncMock(return_value=rag._global_ontology)
+        return rag
+
+    async def test_rename_stores_the_new_name_on_the_column(self, rag):
+        await rag.rename_attribute("Person", "hr__age", "years")
+
+        (stored,) = rag._ontology_store.replace_table_mapping.await_args.args
+        assert stored.signed_name("age") == "years"
+        written = record_mapping_for(stored).nodes[0]
+        assert written.signed("age") == "years"
+
+    async def test_drop_removes_the_column_from_the_mapping(self, rag):
+        await rag.drop_attribute("Person", "hr__age")
+
+        (stored,) = rag._ontology_store.replace_table_mapping.await_args.args
+        assert stored.properties == {}
+
+    @pytest.mark.parametrize("call", ["drop_attribute", "rename_attribute"])
+    async def test_the_key_column_is_refused(self, rag, call):
+        extra = ("badge",) if call == "rename_attribute" else ()
+        with pytest.raises(ValueError, match=r"'hr\.csv' stores its row key"):
+            await getattr(rag, call)("Person", "hr__employee_id", *extra)
+
+        rag._graph_store.rename_node_property.assert_not_awaited()
+        rag._graph_store.drop_node_property.assert_not_awaited()
+
+    @pytest.mark.parametrize("new_name", ["entity_key", "age in years"])
+    async def test_a_name_a_table_cannot_write_is_refused(self, rag, new_name):
+        with pytest.raises(ValueError, match="cannot be written by a table"):
+            await rag.rename_attribute("Person", "hr__age", new_name)
+
+        rag._graph_store.rename_node_property.assert_not_awaited()
