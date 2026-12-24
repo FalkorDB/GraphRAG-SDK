@@ -68,6 +68,7 @@ class TestTypesAreReadNotGuessed:
             ["12\u00a034", "56\u00a078"],
             ["20240101_123456", "20240102_080000"],
             ["20240101 123456", "20240102 080000"],
+            [" 20240101_123456 ", "\t20240102_080000\n"],
         ],
     )
     def test_a_code_that_parses_as_a_number_stays_text(self, values):
@@ -75,6 +76,11 @@ class TestTypesAreReadNotGuessed:
         loses its spaces and its plus: the text the file held is gone. Read as
         DATE, "20240101_123456" loses everything after the day."""
         rows = [{"c": v} for v in values]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
+
+    def test_a_long_run_of_spaces_in_a_code_is_read_in_linear_time(self):
+        """With quadratic backtracking this value would take minutes."""
+        rows = [{"c": "1_" + " " * 200_000 + "X"}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
 
     @pytest.mark.parametrize(

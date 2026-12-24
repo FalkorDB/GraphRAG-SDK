@@ -83,8 +83,9 @@ _SPACED_THOUSANDS = re.compile(
     r"^\s*[-+]?[1-9]\d{0,2}([ \u00a0]\d{3})+([.,]\d+)?([eE][-+]?\d+)?\s*$"
 )
 # A code of digits alone. Since Python 3.11 "20240101_123456" also parses as a
-# date with a time, and a DATE would keep only its day.
-_DIGIT_CODE = re.compile(r"^\s*[-+]?\d[\d_ \u00a0]*([.,]\d+)?\s*$")
+# date with a time, and a DATE would keep only its day. Matched on stripped text:
+# a trailing \s* would overlap with the spaces inside and backtrack quadratically.
+_DIGIT_CODE = re.compile(r"^[-+]?\d[\d_ \u00a0]*([.,]\d+)?$")
 
 
 def _is_code(value: str) -> bool:
@@ -107,7 +108,7 @@ def _types_holding(values: list[str]) -> frozenset[str]:
     # lose their leading zeros or spaces on the way. That is a code, not a quantity.
     codes = [str(value) for value in filled if _is_code(str(value))]
     lossy = {"INTEGER", "FLOAT"} if codes else set()
-    if any(_DIGIT_CODE.match(code) for code in codes):
+    if any(_DIGIT_CODE.match(code.strip()) for code in codes):
         lossy.add("DATE")
     for candidate in _TYPE_ORDER:
         if candidate == "STRING" or candidate in lossy:
