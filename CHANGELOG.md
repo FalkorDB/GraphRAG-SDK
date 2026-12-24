@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `LiteLLM` and `OpenRouterLLM` no longer fail on models that answer HTTP 400
+  "`temperature` is deprecated for this model" (newer Claude models): the request
+  is sent again without a temperature, as for other rejected parameters.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with

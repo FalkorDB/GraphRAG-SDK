@@ -30,10 +30,11 @@ REASONING_NAME_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6")
 
 # Wording of a rejected parameter: LiteLLM's own check ("gpt-5.5 doesn't
 # support temperature=0.0 …", "O-series models don't support temperature=0.0")
-# and OpenAI / Azure 400 answers ("Unsupported value: 'temperature' does not
-# support 0.0 …", "Unsupported parameter: 'max_tokens' is not supported …").
+# OpenAI / Azure 400 answers ("Unsupported value: 'temperature' does not
+# support 0.0 …", "Unsupported parameter: 'max_tokens' is not supported …") and
+# Anthropic's ("`temperature` is deprecated for this model.").
 _REJECTION_RE = re.compile(
-    r"unsupported|not supported|does not support|doesn't support|don't support",
+    r"unsupported|not supported|does not support|doesn't support|don't support|is deprecated",
     re.IGNORECASE,
 )
 # Whole names only: ``max_completion_tokens`` must not read as ``max_tokens``.
@@ -58,7 +59,7 @@ def rejected_params(exc: BaseException) -> set[str]:
     Only a 400 answer counts (LiteLLM's ``UnsupportedParamsError`` and the
     ``BadRequestError`` of LiteLLM and the OpenAI SDK all carry
     ``status_code == 400``), and only when its message says a parameter is
-    not supported.
+    not supported or is deprecated.
     """
     if getattr(exc, "status_code", None) != 400:
         return set()
