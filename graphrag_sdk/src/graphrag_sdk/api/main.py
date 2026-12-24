@@ -13,7 +13,7 @@ import logging
 import os
 import re
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal, NoReturn, overload
 from uuid import uuid4
 
@@ -60,6 +60,7 @@ from graphrag_sdk.core.models import (
 )
 from graphrag_sdk.core.providers import Embedder, LLMInterface
 from graphrag_sdk.core.tables import RelationshipMapping, TableMapping
+from graphrag_sdk.core.write_lock import DocumentLocks, IngestWriteLock
 from graphrag_sdk.discovery import SchemaExtensionProposal, suggest_extensions
 from graphrag_sdk.ingestion.backfill import (
     BackfillExecutor,
@@ -281,6 +282,26 @@ _QUESTION_REWRITE_PROMPT = (
 )
 
 
+def _record_identity(record: Any) -> tuple[str | None, str | None] | None:
+    """What an ingest's new/unchanged/changed decision depended on."""
+    if record is None:
+        return None
+    return (record.content_hash or None, record.path or None)
+
+
+@dataclasses.dataclass(frozen=True)
+class _DeferredReplacement:
+    """A changed document's replacement, held back by a batch ingest.
+
+    ``update()``'s orphan cleanup deletes an entity no chunk mentions, which is
+    also the state of an entity an ingest running beside it has written but not
+    yet linked. So a batch runs its replacements after its other ingests, one at
+    a time, as ``apply_changes()`` does.
+    """
+
+    run: Callable[[], Awaitable[IngestionResult]]
+
+
 class GraphRAG:
     """The main user-facing class for GraphRAG operations.
 
@@ -395,6 +416,8 @@ class GraphRAG:
         # Set by ingest(auto=True): update() then warns when it re-extracts
         # with the default strategies instead of a plan.
         self._planned_ingest = False
+        self._write_lock_held: tuple[asyncio.AbstractEventLoop, IngestWriteLock] | None = None
+        self._document_locks_held: tuple[asyncio.AbstractEventLoop, DocumentLocks] | None = None
         self._finalize_reminder_emitted = False
 
         # Persistent ontology graph (``<data_graph>__ontology``). Always-on,
@@ -2238,6 +2261,19 @@ class GraphRAG:
         unchanged content under a new ontology, chunker or extractor use
         ``update(..., force=True)``.
 
+        Re-ingesting a document whose text *changed* replaces it: the call
+        is routed through :meth:`update`, so the old chunks, and the
+        entities and facts only they supported, are removed rather than
+        kept beside the new version. The result is then an
+        :class:`UpdateResult` (``replaced_existing=True``). A stored
+        document without a content hash (written by an SDK before 1.1.0,
+        or by a run that reported incomplete writes) is replaced the same
+        way, since its content cannot be compared. A batch runs its
+        replacements after its other sources, one at a time. Unlike a direct
+        ``update()``, a chunk that fails extraction does not raise: as for
+        any ingest, the document is stored without a hash and the next
+        ingest repairs it.
+
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
             cross-document deduplication, entity/relationship embeddings,
@@ -2501,7 +2537,7 @@ class GraphRAG:
         # ``DocumentInfo.path`` for provenance, and never reads from disk.
         resolved_id = self._resolve_document_id(source, text, document_id)
         effective_source = source if text is None else resolved_id
-        return await self._ingest_single(
+        single = await self._ingest_single(
             effective_source,
             text=text,
             document_id=resolved_id,
@@ -2513,6 +2549,8 @@ class GraphRAG:
             planner=planner,
             ctx=ctx,
         )
+        assert not isinstance(single, _DeferredReplacement)
+        return single
 
     @staticmethod
     def _check_no_pending_marker(document_id: str) -> None:
@@ -3100,7 +3138,7 @@ class GraphRAG:
         # that crashed past its commit marker still shows a Document, and a
         # cutover that crashed mid-way shows none. Read after recovery, the
         # record says what is actually there.
-        await self._phase0_recover_prior_operations(resolved_id, ctx)
+        await self._recover_before_ingest(resolved_id, ctx)
         existing_record = await self._graph_store.get_document_record(resolved_id)
         # Same guard the prose path applies. Without it a stable
         # document_id silently rebinds to a different file: measured, a renamed
@@ -3167,14 +3205,26 @@ class GraphRAG:
                 # pointing at the previous — possibly deleted — export.
                 await self._graph_store.set_document_path(resolved_id, source)
             return resynced
-        return await self._write_structured_source(
+        written = await self._write_structured_source(
             source,
             mapping,
             document_id=resolved_id,
             record_loader=record_loader,
             strict=strict,
             ctx=ctx,
+            _only_if_absent=True,
         )
+        if written is None:
+            # Written by an update while this waited for the lock: re-sync it.
+            return await self._ingest_structured(
+                source,
+                mapping,
+                document_id=document_id,
+                record_loader=record_loader,
+                strict=strict,
+                ctx=ctx,
+            )
+        return written
 
     async def _write_structured_source(
         self,
@@ -3185,8 +3235,12 @@ class GraphRAG:
         record_loader: RecordLoaderStrategy | None = None,
         strict: bool = False,
         ctx: Context | None = None,
-    ) -> StructuredIngestionResult:
+        _only_if_absent: bool = False,
+    ) -> StructuredIngestionResult | None:
         """Ingest a structured source through the deterministic write path.
+
+        With ``_only_if_absent``, returns None without writing when the
+        document exists once the write lock is held.
 
         Registers the mapping's ontology first. That is what makes the source
         queryable: the ontology store is what retrieval reads, so declaring that
@@ -3217,13 +3271,17 @@ class GraphRAG:
         # list of links. The write path wants it flattened into nodes and edges
         # with each link's target as a reference node, which is also where the
         # source's signature is stamped on.
-        result = await pipeline.run(
-            source,
-            record_mapping_for(mapping),
-            ctx,
-            document_id=document_id,
-            strict=strict,
-        )
+        async with self._write_lock().shared():
+            if _only_if_absent and document_id is not None:
+                if await self._graph_store.get_document_record(document_id) is not None:
+                    return None
+            result = await pipeline.run(
+                source,
+                record_mapping_for(mapping),
+                ctx,
+                document_id=document_id,
+                strict=strict,
+            )
         # A table's rows are entities like any document's, and only finalize()
         # resolves them against the rest of the graph. Arm the reminder the same
         # way the prose path does; see _warn_if_finalize_missing.
@@ -3306,13 +3364,14 @@ class GraphRAG:
             stale_properties.update(
                 previous.signed_name(prop) for prop in previous.typed_properties
             )
-        result = await pipeline.run(
-            source,
-            mapping,
-            ctx,
-            strict=strict,
-            stale_properties=sorted(stale_properties),
-        )
+        async with self._write_lock().shared():
+            result = await pipeline.run(
+                source,
+                mapping,
+                ctx,
+                strict=strict,
+                stale_properties=sorted(stale_properties),
+            )
         if not result.incomplete_writes:
             current_relation_properties = {
                 (relationship_type, mapping.signed_name(prop))
@@ -3470,6 +3529,29 @@ class GraphRAG:
         *,
         text: str | None = None,
         document_id: str | None = None,
+        **kwargs: Any,
+    ) -> IngestionResult | _DeferredReplacement:
+        """:meth:`_ingest_document`, one ingest of a document id at a time.
+
+        Two ingests of an id not stored yet would both find no document and
+        write their chunks side by side. An update holding the write lock alone
+        already excludes every other write, so its fall-through ingest does not
+        wait.
+        """
+        if self._write_lock().held_alone_by_current_task():
+            return await self._ingest_document(source, text=text, document_id=document_id, **kwargs)
+        resolved_id = document_id or self._resolve_document_id(
+            source if text is None else None, text, None
+        )
+        async with self._document_locks().hold(resolved_id):
+            return await self._ingest_document(source, text=text, document_id=document_id, **kwargs)
+
+    async def _ingest_document(
+        self,
+        source: str,
+        *,
+        text: str | None = None,
+        document_id: str | None = None,
         loader: LoaderStrategy | None = None,
         chunker: ChunkingStrategy | None = None,
         extractor: ExtractionStrategy | None = None,
@@ -3478,7 +3560,9 @@ class GraphRAG:
         planner: IngestionPlanner | None = None,
         ctx: Context | None = None,
         _skip_post: bool = False,
-    ) -> IngestionResult:
+        _defer_replacement: bool = False,
+        _loaded_document: DocumentOutput | None = None,
+    ) -> IngestionResult | _DeferredReplacement:
         """Ingest a single source document.
 
         Args:
@@ -3487,9 +3571,17 @@ class GraphRAG:
                 the same rules as the public ``ingest()``.
             _skip_post: Internal flag — when True, skips ensure_indices
                 and config write (caller handles them after the batch).
+            _defer_replacement: Internal flag — when True, a document that
+                must be replaced is returned as a :class:`_DeferredReplacement`
+                for the caller to run once no other ingest is writing.
+            _loaded_document: Internal — the source as :meth:`update` already
+                loaded it (with any Markdown elements a structural plan
+                parsed), written as is rather than loaded again.
         """
         if ctx is None:
             ctx = Context()
+        # A retry re-plans from what the caller passed, not what a plan chose.
+        caller_strategies = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
 
         # Auto-detect loader from file extension. Shared with update()'s
         # Phase 1 via _default_loader_for so the rule lives in one place.
@@ -3506,7 +3598,7 @@ class GraphRAG:
         # id, finish that recovery before starting a fresh ingest. Cheap
         # (a few Cypher round-trips with empty result sets) on the common
         # path where no recovery is needed.
-        await self._phase0_recover_prior_operations(resolved_id, ctx)
+        await self._recover_before_ingest(resolved_id, ctx)
         # Path-conflict guard: refuse to silently rebind an existing id to a
         # different source path. Catches accidental aliasing across files;
         # legitimate rebinds should go through ``update()``.
@@ -3545,15 +3637,21 @@ class GraphRAG:
         # strategies the caller did not pass explicitly. Explicit overrides
         # always win; planner errors fall back to the per-strategy defaults
         # below (build via `or ...`), so behavior is never silently lost.
-        preloaded_document: DocumentOutput | None = None
+        preloaded_document = _loaded_document
         plan_report: dict[str, Any] | None = None
         needs_plan = auto and (chunker is None or extractor is None or resolver is None)
         unchanged = False
-        if needs_plan and existing is not None and existing.content_hash:
+        changed = False
+        if existing is not None:
             # Re-ingest of content the graph already holds is a no-op in the
             # pipeline (no provider calls), so check it before planning: the
             # planner would otherwise spend an LLM call on a skipped document.
-            # The file is loaded here once and reused by the pipeline.
+            # Anything else is a replacement, which only update() does: the
+            # pipeline would write the new chunks beside the old ones. That
+            # includes a document stored without a hash (an older SDK, or a
+            # write that came up short): its chunks may carry the ids of an
+            # update's pending document, which an in-place re-run would not
+            # match. The file is loaded here once and reused by either path.
             if text is not None:
                 current_text = text
             else:
@@ -3567,7 +3665,31 @@ class GraphRAG:
                     # (or planning) a document that cannot be loaded only
                     # repeats the failure.
                     _raise_load_failure(exc)
-            unchanged = content_hash(current_text) == existing.content_hash
+            unchanged = bool(existing.content_hash) and (
+                content_hash(current_text) == existing.content_hash
+            )
+            changed = not unchanged
+            if changed and _defer_replacement:
+                # Deferred as the source alone, loaded again when it runs, so a
+                # batch never holds every changed document in memory at once.
+                async def rerun() -> IngestionResult:
+                    replaced = await self._ingest_single(
+                        source,
+                        text=text,
+                        document_id=resolved_id,
+                        loader=loader,
+                        chunker=chunker,
+                        extractor=extractor,
+                        resolver=resolver,
+                        auto=auto,
+                        planner=planner,
+                        ctx=ctx,
+                        _skip_post=_skip_post,
+                    )
+                    assert not isinstance(replaced, _DeferredReplacement)
+                    return replaced
+
+                return _DeferredReplacement(rerun)
         if needs_plan and not unchanged:
             plan_report = {}
             (
@@ -3598,6 +3720,46 @@ class GraphRAG:
             }
             chunker = self._chunk_budget(planner, chunker, plan_report)
 
+        if changed:
+            async with self._write_lock().exclusive():
+                # An update may have rebound or rewritten this id while the
+                # ingest waited; the path guard and decision above are then stale.
+                now = await self._graph_store.get_document_record(resolved_id)
+                moved = _record_identity(now) != _record_identity(existing)
+                if not moved:
+                    replaced: IngestionResult = await self._update(
+                        source if text is None else None,
+                        text=text,
+                        document_id=resolved_id,
+                        loader=loader,
+                        chunker=chunker,
+                        extractor=extractor,
+                        resolver=resolver,
+                        ctx=ctx,
+                        loaded_document=preloaded_document,
+                        # Deleted while this waited for the lock: write it afresh.
+                        if_missing="ingest",
+                        require_complete_extraction=False,
+                    )
+            if moved:
+                return await self._ingest_single(
+                    source,
+                    text=text,
+                    document_id=resolved_id,
+                    loader=loader,
+                    **caller_strategies,
+                    auto=auto,
+                    planner=planner,
+                    ctx=ctx,
+                    _skip_post=_skip_post,
+                    _defer_replacement=_defer_replacement,
+                )
+            if plan_report is not None:
+                replaced.metadata["plan"] = plan_report
+            if not _skip_post:
+                await self._write_graph_config()
+            return replaced
+
         pipeline = IngestionPipeline(
             loader=loader or TextLoader(),
             chunker=chunker or SentenceTokenCapChunking(),
@@ -3614,15 +3776,34 @@ class GraphRAG:
         # In text mode a preloaded document carries the Markdown elements the
         # planner parsed from the text for a structural plan; its text is the
         # caller's text, so identity and content hash are unchanged.
-        if preloaded_document is not None:
-            result = await pipeline.run(
-                source, ctx, document_info=doc_info, loaded_document=preloaded_document
+        async with self._write_lock().shared():
+            # An update may have written this id while the ingest waited for the
+            # lock; the new-or-unchanged decision above is then stale.
+            now = await self._graph_store.get_document_record(resolved_id)
+            stale = _record_identity(now) != _record_identity(existing)
+            if not stale:
+                if preloaded_document is not None:
+                    result = await pipeline.run(
+                        source, ctx, document_info=doc_info, loaded_document=preloaded_document
+                    )
+                else:
+                    result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
+        if stale:
+            return await self._ingest_single(
+                source,
+                text=text,
+                document_id=resolved_id,
+                loader=loader,
+                **caller_strategies,
+                auto=auto,
+                planner=planner,
+                ctx=ctx,
+                _skip_post=_skip_post,
+                _defer_replacement=_defer_replacement,
             )
-        else:
-            result = await pipeline.run(source, ctx, text=text, document_info=doc_info)
         if plan_report is not None:
             result.metadata["plan"] = plan_report
-        elif unchanged:
+        elif unchanged and needs_plan:
             given = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
             result.metadata["plan"] = {
                 "planner": None,
@@ -3678,7 +3859,14 @@ class GraphRAG:
         parent_ctx = ctx or Context()
         sem = asyncio.Semaphore(max_concurrency)
 
-        async def _one(src: str) -> IngestionResult | Exception:
+        def _failed(index: int, exc: Exception) -> Exception:
+            # A source path, or an error message that echoes it, can carry
+            # private data: log only its position and the error class. The
+            # caller gets the exception itself in the result.
+            logger.warning("Ingestion failed for batch source #%d (%s)", index, type(exc).__name__)
+            return exc
+
+        async def _one(index: int, src: str) -> IngestionResult | _DeferredReplacement | Exception:
             async with sem:
                 try:
                     return await self._ingest_single(
@@ -3692,19 +3880,26 @@ class GraphRAG:
                         planner=planner,
                         ctx=parent_ctx.child(),
                         _skip_post=True,
+                        _defer_replacement=True,
                     )
                 except Exception as exc:
-                    logger.warning(
-                        "Ingestion failed for source %r: %s: %s",
-                        src,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return exc
+                    return _failed(index, exc)
 
-        results: list[IngestionResult | Exception] = list(
-            await asyncio.gather(*[_one(s) for s in sources])
+        first: list[IngestionResult | _DeferredReplacement | Exception | None] = list(
+            await asyncio.gather(*[_one(i, s) for i, s in enumerate(sources)])
         )
+        # Replacements run after every other ingest of the batch has finished,
+        # one at a time: see _DeferredReplacement.
+        results: list[IngestionResult | Exception] = []
+        for i in range(len(sources)):
+            outcome = first[i]
+            first[i] = None
+            if isinstance(outcome, _DeferredReplacement):
+                try:
+                    outcome = await outcome.run()
+                except Exception as exc:
+                    outcome = _failed(i, exc)
+            results.append(outcome)
 
         # Post-batch: only run ensure_indices and config write if at least
         # one source succeeded — otherwise nothing was written and the
@@ -4298,6 +4493,23 @@ class GraphRAG:
     # the prior name. Cheap to keep, single line.
     _phase0_recover_prior_pending = _phase0_recover_prior_operations
 
+    async def _recover_before_ingest(self, resolved_id: str, ctx: Context) -> None:
+        """Phase 0 for an ingest, run under :meth:`_write_lock` alone.
+
+        Recovery can delete orphaned entities, so like an update it waits for
+        the running ingests. The lock is only taken when there is something to
+        recover; Phase 0 checks again once it holds it.
+        """
+        store = self._graph_store
+        if (
+            not await store.has_pending_delete(resolved_id)
+            and await store.find_pending(resolved_id) is None
+            and await store.get_cleanup_state(resolved_id) is None
+        ):
+            return
+        async with self._write_lock().exclusive():
+            await self._phase0_recover_prior_operations(resolved_id, ctx)
+
     async def update(
         self,
         source: str | None = None,
@@ -4451,12 +4663,83 @@ class GraphRAG:
             because the id was unknown.
 
         Raises:
-            ValueError: Invalid argument combination, or the resolved id
-                refers to text-mode without an explicit ``document_id``.
+            ValueError: Invalid argument combination, the resolved id
+                refers to text-mode without an explicit ``document_id``, or
+                the new content produced no chunks (the document is left
+                unchanged; use :meth:`delete_document` to remove it).
             DocumentNotFoundError: Id unknown and ``if_missing="error"``.
             ExtractionError: A chunk failed extraction (entities or
                 relations) or was skipped. The previous version stays live.
         """
+        async with self._write_lock().exclusive():
+            return await self._update(
+                source,
+                text=text,
+                document_id=document_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                cache_unchanged_chunks=cache_unchanged_chunks,
+                if_missing=if_missing,
+                force=force,
+                record_loader=record_loader,
+                strict_mapping=strict_mapping,
+                ctx=ctx,
+            )
+
+    def _write_lock(self) -> IngestWriteLock:
+        """Held shared by an ingest's pipeline run and alone by an update.
+
+        An update's orphan cleanup deletes an entity no chunk mentions, which
+        is also the state of an entity an ingest running beside it has written
+        but not yet linked. Remade when the running loop changes.
+        """
+        loop = asyncio.get_running_loop()
+        held = self._write_lock_held
+        if held is None or held[0] is not loop:
+            held = (loop, IngestWriteLock())
+            self._write_lock_held = held
+        return held[1]
+
+    def _document_locks(self) -> DocumentLocks:
+        """Serializes ingests of one document id. Remade when the loop changes."""
+        loop = asyncio.get_running_loop()
+        held = self._document_locks_held
+        if held is None or held[0] is not loop:
+            held = (loop, DocumentLocks())
+            self._document_locks_held = held
+        return held[1]
+
+    async def _update(
+        self,
+        source: str | None = None,
+        *,
+        text: str | None = None,
+        document_id: str | None = None,
+        loader: LoaderStrategy | None = None,
+        chunker: ChunkingStrategy | None = None,
+        extractor: ExtractionStrategy | None = None,
+        resolver: ResolutionStrategy | None = None,
+        cache_unchanged_chunks: bool = False,
+        if_missing: Literal["error", "ingest"] = "error",
+        force: bool = False,
+        record_loader: RecordLoaderStrategy | None = None,
+        strict_mapping: bool = False,
+        ctx: Context | None = None,
+        loaded_document: DocumentOutput | None = None,
+        require_complete_extraction: bool = True,
+    ) -> UpdateResult:
+        """:meth:`update`, optionally given the document already loaded.
+
+        ``loaded_document`` is what ``ingest()`` loaded (and, for a structural
+        plan, parsed) before it found the content changed and routed the
+        document here, so it is not loaded a second time.
+        ``require_complete_extraction=False`` keeps ingest's contract for that
+        route: a chunk that fails extraction is left out and the document is
+        stored without a hash, so the next ingest repairs it.
+        """
+        preloaded_document = loaded_document
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
         if source is None and text is None:
             raise ValueError("Either 'source' (file path) or 'text' must be provided")
@@ -4557,10 +4840,16 @@ class GraphRAG:
             loaded_text = text
             doc_path = resolved_id
             new_hash = content_hash(loaded_text)
+            # A preloaded text-mode document carries the Markdown elements a
+            # structural plan parsed from this same text.
+            loaded_document = preloaded_document
         else:
             assert source is not None  # guaranteed by validation above
-            active_loader = loader or self._default_loader_for(source)
-            loaded = await active_loader.load(source, ctx)
+            if preloaded_document is not None:
+                loaded = preloaded_document
+            else:
+                active_loader = loader or self._default_loader_for(source)
+                loaded = await active_loader.load(source, ctx)
             loaded_document = loaded
             loaded_text = loaded.text
             doc_path = source
@@ -4580,6 +4869,7 @@ class GraphRAG:
                         strict=strict_mapping,
                         ctx=ctx,
                     )
+                    assert structured is not None
                     return UpdateResult(
                         document_info=DocumentInfo(
                             uid=resolved_id, path=doc_path, metadata=loaded_metadata
@@ -4599,7 +4889,9 @@ class GraphRAG:
                     extractor=extractor,
                     resolver=resolver,
                     ctx=ctx,
+                    _loaded_document=loaded_document,
                 )
+                assert not isinstance(ingest_result, _DeferredReplacement)
                 return UpdateResult(
                     document_info=ingest_result.document_info,
                     nodes_created=ingest_result.nodes_created,
@@ -4751,14 +5043,14 @@ class GraphRAG:
             vector_store=self._vector_store,
             ontology=self._global_ontology,
             # The cutover deletes the old chunks and their facts.
-            require_complete_extraction=True,
+            require_complete_extraction=require_complete_extraction,
         )
 
         try:
             pipeline_result = await pipeline.run(
                 doc_path,
                 ctx,
-                text=loaded_text if text is not None else None,
+                text=loaded_text if text is not None and loaded_document is None else None,
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
@@ -4771,6 +5063,18 @@ class GraphRAG:
             except Exception:
                 logger.debug("update: pending cleanup failed during exception path", exc_info=True)
             raise
+
+        if not pipeline_result.chunks_indexed and (
+            await self._graph_store.get_document_record(pending_id) is None
+        ):
+            # The chunker found nothing to write (empty or whitespace-only
+            # content), so there is no pending Document to commit. The
+            # live version is untouched.
+            raise ValueError(
+                f"update: the new content of '{resolved_id}' produced no chunks, "
+                "so the document was left unchanged. Use delete_document() to "
+                "remove it."
+            )
 
         result_metadata = dict(pipeline_result.metadata)
         if cache_wrapper is not None:

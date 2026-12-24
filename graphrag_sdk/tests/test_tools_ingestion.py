@@ -2234,6 +2234,71 @@ class TestIngestsAndUpdatesDoNotOverlap:
             await update
         assert "b" not in rag.entered and _lock_is_free(tk)
 
+    @pytest.mark.parametrize("document_id", ["b", None])
+    async def test_a_plain_text_ingest_of_a_stored_document_holds_the_lock_alone(
+        self, corpus, document_id
+    ):
+        # Changed text under a stored id is replaced through update() by the
+        # SDK, so its orphan cleanup must not run beside another ingest. With
+        # no id, the id is the one the SDK derives from the text.
+        rag = _Held()
+        text = "B v2"
+        stored_id = GraphRAG._resolve_document_id(None, text, document_id)
+        rag.records[stored_id] = DocumentRecord(path=stored_id)
+        rag.gates["a"] = asyncio.Event()
+        tk = toolkit(rag, corpus)
+        running = asyncio.create_task(tk.ingest(text="A", document_id="a"))
+        await _settle()
+        replace = asyncio.create_task(tk.new_session().ingest(text=text, document_id=document_id))
+        await _settle()
+        assert rag.entered == ["a"]
+        rag.gates["a"].set()
+        await asyncio.gather(running, replace)
+        assert rag.entered == ["a", document_id] and rag.peak == 1
+        assert _lock_is_free(tk)
+
+    async def test_text_stored_by_a_running_write_is_then_replaced_alone(self, corpus):
+        # The second write of "b" decides whether "b" is stored only once the
+        # first is done, so it sees the document the first one stored.
+        rag = _Held()
+        rag.gates["b"] = asyncio.Event()
+        rag.gates["a"] = asyncio.Event()
+        tk = toolkit(rag, corpus)
+        creating = asyncio.create_task(tk.ingest(text="B", document_id="b"))
+        await _settle()
+        other = asyncio.create_task(tk.new_session().ingest(text="A", document_id="a"))
+        replacing = asyncio.create_task(tk.new_session().ingest(text="B v2", document_id="b"))
+        await _settle()
+        assert rag.entered == ["b", "a"]
+        rag.records["b"] = DocumentRecord(path="b")
+        rag.gates.pop("b").set()
+        await _settle()
+        assert rag.entered == ["b", "a"]  # waits for "a" to finish
+        rag.gates["a"].set()
+        await asyncio.gather(creating, other, replacing)
+        assert rag.entered == ["b", "a", "b"]
+        assert _lock_is_free(tk)
+
+    async def test_a_new_file_stored_by_a_running_write_is_updated(self, corpus, fake_strategies):
+        rag = _Held()
+        rag.gates["file:notes/a.md"] = asyncio.Event()
+        tk = toolkit(rag, corpus)
+        creating = asyncio.create_task(tk.ingest(files=["notes/a.md"]))
+        await _settle()
+        again = asyncio.create_task(tk.new_session().ingest(files=["notes/a.md"]))
+        await _settle()
+        assert rag.entered == ["file:notes/a.md"]
+        rag.records["file:notes/a.md"] = DocumentRecord(path="notes/a.md")
+        rag.gates.pop("file:notes/a.md").set()
+        first, second = await asyncio.gather(creating, again)
+        assert [c[0] for c in rag.calls if c[0] in ("ingest_file", "update")] == [
+            "ingest_file",
+            "update",
+        ]
+        assert first.documents[0].status == "ingested"
+        assert second.documents[0].status == "updated"
+        assert _lock_is_free(tk)
+
 
 class TestStoredFilesGoThroughUpdate:
     async def test_edited_new_and_unchanged_files(self, corpus, fake_strategies):

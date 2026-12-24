@@ -396,9 +396,15 @@ class TestGraphRAGIngest:
         g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
         record = DocumentRecord(path=str(f), content_hash="old-hash")
         g._graph_store.get_document_record = AsyncMock(return_value=record)
+        # Changed content is a replacement, so it is handed to update() along
+        # with the document already loaded for the hash check and the plan.
+        g._update = AsyncMock(return_value=UpdateResult(replaced_existing=True))
         result = await g.ingest(str(f), auto=True, planner=planner)
         assert len(calls) == 1
         assert len(loads) == 1
+        g._update.assert_awaited_once()
+        handed = g._update.await_args.kwargs["loaded_document"]
+        assert handed is not None and handed.text == "Alice works at Acme."
         assert "skipped_unchanged" not in result.metadata
         assert result.metadata["plan"]["planner"] == "P"
 
@@ -416,7 +422,9 @@ class TestGraphRAGIngest:
                 )
 
         g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
-        result = await g.ingest(text="Alice works at Acme.", document_id="d1", auto=True, planner=P())
+        result = await g.ingest(
+            text="Alice works at Acme.", document_id="d1", auto=True, planner=P()
+        )
         report = result.metadata["plan"]
         assert report["planner"] == "P"
         assert report["plan"]["chunker"] == "fixed"
@@ -451,7 +459,11 @@ class TestGraphRAGIngest:
             )
         report = result.metadata["plan"]
         assert report["plan"] is None
-        assert report["slots"] == {"chunker": "default", "extractor": "default", "resolver": "caller"}
+        assert report["slots"] == {
+            "chunker": "default",
+            "extractor": "default",
+            "resolver": "caller",
+        }
         assert "planner down" in report["notes"][0]
         assert "Ingestion planner failed" in caplog.text
 
@@ -1575,9 +1587,13 @@ class TestGraphRAGBatchIngestPartialFailure:
         assert isinstance(results[0], IngestionResult)
         assert isinstance(results[1], Exception)
 
-        # Per-source failure logged at WARNING
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("missing.txt" in r.getMessage() for r in warnings)
+        # Per-source failure logged at WARNING, by position and error class
+        # only: the path, or an error message echoing it, may be private.
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        failure_logs = [m for m in warnings if "batch source #1" in m]
+        assert failure_logs and type(results[1]).__name__ in failure_logs[0]
+        assert not any("missing.txt" in m for m in warnings)
+        assert "missing.txt" in str(results[1])  # the caller still gets the error
 
     async def test_all_sources_fail_skips_post_batch_steps(self, graphrag):
         """If every source fails, ensure_indices/_write_graph_config must not run."""
