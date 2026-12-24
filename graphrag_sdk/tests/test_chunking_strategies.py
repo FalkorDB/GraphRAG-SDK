@@ -173,6 +173,21 @@ class TestSentenceTokenCapChunking:
         )
         assert len(small.chunks) >= len(large.chunks)
 
+    @pytest.mark.parametrize("marker", ["<|endoftext|>", "<|fim_prefix|>"])
+    async def test_special_token_text_counted_as_ordinary(self, ctx, marker):
+        """A literal special-token string in the source is ordinary text.
+
+        tiktoken's default encode() raises ValueError for it.
+        """
+        text = f"GPT-2 marks document boundaries with the token {marker}."
+        chunker = SentenceTokenCapChunking(max_tokens=512, overlap_sentences=0)
+        result = await chunker.chunk(text, ctx)
+        assert len(result.chunks) == 1
+        chunk = result.chunks[0]
+        assert marker in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
+
 
 # ---------------------------------------------------------------------------
 # 3. ContextualChunking
@@ -209,6 +224,29 @@ class TestContextualChunking:
 
         assert llm.prompts
         assert "\ufffd" not in llm.prompts[0]
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            "A {chunk_text} B",
+            "A {full_document} B",
+            "{chunk_text}{full_document} {{chunk_text}} {0} {} %s",
+        ],
+    )
+    async def test_literal_placeholders_in_source_are_not_substituted(self, ctx, document):
+        """Placeholder-like text in the document or chunk must reach the LLM verbatim (#429)."""
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm, base_chunker=FixedSizeChunking(chunk_size=8, chunk_overlap=2)
+        )
+        result = await chunker.chunk(document, ctx)
+
+        assert len(llm.prompts) == len(result.chunks) >= 2
+        for prompt, chunk in zip(llm.prompts, result.chunks):
+            doc_section = prompt.split("<document>\n", 1)[1].split("\n</document>", 1)[0]
+            chunk_section = prompt.split("<chunk>\n", 1)[1].split("\n</chunk>", 1)[0]
+            assert doc_section == document
+            assert chunk_section == chunk.metadata["original_chunk"]
 
     async def test_context_prefix_prepended(self, ctx):
         chunker = ContextualChunking(llm=_ContextualMockLLM(), max_tokens=200, overlap_sentences=1)
@@ -371,8 +409,10 @@ class TestContextualChunking:
         )
         result = await chunker.chunk("hello world", ctx)
         assert len(result.chunks) == 1
-        assert "<|endoftext|>" in result.chunks[0].text
-        assert result.chunks[0].metadata["token_count"] > 0
+        chunk = result.chunks[0]
+        assert "<|endoftext|>" in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
 
 
 # ---------------------------------------------------------------------------
@@ -639,3 +679,47 @@ class TestStructuralChunking:
         for chunk in result.chunks:
             assert "breadcrumbs" in chunk.metadata
             assert chunk.metadata["breadcrumbs"] == ["Chapter", "Section"]
+
+    async def test_special_token_text_counted_as_ordinary(self, ctx):
+        """A literal special-token string in an element must not raise."""
+        from graphrag_sdk.core.models import DocumentElement, DocumentInfo, DocumentOutput
+
+        content = "GPT-2 marks document boundaries with the token <|endoftext|>."
+        doc = DocumentOutput(
+            text=content,
+            document_info=DocumentInfo(path="test.md"),
+            elements=[DocumentElement(type="paragraph", content=content, breadcrumbs=["H1"])],
+        )
+
+        result = await StructuralChunking(max_tokens=100).chunk_document(doc, ctx)
+
+        assert len(result.chunks) == 1
+        chunk = result.chunks[0]
+        assert "<|endoftext|>" in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
+
+    async def test_special_token_text_counted_in_oversized_fallback(self, ctx):
+        """The oversized-element path re-counts each prefixed fallback chunk."""
+        from graphrag_sdk.core.models import DocumentElement, DocumentInfo, DocumentOutput
+
+        content = "Word. " * 50 + "Then <|endoftext|> follows."
+        doc = DocumentOutput(
+            text=content,
+            document_info=DocumentInfo(path="test.md"),
+            elements=[DocumentElement(type="paragraph", content=content, breadcrumbs=["H1"])],
+        )
+
+        result = await StructuralChunking(max_tokens=10).chunk_document(doc, ctx)
+
+        assert len(result.chunks) > 1
+        assert any("<|endoftext|>" in chunk.text for chunk in result.chunks)
+
+    async def test_special_token_text_in_plain_text_fallback(self, ctx):
+        """Without elements, chunk() delegates to the sentence chunker."""
+        text = "GPT-2 marks document boundaries with the token <|endoftext|>."
+
+        result = await StructuralChunking(max_tokens=100).chunk(text, ctx)
+
+        assert len(result.chunks) == 1
+        assert "<|endoftext|>" in result.chunks[0].text

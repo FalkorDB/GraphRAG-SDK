@@ -78,6 +78,8 @@ class TestTheRules:
             ("Priya Raman", "Priya Ramesh"),
             ("Bank of Norway", "Bank of Sweden"),
             ("Maya Ellison", "Ellison"),
+            ("Model 1.5", "Model 15"),
+            ("1.12.2020", "11.2.2020"),
             # "1" is a prefix of "10" and "11", but a digit is no one's initial.
             ("11 January 2013", "1 January 2013"),
             ("10 September 1950", "1 November 1950"),
@@ -440,6 +442,13 @@ _ONE_THING = [
     ("C#", "C Sharp"),
     ("C++", "C plus plus"),
     ("Smith + Wesson", "Smith & Wesson"),
+    # Initialisms still lose their dots next to a number, and a number keeps its
+    # dots however the surrounding name is spelled.
+    ("A.I. 2.0", "AI 2.0"),
+    ("U.S. Route 66", "US Route 66"),
+    ("Model 1.5", "MODEL 1.5"),
+    ("Model 1.5.", "Model 1.5"),
+    ("Release 1.12.2020", "release  1.12.2020"),
 ]
 
 # Pairs that are two things. A merge deletes a node and cannot be undone, so
@@ -471,6 +480,17 @@ _TWO_THINGS = [
     # treats the accented letter as a separator and gives both the key "m ller".
     ("Müller", "Möller"),
     ("Jörg Schmidt", "Jürg Schmidt"),
+    # A dot between digits is a decimal point or a date separator, not an
+    # abbreviation mark. Removing it gave a version and a different number,
+    # or two different dates, one key and merged them (#424).
+    ("Model 1.5", "Model 15"),
+    ("1.12.2020", "11.2.2020"),
+    ("Release 1.12.2020", "Release 11.2.2020"),
+    ("Python 3.10", "Python 3.1"),
+    ("Python 3.10", "Python 31.0"),
+    ("Version 1.5", "Version 1 5"),
+    ("Model 1.5", "Model 1-5"),
+    ("192.168.0.1", "19.216.80.1"),
 ]
 
 # A parent and its subsidiary, separated only by a word that also marks a legal

@@ -156,12 +156,21 @@ def _uninvert(text: str) -> str:
     return f"{tail} {head}"
 
 
-# A dot between word characters, or closing a word, is an abbreviation mark and
-# not a separator: split on it, "A.I." becomes the single letter "i" and
-# "U.S. Steel" becomes "u s steel". Removed, the two spellings of an initialism
-# agree ("A.I." = "AI", "L.L.C." = "LLC"). A dot followed by a space is left to
-# the splitter, so "J. Doe" still tokenises as two words.
-_ABBREVIATION_DOT = re.compile(r"(?<=\w)\.(?=\w|$)")
+# A dot after a letter, before a word character or closing a word, is an
+# abbreviation mark and not a separator: split on it, "A.I." becomes the single
+# letter "i" and "U.S. Steel" becomes "u s steel". Removed, the two spellings of
+# an initialism agree ("A.I." = "AI", "L.L.C." = "LLC"). A dot followed by a
+# space is left to the splitter, so "J. Doe" still tokenises as two words.
+#
+# A dot between two digits is not an abbreviation mark: it is a decimal point or
+# a date or version separator. Removing it gave "Model 1.5" and "Model 15", or
+# the dates "1.12.2020" and "11.2.2020", one key and merged them. It is kept, and
+# _SEPARATOR keeps the number whole.
+_ABBREVIATION_DOT = re.compile(r"(?<=[^\W\d_])\.(?=\w|$)|(?<=\d)\.(?=[^\W\d_]|$)")
+
+# _WORD, except that a dot between two digits joins them: "1.5" stays one token,
+# so it cannot meet "15", "1 5" or "1-5" on one key.
+_SEPARATOR = re.compile(r"(?:(?!(?<=\d)\.(?=\d))[\W_])+")
 
 # English only. Stripping foreign articles turned "Los Angeles" into "angeles"
 # and "Le Mans" into "mans" — collisions, not variants.
@@ -186,7 +195,7 @@ def _tokens(name: str) -> list[str]:
         text = glued.sub(word, text)
     for symbol, word in _SYMBOL_WORDS.items():
         text = text.replace(symbol, word)
-    tokens = [token for token in _WORD.split(_uninvert(text)) if token]
+    tokens = [token for token in _SEPARATOR.split(_uninvert(text)) if token]
     # "The Guardian" and "Guardian" are one paper. A name that *is* an article
     # keeps it, so it does not vanish into the empty key.
     if len(tokens) > 1 and tokens[0] in _LEADING_ARTICLES:

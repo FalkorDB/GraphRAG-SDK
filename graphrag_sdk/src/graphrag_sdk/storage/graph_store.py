@@ -116,6 +116,15 @@ _JOIN_DESCRIPTION = (
 )
 
 
+# A RELATES write that changes the edge's fact drops its embedding, which was
+# made from the old text: finalize() embeds only edges without one (#431).
+# Runs last, after a relationship-table write may have restored the old fact.
+_DROP_STALE_FACT_EMBEDDING = (
+    " WITH r, prev_fact WHERE coalesce(r.fact, '') <> coalesce(prev_fact, '') "
+    "SET r.embedding = null"
+)
+
+
 def _held(var: str) -> str:
     """What a read returns beside ``description`` for
     :meth:`GraphStore._members`: the piece count and an earlier version's list."""
@@ -1207,9 +1216,8 @@ class GraphStore:
         #
         # A relationship-table write also keeps the ``fact`` of an edge a
         # document supports: the table's is one template per mapping, and
-        # replacing the document's left the embedding of the document's text
-        # on an edge whose fact no longer said it (finalize() does not
-        # re-embed an edge that has an embedding).
+        # replacing the document's would leave an edge's fact out of step
+        # with the text its embedding was made from.
         old_snapshot = batch_snapshot = item_snapshot = ""
         if snapshot_property:
             safe_snapshot = sanitize_cypher_label(snapshot_property)
@@ -1346,7 +1354,8 @@ class GraphStore:
                         f"     coalesce(r.source_chunk_ids, []) AS old, "
                         f"     coalesce(item.properties.source_chunk_ids, []) AS contrib, "
                         f"     coalesce(r.structured_sources, []) AS old_sources, "
-                        f"     coalesce(item.properties.structured_sources, []) AS sources"
+                        f"     coalesce(item.properties.structured_sources, []) AS sources, "
+                        f"     r.fact AS prev_fact"
                         f"{old_snapshot} "
                         f"SET r += item.properties "
                         f"SET r.source_chunk_ids = old + [c IN contrib WHERE NOT c IN old], "
@@ -1354,6 +1363,7 @@ class GraphStore:
                         f"[s IN sources WHERE NOT s IN old_sources]"
                         f"{batch_piece_count}"
                         f"{batch_snapshot}"
+                        f"{_DROP_STALE_FACT_EMBEDDING}"
                     )
                 elif rel_type == "MENTIONED_IN":
                     # A mention edge is the only record of what its chunk
@@ -1406,7 +1416,8 @@ class GraphStore:
                                 f"     coalesce(r.source_chunk_ids, []) AS old, "
                                 f"     coalesce($properties.source_chunk_ids, []) AS contrib, "
                                 f"     coalesce(r.structured_sources, []) AS old_sources, "
-                                f"     coalesce($properties.structured_sources, []) AS sources"
+                                f"     coalesce($properties.structured_sources, []) AS sources, "
+                                f"     r.fact AS prev_fact"
                                 f"{old_snapshot} "
                                 f"SET r += props "
                                 f"SET r.source_chunk_ids = old + "
@@ -1415,6 +1426,7 @@ class GraphStore:
                                 f"[s IN sources WHERE NOT s IN old_sources]"
                                 f"{item_piece_count}"
                                 f"{item_snapshot}"
+                                f"{_DROP_STALE_FACT_EMBEDDING}"
                             )
                         elif rel.type == "MENTIONED_IN":
                             q = (

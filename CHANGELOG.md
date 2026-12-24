@@ -7,8 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0]
+
+This release restores the default GLiNER extractor on fresh installs with
+`torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security. It is a minor release because the security
+hardening (#522) adds new public options (PDF, Markdown and MCP limits and
+`max_rows=`). 1.8.1 was never released.
+
 ### Fixed
 
+- **An empty structured `LIST` cell clears the previous property value**
+  ([#526](https://github.com/FalkorDB/GraphRAG-SDK/pull/526)). Lists with
+  no supported items are also treated as empty.
+- **Answer cleanup preserves ordinary text**
+  ([#527](https://github.com/FalkorDB/GraphRAG-SDK/pull/527)). It no longer
+  strips partial words such as `documentation` or phrases such as
+  `(Sourced from Brazil)` as preambles or source citations.
+- **Extraction drops non-finite numeric attributes**
+  ([#488](https://github.com/FalkorDB/GraphRAG-SDK/pull/488)). `INTEGER`
+  and `FLOAT` fields containing NaN or infinity are omitted without
+  discarding the rest of the entity.
+- **Extraction treats `null` text fields as absent**
+  ([#523](https://github.com/FalkorDB/GraphRAG-SDK/pull/523)) rather than
+  turning them into the string `"None"`.
+- **Contextual chunking preserves whole characters when truncating the
+  document reference** ([#520](https://github.com/FalkorDB/GraphRAG-SDK/pull/520))
+  instead of inserting a replacement character at the token boundary.
+- **Ingestion reports the number of relationships the store wrote**
+  ([#529](https://github.com/FalkorDB/GraphRAG-SDK/pull/529)) when the store
+  reports a count; otherwise it falls back to the attempted count.
+- **Evidence checking recognizes a thousands separator next to a unit**
+  ([#531](https://github.com/FalkorDB/GraphRAG-SDK/pull/531)), so `10,000km`
+  is compared the same way as `10,000 km`.
+- **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
+  special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
+  instead of raising `ValueError` on text such as `<|endoftext|>`, as
+  `ContextualChunking` already does. The same holds where entity and schema
+  text is token-counted: `LLMVerifiedResolution` batching and the LLM dedup
+  judge's prompt packing.
+- **A citation inside a code fence longer than three backticks (or three
+  tildes) is no longer counted as a citation** ([#452](https://github.com/FalkorDB/GraphRAG-SDK/issues/452)).
+  A fence now closes only on a line holding just a run of the same character
+  at least as long as the one that opened it, so a ```` block may hold ```
+  lines and a run in the middle of a line does not end it.
+- **A failed coreference model load no longer leaves `transformers` patched**
+  ([#461](https://github.com/FalkorDB/GraphRAG-SDK/issues/461)). The temporary
+  `LongformerModel._sdpa_can_dispatch` override is now removed when the load
+  raises, including before the fallback load. Concurrent loads run one at a time,
+  so they no longer undo or keep each other's override.
+- **`MarkdownLoader` keeps HTML blocks**
+  ([#426](https://github.com/FalkorDB/GraphRAG-SDK/issues/426)). The loader
+  emitted no element for an HTML block, so text such as
+  `<div>Alice Smith is the CTO of Initech.</div>` never reached structural
+  chunks. It is now emitted as an `html` element with its source lines.
 - Incremental deduplication applies the near-miss limit after filtering for changed entities.
 - **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
   ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
@@ -66,6 +118,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no attribute 'script'`) and ingestion with the default extractor failed. The
   SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
   `"torch<2.16"` to work around it.
+- **The toolkit's and MCP server's `ingest` no longer report a document as
+  ingested when its model calls failed.** With a key the model provider
+  rejected, the local entity step still wrote entities, every LLM and
+  embedding call failed, and the pipeline withheld the content hash and logged
+  "left incomplete writes", yet `ingest` replied `"status": "ingested"` with
+  `"failed": 0`. A document stored with writes missing now has the status
+  `incomplete` (for text, and per file in `documents`) and an `incomplete`
+  field: the chunks whose entity extraction failed (`extraction_failed`),
+  whose relation extraction failed (`relations_failed`, excluding chunks
+  counted in `extraction_failed`), that were skipped by the extraction
+  latency budget (`chunks_skipped`), and that this run did not embed
+  (`not_embedded`), along with each reported shortfall (`reported`). The hint
+  distinguishes possible local extractor, provider, and database causes
+  without diagnosing them from the counts. Retrying reprocesses the input;
+  allow more time if extraction hit the latency budget. For a batch, the
+  hint names only the incomplete files to retry. The
+  call still succeeds rather than returning an error, since the document's
+  other writes were made. `GraphRAG.ingest()` still returns without raising;
+  its result gains `metadata["chunks_embedded"]`, the chunks this run
+  embedded, beside `chunks_indexed`, which counts the chunks written to the
+  graph. The key is absent when the document was skipped as unchanged, when
+  the chunker produced no chunks, or when there is no embedder; read it with
+  `.get()`.
 
 ### Security
 

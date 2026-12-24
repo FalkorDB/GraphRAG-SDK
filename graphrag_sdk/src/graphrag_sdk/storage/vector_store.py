@@ -27,6 +27,18 @@ _INDEX_BUILD_WAIT_S = 600.0
 # IS-NULL filter (e.g. server bug, persistent embedding failures).
 _MAX_PAGINATION_ITERATIONS = 10_000
 
+# A RELATES edge ``embed_relationships`` embeds, given it has no vector yet:
+# a non-empty fact (an empty one, filtered after the LIMIT, filled whole pages
+# and stopped the pass). Not an edge only relationship tables own: each
+# carries its mapping's one template fact and no endpoint names, so it took
+# relationship-search slots retrieval then threw away. An edge a document
+# also supports is embedded as before.
+_REL_EMBEDDABLE = (
+    "r.fact IS NOT NULL AND r.fact <> '' "
+    "AND (size(coalesce(r.structured_sources, [])) = 0 "
+    "OR size(coalesce(r.source_chunk_ids, [])) > 0)"
+)
+
 # Substrings FalkorDB returns when an index already exists. Mirrors
 # ``FalkorDBConnection._NON_TRANSIENT_MARKERS`` for the index-creation
 # subset — both markers indicate the operation is already done, so we
@@ -41,8 +53,9 @@ _MISSING_VECTOR_INDEX_MARKERS = (
     "attempted to access undefined attribute",
 )
 
-# Characters that RediSearch treats as syntax in fulltext queries.
-_REDISEARCH_SPECIAL = set(r""",./<>{}[]\"':;!@#$%^&*()-+=~|""")
+# Characters that RediSearch treats as syntax in fulltext queries or splits
+# indexed text on. '?' and '`' are separators too, though not query syntax.
+_REDISEARCH_SPECIAL = set(r""",./<>{}[]\"':;!@#$%^&*()-+=~|?`""")
 
 
 # Upper bound on how many neighbours a vector search asks the index for while
@@ -51,18 +64,14 @@ _MAX_TIE_FETCH = 1024
 
 
 def _escape_fulltext_query(text: str) -> str:
-    """Escape special characters for RediSearch fulltext queries.
+    """Turn free text into a RediSearch fulltext query of plain terms.
 
-    Prepends a backslash to every character that RediSearch treats as
-    a separator or operator so the term is searched literally.
+    The index splits indexed text on these characters, so ``AT&T`` is stored
+    as the terms ``at`` and ``t``. Escaping them instead would search for the
+    single term ``at&t``, which the index never holds. Replacing each with a
+    space splits the query the same way and drops any operator meaning.
     """
-    escaped: list[str] = []
-    for ch in text:
-        if ch in _REDISEARCH_SPECIAL:
-            escaped.append(f"\\{ch}")
-        else:
-            escaped.append(ch)
-    return "".join(escaped)
+    return " ".join("".join(" " if ch in _REDISEARCH_SPECIAL else ch for ch in text).split())
 
 
 # Columns of a RELATES search hit, given the edge as ``r`` and its endpoints
@@ -370,13 +379,7 @@ class VectorStore:
                 # so each query naturally returns the next un-embedded batch.
                 result = await self._conn.query(
                     "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
-                    "WHERE r.embedding IS NULL AND r.fact IS NOT NULL "
-                    # Not an edge only relationship tables own: each carries its
-                    # mapping's one template fact and no endpoint names, so it
-                    # took relationship-search slots retrieval then threw away.
-                    # An edge a document also supports is embedded as before.
-                    "AND (size(coalesce(r.structured_sources, [])) = 0 "
-                    "OR size(coalesce(r.source_chunk_ids, [])) > 0) "
+                    f"WHERE r.embedding IS NULL AND {_REL_EMBEDDABLE} "
                     "RETURN id(a) AS aid, id(b) AS bid, id(r) AS rid, r.fact AS fact "
                     "LIMIT $limit",
                     {"limit": batch_size},
@@ -408,7 +411,9 @@ class VectorStore:
 
             # Write embeddings back to edges using internal edge IDs
             embed_data = [
-                {"rid": rid, "vector": vector} for rid, vector in zip(edge_ids, vectors) if vector
+                {"rid": rid, "fact": fact, "vector": vector}
+                for rid, fact, vector in zip(edge_ids, texts, vectors)
+                if vector
             ]
             if not embed_data:
                 logger.warning("All vectors in batch were empty — stopping to avoid infinite loop")
@@ -416,13 +421,22 @@ class VectorStore:
 
             for item in embed_data:
                 try:
-                    await self._conn.query(
+                    # Only onto the edge still waiting for this fact: a write
+                    # during the embedding call may have changed the fact (which
+                    # dropped no vector, as there was none yet), and a deleted
+                    # edge's id can be reused by another edge. Matching this
+                    # same vector too counts a write the connection retried
+                    # after its response was lost.
+                    written = await self._conn.query(
                         "MATCH ()-[r:RELATES]->() "
-                        "WHERE id(r) = $rid "
-                        "SET r.embedding = vecf32($vector)",
+                        f"WHERE id(r) = $rid AND r.fact = $fact AND {_REL_EMBEDDABLE} "
+                        "AND (r.embedding IS NULL OR r.embedding = vecf32($vector)) "
+                        "SET r.embedding = vecf32($vector) "
+                        "RETURN count(r)",
                         item,
                     )
-                    total_embedded += 1
+                    if written.result_set and written.result_set[0][0]:
+                        total_embedded += 1
                 except Exception as inner_exc:
                     logger.warning(f"Failed to embed edge {item['rid']}: {inner_exc}")
         else:
@@ -707,6 +721,8 @@ class VectorStore:
             List of dicts with id, text, score.
         """
         escaped_text = _escape_fulltext_query(query_text)
+        if not escaped_text:
+            return []
         query = (
             "CALL db.idx.fulltext.queryNodes('Chunk', $query_text) "
             "YIELD node, score "
@@ -752,6 +768,8 @@ class VectorStore:
             List of dicts with id, text (name), score.
         """
         escaped_text = _escape_fulltext_query(query_text)
+        if not escaped_text:
+            return []
         # The index covers name and description alike, so an entity named by the
         # query scores no higher than every entity whose description mentions
         # it — and a term most descriptions contain scores 0 for all of them.
