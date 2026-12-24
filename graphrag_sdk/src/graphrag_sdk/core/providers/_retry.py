@@ -7,6 +7,7 @@ import builtins
 import email.utils
 import logging
 import math
+import re
 import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -296,24 +297,53 @@ def _provider_connection_errors() -> tuple[type[BaseException], ...]:
     return tuple(found)
 
 
+#: Statuses that fail the same way on every retry.
+_NON_TRANSIENT_STATUSES = frozenset({401, 403})
+#: A status in the message, as a whole number and not a count: "14019 tokens"
+#: and "401 tokens" are lengths, and a batch refused for its length can still
+#: be embedded by splitting it.
+_NON_TRANSIENT_STATUS_RE = re.compile(
+    r"(?<!\d)(?:401|403)"
+    r"(?!\d)(?!,\d)"  # not a longer or grouped number: 4019, 401,000
+    # Not a count. Only the plural unit, and at most two words before it:
+    # "401 tokens" and "401 input tokens" are lengths, while "401 invalid
+    # token" is a credential failure that the singular word must not hide.
+    r"(?!\s*(?:\w+\s+){0,2}(?:tokens|characters|chars)\b)"
+)
+#: Wording of a credential failure, whatever status the provider put on it.
+_NON_TRANSIENT_MARKERS = (
+    "invalid api key",
+    # OpenAI's own wording, which the list missed.
+    "incorrect api key",
+    "authentication",
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+    "invalid_api_key",
+)
+
+
 def is_transient_embedding_error(exc: Exception) -> bool:
     """Return True if the embedding error is transient (worth retrying via split).
 
     Non-transient errors (auth failures, invalid key, permission denied)
     should be raised immediately instead of binary-splitting down to
-    single texts.
+    single texts. The status the exception carries is read before its text,
+    so a 403 whose body says only "Forbidden" counts, and a 400 whose text
+    happens to carry a status number or a credential word is not mistaken
+    for one of these.
     """
+    status = _status_code(exc)
+    if status in _NON_TRANSIENT_STATUSES:
+        return False
     msg = str(exc).lower()
-    non_transient = (
-        "401",
-        "403",
-        "invalid api key",
-        "authentication",
-        "unauthorized",
-        "permission denied",
-        "invalid_api_key",
-    )
-    return not any(marker in msg for marker in non_transient)
+    # A 4xx status decides on its own. A status the provider could not map
+    # does not: LiteLLM raises ``APIConnectionError`` with ``status_code``
+    # 500 whatever the real reply was, so a gateway's 403 reaches us as a
+    # 500 whose text is the only place the status appears.
+    if (status is None or status >= 500) and _NON_TRANSIENT_STATUS_RE.search(msg):
+        return False
+    return not any(marker in msg for marker in _NON_TRANSIENT_MARKERS)
 
 
 def binary_split_retry_sync(

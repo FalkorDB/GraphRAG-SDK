@@ -297,6 +297,133 @@ class TestSummarizeException:
         assert s.endswith("...")
 
 
+class TestTransientEmbeddingError:
+    """A token count is not an HTTP status: a batch refused for its length still splits."""
+
+    def test_a_context_length_error_is_transient(self):
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        exc = Exception(
+            "Error code: 400 - maximum context length is 8192 tokens, the input has 14019 tokens"
+        )
+        assert is_transient_embedding_error(exc) is True
+
+    def test_a_token_count_containing_403_is_not_a_forbidden_status(self):
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception("the input has 4032 tokens")) is True
+
+    def test_a_count_of_401_or_403_tokens_is_not_a_status(self):
+        """A length refusal that reports exactly 401 or 403 tokens is still a
+        length refusal: splitting the batch is what makes it pass."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        for count in ("401", "403", "401,000", "401 input", "403 total"):
+            exc = Exception(
+                f"Error code: 400 - maximum context length is 8192 tokens, "
+                f"the input has {count} tokens"
+            )
+            assert is_transient_embedding_error(exc) is True
+
+    def test_the_status_the_exception_carries_counts_without_a_number_in_the_text(self):
+        """An openai APIStatusError keeps the raw body as its message, so a 403
+        can read only "Forbidden": the status itself has to be read."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _Status(Exception):
+            status_code = 403
+
+        assert is_transient_embedding_error(_Status("Forbidden")) is False
+
+        # A 400 that names a credential failure in its text still counts.
+        class _BadRequest(Exception):
+            status_code = 400
+
+        assert is_transient_embedding_error(_BadRequest("Incorrect API key provided")) is False
+
+    def test_a_status_before_a_comma_is_still_a_status(self):
+        """``403, access denied`` is a status with punctuation, not a count."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception("403, access denied")) is False
+        # A grouped count is still a count.
+        assert is_transient_embedding_error(Exception("the input has 403,000 tokens")) is True
+
+    def test_a_carried_status_decides_and_the_message_is_only_read_for_wording(self):
+        """A 400 that happens to name a status number in its text stays a 400:
+        the batch is split, not raised."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _BadRequest(Exception):
+            status_code = 400
+
+        length_refusal = _BadRequest(
+            "maximum context length 8192, the input has 403 total input embedding tokens"
+        )
+        assert is_transient_embedding_error(length_refusal) is True
+        # The credential wording still counts whatever the status.
+        assert is_transient_embedding_error(_BadRequest("authentication failed")) is False
+
+    def test_a_status_the_provider_could_not_map_lets_the_text_decide(self):
+        """LiteLLM's ``APIConnectionError`` carries ``status_code`` 500 whatever
+        the real reply was, so a gateway's 403 reaches us as a 500 whose text is
+        the only place the status appears."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _ConnectionError(Exception):
+            status_code = 500
+
+        exc = _ConnectionError("litellm.APIConnectionError: <title>403 Forbidden</title>")
+        assert is_transient_embedding_error(exc) is False
+        # A 500 that names no status is still worth retrying by splitting.
+        assert is_transient_embedding_error(_ConnectionError("upstream connect error")) is True
+
+    def test_a_singular_unit_word_does_not_hide_a_status(self):
+        """``401 invalid token`` names a credential failure, not a count."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception("401 invalid token")) is False
+        assert is_transient_embedding_error(Exception("403 expired access token")) is False
+        assert is_transient_embedding_error(Exception("403 Forbidden tokens")) is False
+        # A plural unit after the number is still a count.
+        assert is_transient_embedding_error(Exception("the input has 401 tokens")) is True
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Error code: 401 - Incorrect API key provided",
+            "Error code: 403 - permission denied",
+            "Invalid API key",
+            "unauthorized",
+        ],
+    )
+    def test_a_credential_error_is_not_transient(self, message):
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        assert is_transient_embedding_error(Exception(message)) is False
+
+    def test_a_batch_refused_for_its_length_is_embedded_by_splitting_it(self):
+        from graphrag_sdk.core.providers._retry import binary_split_retry_sync
+
+        calls: list[list[str]] = []
+
+        def embed(texts: list[str], **kwargs: Any) -> list[list[float]]:
+            calls.append(list(texts))
+            if len(texts) > 1:
+                raise Exception(
+                    "Error code: 400 - maximum context length is 8192 tokens, "
+                    "the input has 14019 tokens"
+                )
+            return [[float(len(text))] for text in texts]
+
+        assert binary_split_retry_sync(embed, ["a", "bb", "ccc"]) == [
+            [1.0],
+            [2.0],
+            [3.0],
+        ]
+        assert calls[0] == ["a", "bb", "ccc"]
+
+
 class TestLLMBatchItem:
     def test_ok_with_response(self):
         item = LLMBatchItem(index=0, response=LLMResponse(content="hi"))
