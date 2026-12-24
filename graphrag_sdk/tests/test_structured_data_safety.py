@@ -23,6 +23,7 @@ from graphrag_sdk import (
     TableMapping,
 )
 from graphrag_sdk.ingestion.mapping import MappingError
+from graphrag_sdk.ingestion.structured_pipeline import key_entity_id
 
 from .conftest import MockLLM
 from .dedup_sim import AllDifferentJudge
@@ -139,7 +140,11 @@ class TestNothingIsDeletedWithoutSaying:
             "MATCH (p:Person) RETURN p.id, p.people__employee_id, p.name "
             "ORDER BY p.people__employee_id"
         )
-        assert rows == [["e1__person", "E1", "John Smith"], ["e2__person", "E2", "John_Smith"]]
+        # Each row falls back to its key, and keeps it exactly.
+        assert rows == [
+            [key_entity_id("E1", "Person"), "E1", "John Smith"],
+            [key_entity_id("E2", "Person"), "E2", "John_Smith"],
+        ]
         await rag.close()
 
     async def test_a_mention_of_a_name_two_rows_share_is_not_given_to_either(
@@ -234,8 +239,8 @@ class TestNothingIsDeletedWithoutSaying:
         )
         assert rows == [
             ["alice_smith__person", None, "Presented the plan"],
-            ["e-1__person", "E-1", None],
-            ["e-2__person", "E-2", None],
+            [key_entity_id("E-1", "Person"), "E-1", None],
+            [key_entity_id("E-2", "Person"), "E-2", None],
         ], "three nodes in, three nodes out; the note is nobody's until something says whose"
         assert summary.entities_deduplicated == 0
         assert llm._call_index == 1, "extraction only: the pairs were never put to the model"

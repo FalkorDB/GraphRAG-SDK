@@ -447,7 +447,8 @@ class TableMapping:
             re-loading a corrected export updates in place instead of
             duplicating. The node *id* is derived from ``name`` when one is
             declared, so a row and a prose mention of the same name share a
-            node; the key derives it only when there is no name.
+            node; the key derives it only when there is no name, and then
+            exactly, so keys differing only in case or spacing stay apart.
             **Optional: defaults to** ``name``. Most tables have one
             column that is both the identifier and the display name, and then
             the node id is exactly what prose extraction would compute for that

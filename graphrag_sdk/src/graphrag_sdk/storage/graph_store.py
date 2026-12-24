@@ -34,6 +34,7 @@ from graphrag_sdk.core.models import (
     GraphNode,
     GraphRelationship,
 )
+from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import compute_entity_id
 from graphrag_sdk.storage.deduplicator import properties_to_carry
 from graphrag_sdk.storage.merge_query import (
     MAX_DESCRIPTION_MEMBERS,
@@ -585,6 +586,31 @@ class GraphStore:
             if row[1]
         }
 
+    async def keys_held_at(
+        self, label: str, ids: Sequence[str], signed_key: str | None = None
+    ) -> dict[str, tuple[Any, Any, bool]]:
+        """``id -> (entity_key, signed key, is_stub)`` of each ``label`` node at ``ids``.
+
+        ``signed_key`` names one table's key property, read back as the second
+        value -- ``None`` when not asked for or not set. One query per batch.
+        """
+        if not ids:
+            return {}
+        await self._ensure_label_id_index(label)
+        safe_label = sanitize_cypher_label(label)
+        signed = f"n.`{sanitize_cypher_label(signed_key)}`" if signed_key else "null"
+        held: dict[str, tuple[Any, Any, bool]] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), self._BATCH_SIZE):
+            found = await self.query_raw(
+                f"UNWIND $ids AS i MATCH (n:`{safe_label}` {{id: i}}) "
+                f"RETURN n.id, n.entity_key, {signed}, coalesce(n.is_stub, false)",
+                {"ids": unique[start : start + self._BATCH_SIZE]},
+            )
+            for row in getattr(found, "result_set", None) or []:
+                held[row[0]] = (row[1], row[2], bool(row[3]))
+        return held
+
     async def resolve_by_property(
         self, label: str, property_name: str, keys: Sequence[str]
     ) -> dict[str, list[str]]:
@@ -657,13 +683,30 @@ class GraphStore:
         safe_key = sanitize_cypher_label(signed_key)
         params = {"rows": [{"k": key, "new_id": new_id} for key, new_id in rows]}
         # Two patterns rather than one OR, so each can use its index.
-        owned = await self.query_raw(
+        signed = await self.query_raw(
             f"UNWIND $rows AS it "
             f"MATCH (n:`{safe_label}` {{`{safe_key}`: it.k}}) "
             f"WHERE n.id <> it.new_id "
-            f"RETURN it.new_id AS new_id, collect(DISTINCT n.id) AS old_ids",
+            f"RETURN it.new_id, it.k, n.id, n.entity_key",
             params,
         )
+        # Before #420 keys differing only in case or spacing derived one id, so
+        # two tables keying ``ab-1`` and ``AB-1`` wrote one node. Whichever key
+        # it now holds is that node's; moving it for the other would carry the
+        # first key along, and the first key's re-sync would move it back. It
+        # stays, and this table's row is written fresh at its own id: the
+        # re-sync then takes this table's columns off the node it left.
+        owned: dict[str, list[str]] = {}
+        for new_id, key, old_id, held in getattr(signed, "result_set", None) or []:
+            if (
+                isinstance(held, str)
+                and held != key
+                and compute_entity_id(held) == compute_entity_id(key)
+            ):
+                continue
+            ids = owned.setdefault(new_id, [])
+            if old_id not in ids:
+                ids.append(old_id)
         placeholders = await self.query_raw(
             f"UNWIND $rows AS it "
             f"MATCH (n:`{safe_label}` {{entity_key: it.k}}) "
@@ -686,19 +729,18 @@ class GraphStore:
             params,
         )
         contested_ids = {row[0] for row in getattr(contested, "result_set", None) or []}
-        to_move: dict[str, list[str]] = {}
-        for result, skip in ((owned, frozenset()), (placeholders, contested_ids)):
-            for new_id, old_ids in getattr(result, "result_set", None) or []:
-                if new_id in skip:
-                    logger.warning(
-                        "%s: placeholder for a key another table's row also carries left "
-                        "in place rather than claimed for %s",
-                        label,
-                        new_id,
-                    )
-                    continue
-                seen = to_move.setdefault(new_id, [])
-                seen.extend(old_id for old_id in old_ids if old_id not in seen)
+        to_move: dict[str, list[str]] = {new_id: list(ids) for new_id, ids in owned.items()}
+        for new_id, old_ids in getattr(placeholders, "result_set", None) or []:
+            if new_id in contested_ids:
+                logger.warning(
+                    "%s: placeholder for a key another table's row also carries left "
+                    "in place rather than claimed for %s",
+                    label,
+                    new_id,
+                )
+                continue
+            seen = to_move.setdefault(new_id, [])
+            seen.extend(old_id for old_id in old_ids if old_id not in seen)
         moved: dict[str, str] = {}
         renamed = merged = 0
         # Two rows that swapped names: each one's new id is the other's current

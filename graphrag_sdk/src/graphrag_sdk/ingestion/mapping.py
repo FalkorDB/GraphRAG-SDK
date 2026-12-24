@@ -56,7 +56,8 @@ class NodeMapping:
         label: The entity label, e.g. ``"Person"``.
         key: The column whose value identifies the entity, kept on the node as
             ``entity_key`` for links and re-sync. It derives the node id only
-            when the record has no ``name``.
+            when the record has no ``name``, and then exactly: keys differing
+            only in case or spacing (``AB-1``, ``ab-1``) are distinct entities.
         name: The column carrying the display name, when the record has one.
             The name is the entity's **identity**: its id is derived from it the
             same way a prose mention's is, so a row and a document describing one

@@ -67,6 +67,31 @@ def record_chunk_uid(document_uid: str, record_key: str, occurrence: int = 0) ->
     return f"rec_{digest[:24]}"
 
 
+def key_entity_id(key: str, label: str, *, distinct: bool = False) -> str:
+    """Deterministic entity id for a row identified by its key rather than a name.
+
+    A key is an exact identifier, so two keys derive one id only when they are
+    the same string. :func:`compute_entity_id` normalises a *name* -- lowercase,
+    spaces to underscores -- which is right for joining a row to prose and wrong
+    for a key: ``AB-1`` and ``ab-1``, or ``x y`` and ``x_y``, landed on one node
+    and the later row overwrote the earlier one's properties.
+
+    A key that normalisation leaves unchanged keeps exactly the id it always
+    had, so graphs keyed that way do not move. Any other key gets a digest of
+    its exact value appended, which keeps it apart from that canonical id and
+    from every other key normalising alike.
+
+    ``distinct`` appends the digest to a canonical key too, for when its plain
+    id is already another entity's: the id a different row's name derives, or
+    a node a different key holds in the graph.
+    """
+    node_id = compute_entity_id(key, label)
+    if not node_id or (not distinct and compute_entity_id(key) == key):
+        return node_id
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    return f"{node_id}#{digest[:16]}"
+
+
 def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._Hash:
     """Seed a digest with everything about a source other than its rows.
 
@@ -116,8 +141,13 @@ def render_record(record: dict[str, Any]) -> str:
     return ", ".join(parts) + "." if parts else ""
 
 
-def _ambiguous_names(batch: RecordBatch, mapping: RecordMapping) -> set[str]:
-    """The node id of every name the batch gives two different keys.
+def _named_ids(batch: RecordBatch, mapping: RecordMapping) -> dict[str, set[str]]:
+    """Every id a name in the batch derives, with the keys of the rows naming it.
+
+    An id named under two different keys is ambiguous; see below. The map also
+    tells a key standing in for a blank or ambiguous name whose id is already
+    taken: a row keyed ``ab-1`` with no name must not land on the row the name
+    ``AB-1`` identifies.
 
     A name is the entity's identity, so two rows sharing one would become one
     entity — two John Smiths collapsing into a single Person. Those rows keep
@@ -145,8 +175,10 @@ def _ambiguous_names(batch: RecordBatch, mapping: RecordMapping) -> set[str]:
     # filter is what lets mypy see the name column is a str below.
     named = [(node.label, node.key, node.name) for node in mapping.nodes if node.name]
     if not named:
-        return set()
+        return keys
     for record in batch:
+        if not cell_text(record, mapping.anchor.key):
+            continue  # skipped by _walk_records: it writes nothing to collide with
         for label, key_column, name_column in named:
             display = cell_text(record, name_column)
             key = record.get(key_column)
@@ -165,7 +197,7 @@ def _ambiguous_names(batch: RecordBatch, mapping: RecordMapping) -> set[str]:
             len(ambiguous),
             sample,
         )
-    return ambiguous
+    return keys
 
 
 def _unique_references(references: list[ReferenceNode]) -> list[ReferenceNode]:
@@ -916,7 +948,11 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             await self._build_lexical_graph(doc_info, chunks, ctx, link_sequential=False)
             await self._mark_content_hash(doc_info.uid, result.content_hash)
             return result
-        nodes, references, edges, keyed = self._map_records(batch, mapping, doc_info, result)
+        kept_apart = await self._keys_kept_apart(batch, mapping)
+        joining = await self._references_joining_documents(batch, mapping)
+        nodes, references, edges, keyed = self._map_records(
+            batch, mapping, doc_info, result, kept_apart, joining
+        )
 
         # A foreign key arriving AFTER its target's source must attach to the real
         # node, not raise a placeholder beside it. Look every reference up by its
@@ -1023,6 +1059,111 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             )
         )
         return result
+
+    async def _keys_kept_apart(
+        self, batch: RecordBatch, mapping: RecordMapping
+    ) -> set[tuple[str, str]]:
+        """``(label, key)`` pairs whose key-derived id must carry the key's digest.
+
+        A key's plain id can already hold another key's node: one written before
+        #420, when keys derived their id through the name normalisation (key
+        ``AB-1``, row or placeholder, under the ``ab-1__part`` that ``ab-1`` now
+        derives), or a row whose name derives it (key ``e2`` named ``E1``, under
+        the ``e1__person`` that key ``e1`` derives). Writing the key there merged
+        it into that node: a link reached the wrong entity, a row overwrote its
+        ``entity_key``. Such a key takes its digest id instead. Once one has, it
+        keeps it: a row already holding the key at its digest id is where every
+        later source keyed so must land too, even after the plain id is freed.
+        A placeholder there is not reused: the row takes its plain id, and the
+        reconciliation moves the placeholder onto it unless other tables' rows
+        contest the key.
+
+        A node this table's own rows sign under a key the batch also carries is
+        left out: the reconciliation that follows moves it to the id that key
+        now derives, freeing this one. Decided by key, before mapping, so only
+        ids that fall back to the key are affected -- never a name-derived id,
+        nor a reference already resolved to an existing node.
+        """
+        canonical: dict[tuple[str, str | None], set[str]] = {}
+        owned: dict[tuple[str, str | None], set[str]] = {}
+        for record in batch:
+            if not cell_text(record, mapping.anchor.key):
+                continue  # skipped by _walk_records: nothing of it is mapped
+            for node in mapping.nodes:
+                key = cell_text(record, node.key)
+                if not key:
+                    continue
+                signed = None if node.reference else node.signed(node.key_property)
+                owned.setdefault((node.label, signed), set()).add(key)
+                if compute_entity_id(key) == key:
+                    canonical.setdefault((node.label, signed), set()).add(key)
+        kept_apart: set[tuple[str, str]] = set()
+        for (label, signed), keys in canonical.items():
+            own = owned[(label, signed)]
+            plain = {key_entity_id(key, label): key for key in keys}
+            exact = {key_entity_id(key, label, distinct=True): key for key in keys}
+            held = await self.graph_store.keys_held_at(label, [*plain, *exact], signed)
+            for node_id, (held_key, signed_value, is_stub) in held.items():
+                if node_id in exact:
+                    if held_key == exact[node_id] and not is_stub:
+                        kept_apart.add((label, exact[node_id]))
+                    continue
+                key = plain[node_id]
+                if isinstance(held_key, str) and held_key != key and signed_value not in own:
+                    kept_apart.add((label, key))
+        if kept_apart:
+            logger.info(
+                "%d key(s) take their exact id: another key's node holds the plain one",
+                len(kept_apart),
+            )
+        return kept_apart
+
+    async def _references_joining_documents(
+        self, batch: RecordBatch, mapping: RecordMapping
+    ) -> set[tuple[str, str]]:
+        """``(label, key)`` of foreign keys that point at an entity a document named.
+
+        A foreign key with no name column often holds one (``employer`` reads
+        ``Acme Corp``), and the link has always reached the node a document
+        mentioned under it: the id the key derives as a name. A key normalisation
+        changes now derives its exact id instead (see :func:`key_entity_id`), so
+        it keeps that plain id when the node there is a document's alone -- no
+        table keys it -- and no other key of this batch derives it too, which
+        would make the document's entity both. A key one of this table's rows
+        writes is left to the row.
+        """
+        candidates: dict[str, set[str]] = {}
+        spellings: dict[tuple[str, str], set[str]] = {}
+        rows: set[tuple[str, str]] = set()
+        for record in batch:
+            if not cell_text(record, mapping.anchor.key):
+                continue  # skipped by _walk_records: nothing of it is mapped
+            for node in mapping.nodes:
+                key = cell_text(record, node.key)
+                if not key:
+                    continue
+                spellings.setdefault((node.label, compute_entity_id(key, node.label)), set()).add(
+                    key
+                )
+                if not node.reference:
+                    rows.add((node.label, key))
+                elif compute_entity_id(key) != key:
+                    candidates.setdefault(node.label, set()).add(key)
+        joining: set[tuple[str, str]] = set()
+        for label, keys in candidates.items():
+            plain = {
+                compute_entity_id(key, label): key
+                for key in keys
+                if (label, key) not in rows
+                and len(spellings[(label, compute_entity_id(key, label))]) == 1
+            }
+            held = await self.graph_store.keys_held_at(label, list(plain))
+            joining.update(
+                (label, plain[node_id])
+                for node_id, (held_key, _, _) in held.items()
+                if held_key is None
+            )
+        return joining
 
     async def _retract_blank_cells(self, nodes: list[GraphNode]) -> int:
         """Take a column off the rows whose cell is empty in this export.
@@ -1143,6 +1284,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         mapping: RecordMapping,
         doc_info: DocumentInfo,
         result: StructuredIngestionResult,
+        kept_apart: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
+        joining: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
     ) -> tuple[
         list[GraphNode],
         list[ReferenceNode],
@@ -1173,7 +1316,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # with no merge step. Two rows sharing a name would then collapse into
         # one entity, so those fall back to the key: a mention of an ambiguous
         # name should not auto-join either row, and this way it cannot.
-        ambiguous = _ambiguous_names(batch, mapping)
+        named_ids = _named_ids(batch, mapping)
+        ambiguous = {node_id for node_id, keys in named_ids.items() if len(keys) > 1}
 
         for _index, record, _record_key, chunk_uid in _walk_records(batch, mapping, doc_info.uid):
             ids: dict[str, str] = {}
@@ -1189,7 +1333,19 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 display = cell_text(record, node.name)
                 node_id = compute_entity_id(display, node.label) if display else ""
                 if not node_id or node_id in ambiguous:
-                    node_id = compute_entity_id(raw_key, node.label)
+                    # A key standing in for a name, or a foreign key carrying
+                    # none, must not take the id another key's name derives.
+                    if node.reference and (node.label, raw_key) in joining:
+                        node_id = compute_entity_id(raw_key, node.label)
+                    else:
+                        node_id = key_entity_id(
+                            raw_key, node.label, distinct=(node.label, raw_key) in kept_apart
+                        )
+                    # Only a name no other row shares takes its id; an
+                    # ambiguous one is left to the keys, this one included.
+                    holders = named_ids.get(node_id, {raw_key})
+                    if len(holders) == 1 and holders != {raw_key}:
+                        node_id = key_entity_id(raw_key, node.label, distinct=True)
                 if not node_id:
                     continue
                 ids[node.handle] = node_id
