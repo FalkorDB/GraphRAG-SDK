@@ -888,25 +888,53 @@ _RULE_KEYS = frozenset(
 )
 
 
+def _double_star_segments(pattern: str) -> list[int]:
+    """Where each ``**/`` that starts a folder segment begins.
+
+    A ``**/`` inside a bracket expression (``[!/**/]``) is part of the class,
+    not a segment, so it is left alone.
+    """
+    found: list[int] = []
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if in_class:
+            if char == "]":
+                in_class = False
+            i += 1
+            continue
+        if char == "[":
+            in_class = True
+            i += 1
+            continue
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+            found.append(i)
+        i += 1
+    return found
+
+
 def _double_star_variants(pattern: str) -> list[str]:
-    """``pattern``, and each form of it with one ``**/`` segment dropped.
+    """``pattern``, and each form of it with ``**/`` segments dropped.
 
     ``**/`` stands for no folder as well as any number of them, so
     ``docs/**/*.md`` also matches ``docs/a.md``, which a plain translation
-    of the pattern would not (it needs a folder between the slashes).
+    of the pattern would not (it needs a folder between the slashes). The
+    form with every ``**/`` dropped is always tried; the forms with only
+    some of them dropped are capped, as a pattern with many segments would
+    otherwise expand exponentially.
     """
-    variants = [pattern]
+    segments = _double_star_segments(pattern)
+    if not segments:
+        return [pattern]
+    flat = pattern
+    for at in reversed(segments):
+        flat = flat[:at] + flat[at + 3 :]
+    variants = [pattern] if not flat or flat == pattern else [pattern, flat]
     queue = [pattern]
     while queue and len(variants) < 32:
         current = queue.pop()
-        start = 0
-        while True:
-            at = current.find("**/", start)
-            if at < 0:
-                break
-            start = at + 1
-            if at and current[at - 1] != "/":
-                continue  # part of a longer name such as "a**/"
+        for at in _double_star_segments(current):
             shorter = current[:at] + current[at + 3 :]
             if shorter and shorter not in variants:
                 variants.append(shorter)

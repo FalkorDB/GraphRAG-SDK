@@ -314,6 +314,16 @@ class TestRulePlanner:
     def test_match_path(self, pattern, path, expected):
         assert match_path(pattern, path) is expected
 
+    def test_every_double_star_dropped_is_always_tried(self):
+        """The no-folder form survives a pattern with many ``**/`` segments."""
+        pattern = "a/" + "/".join(["**"] * 8) + "/i.md"
+        assert match_path(pattern, "a/" + "/".join("bcdefgh") + "/i.md")
+
+    def test_double_star_inside_a_bracket_is_not_a_segment(self):
+        """``[!/**/]`` is a character class: dropping its ``**/`` would widen it."""
+        assert match_path("docs/[!/**/]a.md", "docs/*a.md") is False
+        assert match_path("docs/[!/**/]a.md", "docs/xa.md") is True
+
     def test_plan_rule_from_dict(self):
         rule = PlanRule.from_dict({"match": "*.md", "chunker": "structural", "reason": "headings"})
         assert rule.match == "*.md" and rule.plan.chunker == "structural"
