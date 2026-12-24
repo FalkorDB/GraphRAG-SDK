@@ -1536,6 +1536,20 @@ class TestRelationshipMergeUnion:
         assert props["fact"] == "corrected fact", "fresh extraction must win on properties"
         assert props["source_chunk_ids"] == ["newA", "newB"], "both provenances must survive"
 
+    def test_fresh_text_replaces_the_cached_chunks_said_entry(self):
+        """A cached write records its chunk's own entry, not the text it
+        replays. Merged with a fresh write, the fresh text is what the
+        document says now, so the entry goes."""
+        cached = self._rel("edge text", ["newA"])
+        cached.properties["said_entry"] = ["own text", "", 0]
+        fresh = GraphData(nodes=[], relationships=[self._rel("fresh text", ["newB"])])
+
+        (merged,) = CachedChunkExtraction._merge(
+            [GraphData(nodes=[], relationships=[cached]), fresh]
+        ).relationships
+
+        assert "said_entry" not in merged.properties
+
     def test_fresh_description_brings_its_own_piece_count(self):
         """A cached joined description carries its piece count. A fresh
         description replacing it brings its own (none for one piece); kept,

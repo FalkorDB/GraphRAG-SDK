@@ -1341,6 +1341,131 @@ class TestIncrementalUpdateInvariants:
         )
 
 
+def _works_at(description: str) -> str:
+    import json
+
+    return json.dumps(
+        {
+            "entities": [
+                {"name": "Alice", "type": "Person", "description": "a person"},
+                {"name": "Acme", "type": "Organization", "description": "a company"},
+            ],
+            "relationships": [
+                {
+                    "source": "Alice",
+                    "target": "Acme",
+                    "type": "WORKS_AT",
+                    "description": description,
+                    "keywords": "work",
+                    "weight": 0.9,
+                }
+            ],
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+class TestRemovedDocumentTextLeavesSharedRelationship:
+    """Two documents support one RELATES edge; removing one must not leave its
+    fact or description on the edge the other keeps (issue #432)."""
+
+    _EDGE = "MATCH (:__Entity__ {name: 'Alice'})-[r:RELATES]->(:__Entity__ {name: 'Acme'}) "
+
+    async def _ingest_both(self, real_falkordb_rag_factory, *extra):
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        from .conftest import MockLLM
+
+        llm = MockLLM(
+            responses=[
+                _works_at("Alice is an engineer at Acme"),
+                _works_at("Alice was appointed CEO of Acme"),
+                *extra,
+            ],
+            strict=True,
+        )
+        resolver = ExactMatchResolution()
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        await rag.ingest(text="Alice works at Acme as an engineer.", document_id="d1")
+        await rag.ingest(text="Alice was appointed CEO of Acme.", document_id="d2")
+        # Stands in for finalize()'s embedding of the fact the edge holds now.
+        await rag._graph_store._conn.query(self._EDGE + "SET r.embedding = vecf32([0.5, 0.5])", {})
+        return rag
+
+    async def _edge(self, rag):
+        rows = (
+            await rag._graph_store._conn.query(
+                self._EDGE + "RETURN r.fact, r.description, r.source_chunk_ids, "
+                "r.embedding IS NULL",
+                {},
+            )
+        ).result_set
+        assert len(rows) == 1, rows
+        return rows[0]
+
+    async def test_deleting_the_later_document_restores_the_earlier_text(
+        self, real_falkordb_rag_factory
+    ):
+        rag = await self._ingest_both(real_falkordb_rag_factory)
+        d1_chunks = set(await rag._graph_store.get_document_chunk_ids("d1"))
+
+        await rag.delete_document("d2")
+
+        fact, description, chunks, unembedded = await self._edge(rag)
+        assert set(chunks) == d1_chunks
+        assert "CEO" not in fact and "CEO" not in description
+        assert fact == "(Alice, WORKS_AT, Acme): Alice is an engineer at Acme"
+        assert description == "Alice is an engineer at Acme"
+        # The vector was of the removed text, so finalize() must embed again.
+        assert unembedded
+
+    async def test_deleting_the_earlier_document_keeps_the_later_text(
+        self, real_falkordb_rag_factory
+    ):
+        rag = await self._ingest_both(real_falkordb_rag_factory)
+
+        await rag.delete_document("d1")
+
+        fact, description, _, unembedded = await self._edge(rag)
+        assert fact == "(Alice, WORKS_AT, Acme): Alice was appointed CEO of Acme"
+        assert description == "Alice was appointed CEO of Acme"
+        assert not unembedded
+
+    async def test_updating_a_document_drops_its_old_text(self, real_falkordb_rag_factory):
+        rag = await self._ingest_both(
+            real_falkordb_rag_factory, _works_at("Alice left the board of Acme")
+        )
+
+        await rag.update(text="Alice left the board of Acme.", document_id="d2")
+
+        fact, description, _, _ = await self._edge(rag)
+        assert description == "Alice left the board of Acme"
+        assert "CEO" not in fact
+
+        await rag.delete_document("d2")
+
+        fact, description, _, _ = await self._edge(rag)
+        assert description == "Alice is an engineer at Acme"
+        assert "board" not in fact and "CEO" not in fact
+
+    async def test_retrieval_does_not_return_the_deleted_text(self, real_falkordb_rag_factory):
+        rag = await self._ingest_both(real_falkordb_rag_factory)
+
+        await rag.delete_document("d2")
+
+        rows = (
+            await rag._graph_store._conn.query(
+                "MATCH ()-[r:RELATES]->() WHERE r.fact CONTAINS 'CEO' "
+                "OR r.description CONTAINS 'CEO' RETURN count(r)",
+                {},
+            )
+        ).result_set
+        assert rows[0][0] == 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.integration
 async def test_an_updated_fact_is_re_embedded_by_finalize(real_falkordb_rag_factory, embedder):

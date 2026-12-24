@@ -67,6 +67,7 @@ from graphrag_sdk.core.descriptions import (
 )
 from graphrag_sdk.core.exceptions import DatabaseUnavailableError, LatencyBudgetExceededError
 from graphrag_sdk.core.models import (
+    SAID_ENTRY_KEY,
     EntityMention,
     GraphData,
     GraphNode,
@@ -363,6 +364,10 @@ class CachedChunkExtraction(ExtractionStrategy):
                     if rel.tgt_name:
                         rel_props["tgt_name"] = rel.tgt_name
                     rel_by_pair[key] = rel_props
+                # The edge's text is the last write's, perhaps another
+                # document's; the write records what this chunk said.
+                if rel.said is not None and SAID_ENTRY_KEY not in rel_props:
+                    rel_props[SAID_ENTRY_KEY] = rel.said
                 for new_uid in new_uids:
                     if new_uid not in rel_props["source_chunk_ids"]:
                         rel_props["source_chunk_ids"].append(new_uid)
@@ -449,6 +454,9 @@ class CachedChunkExtraction(ExtractionStrategy):
                     # A later part's description brings its own piece count
                     # (none for one piece): the earlier part's, kept, would
                     # split the later text at ``|``.
+                    # A later part's own text is what the document now says.
+                    if SAID_ENTRY_KEY not in (rel.properties or {}):
+                        merged.pop(SAID_ENTRY_KEY, None)
                     if "description" in (rel.properties or {}):
                         merged.pop(DESCRIPTION_COUNT_KEY, None)
                         if (rel.properties or {}).get(DESCRIPTION_COUNT_KEY) is not None:
