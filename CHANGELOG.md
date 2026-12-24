@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A failing chunk source no longer leaves backfill workers running**
+  ([#450](https://github.com/FalkorDB/GraphRAG-SDK/issues/450)). If reading
+  chunks raises, or the run is cancelled, the workers are now cancelled and
+  awaited before the error is raised.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with
