@@ -888,20 +888,45 @@ _RULE_KEYS = frozenset(
 )
 
 
+def _double_star_variants(pattern: str) -> list[str]:
+    """``pattern``, and each form of it with one ``**/`` segment dropped.
+
+    ``**/`` stands for no folder as well as any number of them, so
+    ``docs/**/*.md`` also matches ``docs/a.md``, which a plain translation
+    of the pattern would not (it needs a folder between the slashes).
+    """
+    variants = [pattern]
+    queue = [pattern]
+    while queue and len(variants) < 32:
+        current = queue.pop()
+        start = 0
+        while True:
+            at = current.find("**/", start)
+            if at < 0:
+                break
+            start = at + 1
+            if at and current[at - 1] != "/":
+                continue  # part of a longer name such as "a**/"
+            shorter = current[:at] + current[at + 3 :]
+            if shorter and shorter not in variants:
+                variants.append(shorter)
+                queue.append(shorter)
+    return variants
+
+
 def match_path(pattern: str, path: str) -> bool:
     """Whether glob ``pattern`` matches file ``path`` (case-insensitive).
 
     ``*`` crosses folders, so ``*.md`` matches ``notes/a.md``; a pattern
-    without ``/`` is also tried against the file name, and a leading
-    ``**/`` also matches at the top level (``**/*.md`` matches ``a.md``).
+    without ``/`` is also tried against the file name, and ``**/`` matches
+    no folder as well as any number of them (``**/*.md`` matches ``a.md``,
+    ``docs/**/*.md`` matches ``docs/a.md``).
     """
     pattern = pattern.strip().lower()
     path = path.replace("\\", "/").lower()
     if not pattern:
         return False
-    candidates = [pattern]
-    if pattern.startswith("**/"):
-        candidates.append(pattern[3:])
+    candidates = _double_star_variants(pattern)
     name = path.rsplit("/", 1)[-1]
     for pat in candidates:
         if fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, "*/" + pat):

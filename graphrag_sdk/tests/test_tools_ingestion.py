@@ -297,6 +297,13 @@ class TestRulePlanner:
             ("*.md", "notes/a.md", True),
             ("*.MD", "Notes/A.md", True),
             ("**/*.md", "a.md", True),
+            # "**/" stands for no folder too, not only for some folder.
+            ("docs/**/*.md", "docs/a.md", True),
+            ("docs/**/*.md", "docs/x/a.md", True),
+            ("sub/**/x.md", "sub/x.md", True),
+            ("sub/**/x.md", "sub/a/x.md", True),
+            ("a/**/**/b.md", "a/b.md", True),
+            ("docs/**/*.md", "other/a.md", False),
             ("notes/*", "notes/deep/a.md", True),
             ("notes/*", "other/a.md", False),
             ("*.pdf", "a.md", False),
