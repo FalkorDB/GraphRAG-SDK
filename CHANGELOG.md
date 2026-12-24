@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **MCP: a tool that fails because of the model provider, the database or a
+  timeout says so, even when another error wraps it.** A `retrieve` whose
+  embedding call was refused for a wrong API key failed with "Retry with fewer
+  paths", because the hint came from the `RetrieverError` around the
+  provider's `AuthenticationError`. The server now also looks at what an error
+  was raised from (`raise ... from err`), so that failure points at the
+  server's LLM or embedding setup, and an `ingest` that fails because the
+  extraction model can't load gets the install hint instead of "internal
+  error". An embedding call that times out (`EmbeddingTimeoutError`) gets the
+  timeout hint, as an LLM call that times out already did, not the API-key one.
+  A `DatabaseError` that only says a query failed, such as "Node upsert
+  failed" while FalkorDB is down, gets the advice of the outage or timeout it
+  was raised from ("check that FalkorDB is running"), not "retry once"; one
+  raised from the server's own reply is still a rejected query.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with
