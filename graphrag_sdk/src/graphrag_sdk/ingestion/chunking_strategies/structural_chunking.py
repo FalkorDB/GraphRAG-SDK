@@ -23,6 +23,8 @@ class StructuralChunking(ChunkingStrategy):
 
     Args:
         fallback_chunker: Chunker to handle oversized elements. Default: SentenceTokenCapChunking.
+            Its ``max_tokens`` and ``encoding_name``, when it has them, also
+            apply to the structural chunks; otherwise the defaults below do.
         max_tokens: Maximum tokens per structural chunk. Default: 384
             (measured best for relationship extraction; see
             SentenceTokenCapChunking for why).
@@ -57,8 +59,11 @@ class StructuralChunking(ChunkingStrategy):
                     "fallback chunker directly."
                 )
             self.fallback_chunker = fallback_chunker
-            self.max_tokens = 384
-            self.encoding_name = "cl100k_base"
+            self.max_tokens = getattr(fallback_chunker, "max_tokens", None) or 384
+            encoding = getattr(fallback_chunker, "encoding_name", None)
+            self.encoding_name = (
+                encoding if encoding in tiktoken.list_encoding_names() else "cl100k_base"
+            )
         else:
             self.max_tokens = max_tokens if max_tokens is not StructuralChunking._UNSET else 384
             self.encoding_name = (

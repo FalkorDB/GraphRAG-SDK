@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Structural chunking groups elements by the fallback chunker's token cap**
+  ([#558](https://github.com/FalkorDB/GraphRAG-SDK/pull/558)) and encoding, when the
+  fallback has them, instead of always using 384 tokens.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with
