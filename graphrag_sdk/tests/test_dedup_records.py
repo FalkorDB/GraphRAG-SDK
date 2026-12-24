@@ -530,6 +530,50 @@ async def test_relates_collapse_keeps_what_each_document_said(graph):
     ]
 
 
+async def test_a_delete_after_a_collapse_keeps_what_remaining_documents_said(graph):
+    """A collapse joins both edges' descriptions; a delete takes off only the
+    pieces the removed document alone said, and rebuilds the fact from what
+    is left."""
+    await graph.query_raw(
+        "CREATE (:__Entity__:Person {id: 's', name: 'Tim Cook'}), "
+        "(:__Entity__:Person {id: 'd', name: 'Timothy Cook'}), "
+        "(:__Entity__:Organization {id: 'apple', name: 'Apple'})"
+    )
+
+    def leads(src: str, chunk: str, text: str) -> GraphRelationship:
+        return GraphRelationship(
+            start_node_id=src,
+            end_node_id="apple",
+            type="RELATES",
+            properties={
+                "rel_type": "LEADS",
+                "fact": f"(Tim Cook, LEADS, Apple): {text}",
+                "description": text,
+                "source_chunk_ids": [chunk],
+            },
+        )
+
+    await graph.upsert_relationships([leads("s", "c1", "d1")])
+    await graph.upsert_relationships([leads("s", "c2", "d2")])
+    await graph.upsert_relationships([leads("d", "c3", "d3")])
+    store = await held(graph)
+    plan_run = await one_absorb_plan(store)
+    assert await absorb(store, graph, plan_run) == APPLIED
+    await graph.query_raw("MATCH ()-[r:RELATES]->() SET r.embedding = vecf32([0.5, 0.5])")
+    edge = (
+        "MATCH (:__Entity__ {id: 's'})-[r:RELATES]->() "
+        "RETURN r.fact, r.description, r.description_piece_count, r.embedding IS NULL"
+    )
+    merged = ["(Tim Cook, LEADS, Apple): d2 | d3", "d2 | d3", 2, False]
+    assert await rows(graph, edge) == [merged]
+
+    await graph.delete_stale_relationships(["s"], ["c1"])
+    assert await rows(graph, edge) == [merged]
+
+    await graph.delete_stale_relationships(["s"], ["c2"])
+    assert await rows(graph, edge) == [["(Tim Cook, LEADS, Apple): d3", "d3", None, True]]
+
+
 async def test_a_relates_upsert_after_a_collapse_replaces_the_piece_count(graph):
     """A collapse stores a joined description with its piece count. An upsert
     that replaces the description replaces the count too; one without a

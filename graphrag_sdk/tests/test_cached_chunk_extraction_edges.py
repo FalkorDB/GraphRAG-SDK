@@ -269,6 +269,32 @@ class TestChunkCacheEdges:
             f"uncached: {snapshots[False]}"
         )
 
+    async def test_a_cached_chunk_records_its_own_text_not_the_edges(self, make_rag):
+        """Another document wrote the shared edge last. A cached update of
+        the first records what its chunk said, so deleting the other
+        document puts that text back."""
+        engineer = "E|Alice|Person|x\nE|Acme|Organization|y\nR|Alice|Acme|WORKS_AT|engineer"
+        ceo = "E|Alice|Person|x\nE|Acme|Organization|y\nR|Alice|Acme|WORKS_AT|CEO"
+        rag = make_rag()
+        ex = ScriptedExtractor()
+        kw = {"chunker": SepChunking(), "extractor": ex, "resolver": ExactMatchResolution()}
+        await rag.ingest(text=SEP.join([engineer, C_CAROL]), document_id="d1", **kw)
+        await rag.ingest(text=ceo, document_id="d2", **kw)
+        await rag.update(
+            text=SEP.join([engineer, C_DAVE]),
+            document_id="d1",
+            cache_unchanged_chunks=True,
+            **kw,
+        )
+
+        await rag.delete_document("d2")
+
+        r = await rag._graph_store.query_raw(
+            "MATCH (:__Entity__ {name: 'Alice'})-[rel:RELATES]->(:__Entity__ {name: 'Acme'}) "
+            "RETURN rel.fact, rel.description, rel.said_entry IS NULL"
+        )
+        assert r.result_set == [["(Alice, WORKS_AT, Acme): engineer", "engineer", True]]
+
     async def test_relationship_rebuilt_from_cache_survives_update(self, make_rag):
         """Relationship rebuild end-to-end — the gap in the PR's own tests.
 

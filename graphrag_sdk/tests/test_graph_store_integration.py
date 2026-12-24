@@ -289,6 +289,21 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
 
         assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
 
+    async def test_a_description_only_writer_does_not_keep_the_removed_writers_fact(
+        self, people
+    ):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        partial = _works_at("c2", "unused", "d-other")
+        del partial.properties["fact"]
+        await people.upsert_relationships([partial])
+        await people._conn.query("MATCH ()-[r:RELATES]->() SET r.embedding = vecf32([0.5, 0.5])")
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [
+            ["(Alice, WORKS_AT, Acme): d-other", "d-other", ["c2"], True]
+        ]
+
     async def test_a_replayed_description_only_write_keeps_the_fact_it_recorded(
         self, people
     ):
