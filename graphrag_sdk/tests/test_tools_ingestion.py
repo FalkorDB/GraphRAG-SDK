@@ -376,6 +376,13 @@ class TestRulePlanner:
             ("*.md", "notes/a.md", True),
             ("*.MD", "Notes/A.md", True),
             ("**/*.md", "a.md", True),
+            # "**/" stands for no folder too, not only for some folder.
+            ("docs/**/*.md", "docs/a.md", True),
+            ("docs/**/*.md", "docs/x/a.md", True),
+            ("sub/**/x.md", "sub/x.md", True),
+            ("sub/**/x.md", "sub/a/x.md", True),
+            ("a/**/**/b.md", "a/b.md", True),
+            ("docs/**/*.md", "other/a.md", False),
             ("notes/*", "notes/deep/a.md", True),
             ("notes/*", "other/a.md", False),
             ("*.pdf", "a.md", False),
@@ -385,6 +392,16 @@ class TestRulePlanner:
     )
     def test_match_path(self, pattern, path, expected):
         assert match_path(pattern, path) is expected
+
+    def test_every_double_star_dropped_is_always_tried(self):
+        """The no-folder form survives a pattern with many ``**/`` segments."""
+        pattern = "a/" + "/".join(["**"] * 8) + "/i.md"
+        assert match_path(pattern, "a/" + "/".join("bcdefgh") + "/i.md")
+
+    def test_double_star_inside_a_bracket_is_not_a_segment(self):
+        """``[!/**/]`` is a character class: dropping its ``**/`` would widen it."""
+        assert match_path("docs/[!/**/]a.md", "docs/*a.md") is False
+        assert match_path("docs/[!/**/]a.md", "docs/xa.md") is True
 
     def test_plan_rule_from_dict(self):
         rule = PlanRule.from_dict({"match": "*.md", "chunker": "structural", "reason": "headings"})

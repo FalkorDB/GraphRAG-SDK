@@ -889,20 +889,73 @@ _RULE_KEYS = frozenset(
 )
 
 
+def _double_star_segments(pattern: str) -> list[int]:
+    """Where each ``**/`` that starts a folder segment begins.
+
+    A ``**/`` inside a bracket expression (``[!/**/]``) is part of the class,
+    not a segment, so it is left alone.
+    """
+    found: list[int] = []
+    in_class = False
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if in_class:
+            if char == "]":
+                in_class = False
+            i += 1
+            continue
+        if char == "[":
+            in_class = True
+            i += 1
+            continue
+        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+            found.append(i)
+        i += 1
+    return found
+
+
+def _double_star_variants(pattern: str) -> list[str]:
+    """``pattern``, and each form of it with ``**/`` segments dropped.
+
+    ``**/`` stands for no folder as well as any number of them, so
+    ``docs/**/*.md`` also matches ``docs/a.md``, which a plain translation
+    of the pattern would not (it needs a folder between the slashes). The
+    form with every ``**/`` dropped is always tried; the forms with only
+    some of them dropped are capped, as a pattern with many segments would
+    otherwise expand exponentially.
+    """
+    segments = _double_star_segments(pattern)
+    if not segments:
+        return [pattern]
+    flat = pattern
+    for at in reversed(segments):
+        flat = flat[:at] + flat[at + 3 :]
+    variants = [pattern] if not flat or flat == pattern else [pattern, flat]
+    queue = [pattern]
+    while queue and len(variants) < 32:
+        current = queue.pop()
+        for at in _double_star_segments(current):
+            shorter = current[:at] + current[at + 3 :]
+            if shorter and shorter not in variants:
+                variants.append(shorter)
+                queue.append(shorter)
+    return variants
+
+
 def match_path(pattern: str, path: str) -> bool:
     """Whether glob ``pattern`` matches file ``path`` (case-insensitive).
 
     ``*`` crosses folders, so ``*.md`` matches ``notes/a.md``; a pattern
-    without ``/`` is also tried against the file name, and a leading
-    ``**/`` also matches at the top level (``**/*.md`` matches ``a.md``).
+    without ``/`` is also tried against the file name, and ``**/`` matches
+    no folder as well as any number of them (``**/*.md`` matches ``a.md``,
+    ``docs/**/*.md`` matches ``docs/a.md``).
     """
     pattern = pattern.lower()
     path = path.replace("\\", "/").lower()
     if not pattern:
         return False
-    candidates = [pattern]
-    if pattern.startswith("**/"):
-        candidates.append(pattern[3:])
+    candidates = _double_star_variants(pattern)
     name = path.rsplit("/", 1)[-1]
     for pat in candidates:
         if fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, "*/" + pat):
