@@ -369,6 +369,28 @@ def _ontology_has_attributes(ontology: Ontology) -> bool:
     return has_entity_attrs or has_relation_attrs
 
 
+#: What FalkorDB can store as an integer.
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+
+def _to_integer(value: Any) -> int:
+    """``value`` as an int, exact for ints and integer strings.
+
+    Only other values (``30.0``, ``"30.5"``) go through ``float``, which cannot
+    hold every integer above 2**53. Raises ``ValueError`` or ``OverflowError``
+    when there is no such integer, or FalkorDB could not store it.
+    """
+    try:
+        number = value if isinstance(value, int) else int(str(value))
+    except ValueError:
+        # int() of inf raises OverflowError, which used to fail the whole
+        # ingest (#421); NaN raises ValueError.
+        number = int(float(value))
+    if not _INT64_MIN <= number <= _INT64_MAX:
+        raise OverflowError("outside the signed 64-bit range")
+    return number
+
+
 def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
     """Coerce ``value`` to ``prop_type``. Returns ``(ok, coerced)``.
 
@@ -384,12 +406,7 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
         if pt == "INTEGER":
             if isinstance(value, bool):
                 return False, None
-            number = float(value)
-            # int() of inf raises OverflowError, which used to fail the whole
-            # ingest (#421); NaN raises ValueError. Drop both like any bad value.
-            if not math.isfinite(number):
-                return False, None
-            return True, int(number)
+            return True, _to_integer(value)
         if pt == "FLOAT":
             if isinstance(value, bool):
                 return False, None

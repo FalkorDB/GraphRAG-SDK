@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Extraction keeps large `INTEGER` attributes exact**
+  ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers and integer
+  strings above 2^53 are no longer rounded, and those outside the signed 64-bit range are
+  dropped. Decimal strings are still converted through `float` before the range check.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with

@@ -199,6 +199,25 @@ class TestNonFiniteNumbersAreDropped:
         assert _coerce_attribute_value(value, "INTEGER") == (False, None)
 
     @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (9007199254740993, 9007199254740993),
+            ("9007199254740993", 9007199254740993),
+            (" -9007199254740993 ", -9007199254740993),
+            (2**63 - 1, 2**63 - 1),
+            (str(-(2**63)), -(2**63)),
+            ("30.0", 30),
+            (30.7, 30),
+        ],
+    )
+    def test_integer_keeps_its_exact_value(self, value, expected):
+        assert _coerce_attribute_value(value, "INTEGER") == (True, expected)
+
+    @pytest.mark.parametrize("value", [2**63, str(-(2**63) - 1), 10**400, "1" * 5000, 1e30])
+    def test_integer_falkordb_cannot_store_is_dropped(self, value):
+        assert _coerce_attribute_value(value, "INTEGER") == (False, None)
+
+    @pytest.mark.parametrize(
         "value", ["NaN", "nan", "inf", "-Infinity", "1e999", float("nan"), float("inf")]
     )
     def test_float(self, value):
