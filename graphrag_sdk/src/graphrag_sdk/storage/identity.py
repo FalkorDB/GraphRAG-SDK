@@ -258,19 +258,62 @@ def canonical_key(name: str) -> str:
     return " ".join(_merge_core(name))
 
 
+# The SDK's own default entity types that never name a person: every one of
+# DEFAULT_ENTITY_TYPES but Person. Under these the initial rule is skipped,
+# because a leading letter there is a word, not a given name: "J Records" is
+# not "Jive Records" and "I-League" is not "Indonesia Super League". Measured
+# on a 1,660-paragraph MuSiQue corpus, such pairs and dates were more than half
+# of the report. Any other label keeps the rule: the SDK cannot know that
+# "Employee" or "Author" holds no people, and a pair missed there is a silent
+# wrong answer.
+_NEVER_A_PERSON: frozenset[str] = frozenset(
+    {
+        "concept",
+        "dataset",
+        "date",
+        "event",
+        "law",
+        "location",
+        "method",
+        "organization",
+        "product",
+        "technology",
+    }
+)
+
+
+def _may_name_a_person(label: str | None) -> bool:
+    """False only for a label the SDK itself defines as not a person."""
+    return not label or label.strip().casefold() not in _NEVER_A_PERSON
+
+
+def _is_initial(token: str) -> bool:
+    return len(token) == 1 and token.isalpha()
+
+
+def _abbreviates(short: list[str], full: list[str]) -> bool:
+    """``short`` is ``full`` with its first given name cut to an initial.
+
+    Letters only: "1" is a prefix of "10", which made "1 November 1950" look
+    like "10 September 1950" with an initialled day. And a short form drops given
+    names or cuts them to initials; it does not gain words, so "C. K.
+    Schoonmaker Stone House" is no short form of "Custom House".
+    """
+    initial, given = short[0], full[0]
+    if not (_is_initial(initial) and given.isalpha() and given.startswith(initial)):
+        return False
+    kept = set(full[1:-1])
+    return all(_is_initial(token) or token in kept for token in short[1:-1])
+
+
 def _initialled(a: list[str], b: list[str]) -> bool:
     """One given name written as an initial, same surname: Maya / M. Ellison."""
-    if len(a) < 2 or len(b) < 2 or a[-1] != b[-1]:
+    if len(a) < 2 or len(b) < 2 or a[-1] != b[-1] or a[0] == b[0]:
         return False
-    first_a, first_b = a[0], b[0]
-    if first_a == first_b:
-        return False
-    if len(first_a) == 1 and first_b.startswith(first_a):
-        return True
-    return len(first_b) == 1 and first_a.startswith(first_b)
+    return _abbreviates(a, b) or _abbreviates(b, a)
 
 
-def why_same(name_a: str, name_b: str) -> str | None:
+def why_same(name_a: str, name_b: str, *, label: str | None = None) -> str | None:
     """Why these two names might be one thing, or ``None``.
 
     Tuned for **recall**, not precision, and deliberately so: a pair this misses
@@ -284,6 +327,12 @@ def why_same(name_a: str, name_b: str) -> str | None:
     of seven real matches found and one wrong merge made — and a merge is not
     reversible. ``Maya Ellison`` / ``M. Ellison`` scores 0.601, *below*
     ``Acme Corporation`` / ``Acme Industries`` at 0.930.
+
+    The initial rule is the one exception to recall-first: it fires only where
+    the letter can be a person's initial, so on letters and not under a label
+    the SDK defines as not a person (``label``; ``None`` keeps the rule).
+    Without that it paired dates such as "1 November 1950" and "10 September
+    1950", which made up most of a report and buried the real near misses.
     """
     core_a, core_b = _core(name_a), _core(name_b)
     if not core_a or not core_b or core_a == core_b == []:
@@ -293,7 +342,7 @@ def why_same(name_a: str, name_b: str) -> str | None:
 
     if core_a == core_b:
         return "the same name once legal suffixes and abbreviations are normalised"
-    if _initialled(core_a, core_b):
+    if _may_name_a_person(label) and _initialled(core_a, core_b):
         return "the same surname, with one given name written as an initial"
     if len(core_a) > 1 and sorted(core_a) == sorted(core_b):
         return "the same words in a different order"
@@ -367,7 +416,7 @@ def find_near_misses(
         if required is not None and not any(entity["id"] in required for entity in group):
             continue
         for left, right in _candidate_pairs(label, group, required=required):
-            reason = why_same(left["name"], right["name"])
+            reason = why_same(left["name"], right["name"], label=label)
             if not reason:
                 continue
             declared = (left.get("is_stub") is not None) != (right.get("is_stub") is not None)
@@ -393,17 +442,19 @@ def find_near_misses(
 _MAX_PER_LABEL = 5_000
 
 
-def _blocking_keys(core: list[str]) -> list[tuple[str, ...]]:
+def _blocking_keys(core: list[str], *, initials: bool = True) -> list[tuple[str, ...]]:
     """The keys two names must share for :func:`why_same` to accept them.
 
     ``("tokens", *sorted core)`` catches the same core and the same words in
     another order. ``("initial", surname, first letter)`` catches the initialled
     given name: both first tokens start with the same letter, one of them being
     that letter alone. Anything :func:`why_same` says yes to shares one of these
-    with its partner, so filing under both loses nothing.
+    with its partner, so filing under both loses nothing. The second key is left
+    out where the initial rule cannot fire: under a label that names no person
+    (``initials=False``), or when the first token is not all letters.
     """
     keys: list[tuple[str, ...]] = [("tokens", *sorted(core))]
-    if len(core) >= 2 and core[0]:
+    if initials and len(core) >= 2 and core[0].isalpha():
         keys.append(("initial", core[-1], core[0][0]))
     return keys
 
@@ -421,11 +472,12 @@ def _candidate_pairs(
     pairs where at least one side's ``id`` is in ``required`` are emitted.
     """
     blocks: dict[tuple[str, ...], list[int]] = {}
+    initials = _may_name_a_person(label)
     for index, entity in enumerate(group):
         core = _core(entity["name"])
         if not core:
             continue
-        for key in _blocking_keys(core):
+        for key in _blocking_keys(core, initials=initials):
             blocks.setdefault(key, []).append(index)
 
     seen: set[tuple[int, int]] = set()

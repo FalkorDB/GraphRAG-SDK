@@ -52,6 +52,8 @@ class TestTheRules:
             ("Maya Ellison", "M. Ellison"),
             ("Tomas Reyes", "T. Reyes"),
             ("J. R. R. Tolkien", "John Ronald Reuel Tolkien"),
+            ("M. J. Ellison", "Maya Ellison"),
+            ("M. Jane Ellison", "Maya Jane Ellison"),
             ("Northwind Energy", "Northwind Energy AS"),
             ("Kestrel Grid", "Kestrel Grid Ltd."),
             ("Globex Ltd", "Globex Limited"),
@@ -78,10 +80,74 @@ class TestTheRules:
             ("Maya Ellison", "Ellison"),
             ("Model 1.5", "Model 15"),
             ("1.12.2020", "11.2.2020"),
+            # "1" is a prefix of "10" and "11", but a digit is no one's initial.
+            ("11 January 2013", "1 January 2013"),
+            ("10 September 1950", "1 November 1950"),
+            # A short form drops given names or cuts them to initials; it does
+            # not gain words the long form lacks.
+            ("C. K. Schoonmaker Stone House", "Custom House"),
         ],
     )
     def test_pairs_that_must_not_be(self, a, b):
         assert why_same(a, b) is None, f"{a!r} ~ {b!r} was wrongly surfaced"
+        assert why_same(b, a) is None, "the rule must not depend on argument order"
+
+    @pytest.mark.parametrize(
+        ("a", "b"),
+        [("J Records", "Jive Records"), ("I-League", "Indonesia Super League")],
+    )
+    def test_no_initial_under_a_label_that_names_no_person(self, a, b):
+        """The name alone looks like "J Smith" / "John Smith"; the label says
+        it is a record label or a football league, where a letter is no one's
+        initial."""
+        assert why_same(a, b, label="Organization") is None
+        assert why_same(a, b, label="Person")
+
+    @pytest.mark.parametrize("label", ["Person", "Employee", "Author", "Unknown", None])
+    def test_the_initial_rule_keeps_every_label_that_may_hold_people(self, label):
+        """Not Person only: the SDK cannot know that a custom label holds no
+        people, and the HR table this feature exists for may well say
+        "Employee"."""
+        reason = why_same("Maya Ellison", "M. Ellison", label=label)
+        assert reason == "the same surname, with one given name written as an initial"
+
+    def test_the_labels_without_people_are_the_default_types_but_person(self):
+        """A new default type must be decided on here, not missed."""
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
+            DEFAULT_ENTITY_TYPES,
+        )
+        from graphrag_sdk.storage.identity import _NEVER_A_PERSON
+
+        assert _NEVER_A_PERSON == {t.casefold() for t in DEFAULT_ENTITY_TYPES} - {"person"}
+
+    def test_the_report_passes_each_entity_label_to_the_rule(self, monkeypatch):
+        """The result alone cannot show it: blocking already keeps the
+        Organization and Date pairs apart, and the Person pair is reported with
+        or without a label. So a spy checks that the label reaches the rule."""
+        from graphrag_sdk.storage import identity
+
+        original = identity.why_same
+        calls: list[tuple[set[str], str | None]] = []
+
+        def spy(name_a, name_b, *, label=None):
+            calls.append(({name_a, name_b}, label))
+            return original(name_a, name_b, label=label)
+
+        monkeypatch.setattr(identity, "why_same", spy)
+        found = find_near_misses(
+            [
+                {"id": "a", "name": "J Records", "label": "Organization", "is_stub": None},
+                {"id": "b", "name": "Jive Records", "label": "Organization", "is_stub": None},
+                {"id": "c", "name": "1 November 1950", "label": "Date", "is_stub": None},
+                {"id": "d", "name": "10 November 1950", "label": "Date", "is_stub": None},
+                {"id": "e", "name": "Maya Ellison", "label": "Person", "is_stub": None},
+                {"id": "f", "name": "M. Ellison", "label": "Person", "is_stub": None},
+            ]
+        )
+        assert [(m.label, {m.name_a, m.name_b}) for m in found] == [
+            ("Person", {"Maya Ellison", "M. Ellison"})
+        ]
+        assert calls == [({"Maya Ellison", "M. Ellison"}, "Person")]
 
     def test_an_exact_match_is_not_a_near_miss(self):
         """Exact matching already merged it; reporting it again is noise."""
@@ -256,14 +322,17 @@ class TestTheScanIsBlockedNotQuadratic:
             for i, name in enumerate(sorted(names))
         ]
 
-    def test_blocking_finds_every_pair_the_pairwise_scan_found(self):
+    @pytest.mark.parametrize("label", ["Thing", "Organization"])
+    def test_blocking_finds_every_pair_the_pairwise_scan_found(self, label):
+        """Under a label that may hold people and under one that does not,
+        where the initial rule and its blocking key are both off."""
         import itertools
 
-        entities = self._entities()
+        entities = [{**e, "label": label} for e in self._entities()]
         expected = {
             frozenset((a["id"], b["id"]))
             for a, b in itertools.combinations(entities, 2)
-            if why_same(a["name"], b["name"]) is not None
+            if why_same(a["name"], b["name"], label=label) is not None
         }
         assert len(expected) > 100, "the set must exercise the rules, not skip them"
         by_name = {e["name"]: e["id"] for e in entities}
