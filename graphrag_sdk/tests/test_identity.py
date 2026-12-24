@@ -120,7 +120,20 @@ class TestTheRules:
 
         assert _NEVER_A_PERSON == {t.casefold() for t in DEFAULT_ENTITY_TYPES} - {"person"}
 
-    def test_the_report_passes_each_entity_label_to_the_rule(self):
+    def test_the_report_passes_each_entity_label_to_the_rule(self, monkeypatch):
+        """The result alone cannot show it: blocking already keeps the
+        Organization and Date pairs apart, and the Person pair is reported with
+        or without a label. So a spy checks that the label reaches the rule."""
+        from graphrag_sdk.storage import identity
+
+        original = identity.why_same
+        calls: list[tuple[set[str], str | None]] = []
+
+        def spy(name_a, name_b, *, label=None):
+            calls.append(({name_a, name_b}, label))
+            return original(name_a, name_b, label=label)
+
+        monkeypatch.setattr(identity, "why_same", spy)
         found = find_near_misses(
             [
                 {"id": "a", "name": "J Records", "label": "Organization", "is_stub": None},
@@ -134,6 +147,7 @@ class TestTheRules:
         assert [(m.label, {m.name_a, m.name_b}) for m in found] == [
             ("Person", {"Maya Ellison", "M. Ellison"})
         ]
+        assert calls == [({"Maya Ellison", "M. Ellison"}, "Person")]
 
     def test_an_exact_match_is_not_a_near_miss(self):
         """Exact matching already merged it; reporting it again is noise."""
