@@ -699,3 +699,28 @@ async def test_a_merge_adds_each_description_of_a_shared_chunk_once_and_whole(gr
     assert spans == [0, 8]
     assert sorted(split_description(description)) == ["CEO of Apple", "Dr. Cook \u00a6 Apple"]
     assert stored_list is None
+
+
+@pytest.mark.parametrize(
+    "names",
+    [("Model 1.5", "Model 15"), ("1.12.2020", "11.2.2020")],
+    ids=["version", "date"],
+)
+async def test_distinct_numbers_are_not_merged_by_the_name_rule(graph, names):
+    """A dot between digits is a decimal point or a date separator, not an
+    abbreviation mark (#424). Read as one, a table row "Model 1.5" and a prose
+    mention "Model 15" shared a key, and the row absorbed the mention with no
+    judge consulted, deleting a node."""
+    row, mention = names
+    await graph.upsert_nodes(
+        [
+            GraphNode(id="n0", label="Product", properties={"name": row, "is_stub": False}),
+            GraphNode(id="n1", label="Product", properties={"name": mention}),
+        ]
+    )
+    judge = AllDifferentJudge()
+    await dedup(graph).deduplicate(judge=judge, dedup_all=True)
+    assert await rows(graph, "MATCH (e:__Entity__) RETURN e.name ORDER BY e.id") == [
+        [row],
+        [mention],
+    ]
