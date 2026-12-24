@@ -107,6 +107,16 @@ class TestHeuristicPathRouter:
         plan = await HeuristicPathRouter().plan("Tell me about Alice")
         assert {"entity_cypher", "entity_fulltext"} <= plan
 
+    async def test_accented_name_adds_entity_paths(self):
+        """An accented name routes like its ASCII spelling: the heuristic
+        folds accents before matching the name pattern."""
+        plan = await HeuristicPathRouter().plan("Tell me about José")
+        assert {"entity_cypher", "entity_fulltext"} <= plan
+
+    async def test_accented_first_word_is_treated_as_a_name(self):
+        plan = await HeuristicPathRouter().plan("José wrote the foreword")
+        assert {"entity_cypher", "entity_fulltext"} <= plan
+
 
 # -- MultiPath gating --
 

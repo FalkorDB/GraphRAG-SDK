@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -63,8 +64,17 @@ _NAME_RE = re.compile(r"\b(?:[A-Z][a-z]+[A-Z]\w*|[A-Z][a-z]+|[A-Z][A-Z0-9]+|[a-z
 _POSSESSIVE_RE = re.compile(r"(?:['’]s|s['’])$")
 
 
+def _fold_accents(text: str) -> str:
+    """Drop combining marks so an accented name has the same shape as its
+    ASCII spelling: "José" folds to "Jose" and matches the name pattern."""
+    return "".join(
+        ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch)
+    )
+
+
 def _names_an_entity(text: str) -> bool:
     """Whether the question appears to name a specific entity."""
+    text = _fold_accents(text)
     if _QUOTED_RE.search(text):
         return True
     parts = text.split(maxsplit=1)
