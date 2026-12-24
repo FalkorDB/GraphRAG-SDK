@@ -17,10 +17,11 @@ logger = logging.getLogger(__name__)
 class TextLoader(LoaderStrategy):
     """Load text from a plain text or markdown file.
 
-    Supports any UTF-8 encoded text file.
+    Supports any UTF-8 encoded text file. The default encoding drops the
+    byte-order mark some Windows tools start a file with.
     """
 
-    def __init__(self, encoding: str = "utf-8") -> None:
+    def __init__(self, encoding: str = "utf-8-sig") -> None:
         self.encoding = encoding
 
     async def load(self, source: str, ctx: Context) -> DocumentOutput:

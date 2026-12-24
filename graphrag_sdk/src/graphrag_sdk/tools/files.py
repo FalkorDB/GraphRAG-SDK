@@ -563,13 +563,14 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
 
     The same rule as ``GraphRAG``'s default loaders: ``.pdf`` is parsed as a
     PDF, ``.md``/``.markdown`` as Markdown (with its structure) and anything else
-    as UTF-8 text, with line endings normalised as reading a text file does.
+    as UTF-8 text, without a byte-order mark and with line endings normalised
+    as reading a text file does.
     """
     lower = rel.lower()
     if lower.endswith(".pdf"):
         return _pdf_document(rel, data)
     try:
-        text = data.decode("utf-8")
+        text = data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise LoaderError(
             f"{rel!r} is not UTF-8 text ({exc.reason} at byte {exc.start})."

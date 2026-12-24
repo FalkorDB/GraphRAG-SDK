@@ -1955,6 +1955,12 @@ class TestDocumentFromBytes:
         assert doc.document_info.metadata["loader"] == "markdown"
         assert doc.elements and doc.document_info.path == "notes/a.md"
 
+    def test_a_byte_order_mark_changes_nothing(self):
+        data = b"# Title\n\nBody text.\n"
+        doc = fs.document_from_bytes("a.md", b"\xef\xbb\xbf" + data)
+        assert doc.text == data.decode()
+        assert doc.elements == fs.document_from_bytes("a.md", data).elements
+
     def test_text(self):
         doc = fs.document_from_bytes("q1.txt", b"plain\rtext")
         assert doc.text == "plain\ntext" and doc.document_info.metadata["loader"] == "text"

@@ -120,11 +120,14 @@ class MarkdownLoader(LoaderStrategy):
     elements): a few kilobytes of nested lists or table rows can make millions
     of tokens, and so gigabytes of memory, before any later limit runs.
     ``None`` lifts a limit.
+
+    The default encoding reads UTF-8 with or without a byte-order mark, which
+    would otherwise hide a heading on the first line.
     """
 
     def __init__(
         self,
-        encoding: str = "utf-8",
+        encoding: str = "utf-8-sig",
         *,
         max_lines: int | None = MAX_MARKDOWN_LINES,
         max_tokens: int | None = MAX_MARKDOWN_TOKENS,
