@@ -316,7 +316,7 @@ So an update doing orphan cleanup will always see at least one incident edge. Ra
 
 Concurrent updates to the **same** `document_id` are not supported: serialize them yourself.
 
-Within one `GraphRAG` instance, an `update()`, an `ingest()` that replaces changed content, and an ingest's crash recovery wait for that instance's running ingests (documents and tables) to finish writing, and new ingests wait while they run, so their orphan cleanup cannot delete an entity another ingest has written but not yet linked. An ingest that waited re-checks the stored document before writing (documents and tables), so it replaces or re-syncs a version an update wrote meanwhile instead of writing beside it, and writes afresh a document deleted meanwhile. Separate processes or instances writing the same graph are not coordinated.
+Within one `GraphRAG` instance, an `update()`, an `ingest()` that replaces changed content, and an ingest's crash recovery wait for that instance's running ingests (documents and tables) to finish writing, and new ingests wait while they run, so their orphan cleanup cannot delete an entity another ingest has written but not yet linked. An ingest that waited re-checks the stored document before writing (documents and tables), so it replaces or re-syncs a version an update wrote meanwhile instead of writing beside it, and writes afresh a document deleted meanwhile. If an update bound the `document_id` to a different file meanwhile, the waiting ingest is refused, not rebound. Two `ingest()` calls for the same `document_id` run one at a time, so a first ingest is never written beside another one's chunks; ingests of different ids still run in parallel. Separate processes or instances writing the same graph are not coordinated.
 
 ---
 

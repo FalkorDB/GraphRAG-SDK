@@ -60,7 +60,7 @@ from graphrag_sdk.core.models import (
 )
 from graphrag_sdk.core.providers import Embedder, LLMInterface
 from graphrag_sdk.core.tables import RelationshipMapping, TableMapping
-from graphrag_sdk.core.write_lock import IngestWriteLock
+from graphrag_sdk.core.write_lock import DocumentLocks, IngestWriteLock
 from graphrag_sdk.discovery import SchemaExtensionProposal, suggest_extensions
 from graphrag_sdk.ingestion.backfill import (
     BackfillExecutor,
@@ -417,6 +417,7 @@ class GraphRAG:
         # with the default strategies instead of a plan.
         self._planned_ingest = False
         self._write_lock_held: tuple[asyncio.AbstractEventLoop, IngestWriteLock] | None = None
+        self._document_locks_held: tuple[asyncio.AbstractEventLoop, DocumentLocks] | None = None
         self._finalize_reminder_emitted = False
 
         # Persistent ontology graph (``<data_graph>__ontology``). Always-on,
@@ -3528,6 +3529,29 @@ class GraphRAG:
         *,
         text: str | None = None,
         document_id: str | None = None,
+        **kwargs: Any,
+    ) -> IngestionResult | _DeferredReplacement:
+        """:meth:`_ingest_document`, one ingest of a document id at a time.
+
+        Two ingests of an id not stored yet would both find no document and
+        write their chunks side by side. An update holding the write lock alone
+        already excludes every other write, so its fall-through ingest does not
+        wait.
+        """
+        if self._write_lock().held_alone_by_current_task():
+            return await self._ingest_document(source, text=text, document_id=document_id, **kwargs)
+        resolved_id = document_id or self._resolve_document_id(
+            source if text is None else None, text, None
+        )
+        async with self._document_locks().hold(resolved_id):
+            return await self._ingest_document(source, text=text, document_id=document_id, **kwargs)
+
+    async def _ingest_document(
+        self,
+        source: str,
+        *,
+        text: str | None = None,
+        document_id: str | None = None,
         loader: LoaderStrategy | None = None,
         chunker: ChunkingStrategy | None = None,
         extractor: ExtractionStrategy | None = None,
@@ -3698,19 +3722,37 @@ class GraphRAG:
 
         if changed:
             async with self._write_lock().exclusive():
-                replaced: IngestionResult = await self._update(
-                    source if text is None else None,
+                # An update may have rebound or rewritten this id while the
+                # ingest waited; the path guard and decision above are then stale.
+                now = await self._graph_store.get_document_record(resolved_id)
+                moved = _record_identity(now) != _record_identity(existing)
+                if not moved:
+                    replaced: IngestionResult = await self._update(
+                        source if text is None else None,
+                        text=text,
+                        document_id=resolved_id,
+                        loader=loader,
+                        chunker=chunker,
+                        extractor=extractor,
+                        resolver=resolver,
+                        ctx=ctx,
+                        loaded_document=preloaded_document,
+                        # Deleted while this waited for the lock: write it afresh.
+                        if_missing="ingest",
+                        require_complete_extraction=False,
+                    )
+            if moved:
+                return await self._ingest_single(
+                    source,
                     text=text,
                     document_id=resolved_id,
                     loader=loader,
-                    chunker=chunker,
-                    extractor=extractor,
-                    resolver=resolver,
+                    **caller_strategies,
+                    auto=auto,
+                    planner=planner,
                     ctx=ctx,
-                    loaded_document=preloaded_document,
-                    # Deleted while this waited for the lock: write it afresh.
-                    if_missing="ingest",
-                    require_complete_extraction=False,
+                    _skip_post=_skip_post,
+                    _defer_replacement=_defer_replacement,
                 )
             if plan_report is not None:
                 replaced.metadata["plan"] = plan_report
@@ -4658,6 +4700,15 @@ class GraphRAG:
         if held is None or held[0] is not loop:
             held = (loop, IngestWriteLock())
             self._write_lock_held = held
+        return held[1]
+
+    def _document_locks(self) -> DocumentLocks:
+        """Serializes ingests of one document id. Remade when the loop changes."""
+        loop = asyncio.get_running_loop()
+        held = self._document_locks_held
+        if held is None or held[0] is not loop:
+            held = (loop, DocumentLocks())
+            self._document_locks_held = held
         return held[1]
 
     async def _update(

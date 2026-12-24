@@ -30,6 +30,10 @@ class IngestWriteLock:
     def _held_by_me(self) -> bool:
         return self._updating and self._owner is asyncio.current_task()
 
+    def held_alone_by_current_task(self) -> bool:
+        """Whether the running task holds it alone, as an update does."""
+        return self._held_by_me()
+
     @contextlib.asynccontextmanager
     async def shared(self) -> AsyncIterator[None]:
         """Held by an ingest: other ingests may hold it too, an update may not."""
@@ -77,3 +81,44 @@ class IngestWriteLock:
 
         # Shielded, so a holder cancelled on its way out still wakes the others.
         await asyncio.shield(notify())
+
+
+class _DocumentHold:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.owner: asyncio.Task[object] | None = None
+        self.users = 0
+
+
+class DocumentLocks:
+    """One lock per document id: writes of one id run one at a time.
+
+    Two ingests of one id that is not stored yet would both find no document
+    and both write their chunks under it. Different ids still run side by
+    side. The task holding an id may take it again without waiting: a
+    replacement can fall through to an ingest of the same id.
+    """
+
+    def __init__(self) -> None:
+        self._holds: dict[str, _DocumentHold] = {}
+
+    @contextlib.asynccontextmanager
+    async def hold(self, document_id: str) -> AsyncIterator[None]:
+        entry = self._holds.get(document_id)
+        if entry is not None and entry.owner is asyncio.current_task():
+            yield
+            return
+        if entry is None:
+            entry = self._holds[document_id] = _DocumentHold()
+        entry.users += 1
+        try:
+            async with entry.lock:
+                entry.owner = asyncio.current_task()
+                try:
+                    yield
+                finally:
+                    entry.owner = None
+        finally:
+            entry.users -= 1
+            if entry.users == 0:
+                self._holds.pop(document_id, None)

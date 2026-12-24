@@ -1791,6 +1791,80 @@ class TestIngestOfChangedDocument:
         assert result.metadata["plan"]["plan"]["chunker"] == "structural"
         assert elements and elements[0], "the structural chunker lost the parsed elements"
 
+    async def test_changed_file_rebound_while_waiting_is_not_rebound_back(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch, tmp_path
+    ):
+        # The ingest passes the path guard while the id is bound to a.txt,
+        # then waits while an update rebinds the id to b.txt.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "a1")],
+            [("Acme Corp", "Organization", "b")],
+            [("Acme Corp", "Organization", "a2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+        a.write_text("Acme Corp sells widgets.")
+        b_text = "Acme Corp sells bolts."
+        b.write_text(b_text)
+        await rag.ingest(str(a), document_id="doc")
+        a.write_text("Acme Corp sells gadgets.")
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            loaded = kwargs.get("loaded_document")
+            if loaded is not None and loaded.text == b_text:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            await rag.ingest(str(a), document_id="doc")
+
+        _, late = await asyncio.gather(
+            rag.update(str(b), document_id="doc"), late_ingest(), return_exceptions=True
+        )
+
+        assert isinstance(late, ValueError) and "refusing to rebind" in str(late), late
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.path == str(b)
+        assert await _document_chunk_texts(rag, "doc") == [b_text]
+
+    async def test_concurrent_first_ingests_of_one_id_do_not_mix(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "one")],
+            [("Acme Corp", "Organization", "two")],
+            [("Acme Corp", "Organization", "three")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        await asyncio.gather(
+            rag.ingest(text=v1, document_id="doc"), rag.ingest(text=v2, document_id="doc")
+        )
+
+        chunks = await _document_chunk_texts(rag, "doc")
+        assert chunks in ([v1], [v2]), chunks
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.content_hash == content_hash(chunks[0])
+
     async def test_document_without_a_hash_is_replaced_not_appended(
         self, real_falkordb_rag_factory, scripted_llm
     ):
