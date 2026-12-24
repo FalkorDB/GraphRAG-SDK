@@ -436,6 +436,15 @@ class TestCallableChunking:
         result = await chunker.chunk(SAMPLE_TEXT, ctx)
         assert len(result.chunks) >= 1
 
+    async def test_async_callable_object(self, ctx):
+        class AsyncSplitter:
+            async def __call__(self, text: str) -> list[str]:
+                return text.split(". ")
+
+        chunker = CallableChunking(AsyncSplitter())
+        result = await chunker.chunk(SAMPLE_TEXT, ctx)
+        assert len(result.chunks) == len(SAMPLE_TEXT.split(". "))
+
     async def test_empty_input(self, ctx):
         chunker = CallableChunking(lambda text: text.split("\n\n"))
         result = await chunker.chunk("", ctx)

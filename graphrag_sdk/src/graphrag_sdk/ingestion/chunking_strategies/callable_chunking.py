@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-import asyncio
+import inspect
 from collections.abc import Awaitable, Callable
 
 from graphrag_sdk.core.context import Context
@@ -60,10 +60,9 @@ class CallableChunking(ChunkingStrategy):
             f"CallableChunking(strategy={self.strategy_name!r})"
         )
 
-        if asyncio.iscoroutinefunction(self.fn):
-            raw_chunks = await self.fn(text)
-        else:
-            raw_chunks = self.fn(text)  # type: ignore[arg-type]
+        raw_chunks = self.fn(text)  # type: ignore[arg-type]
+        if inspect.isawaitable(raw_chunks):
+            raw_chunks = await raw_chunks
 
         chunks = [
             TextChunk(
