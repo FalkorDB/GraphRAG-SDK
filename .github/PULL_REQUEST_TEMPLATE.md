@@ -12,6 +12,7 @@ Brief description of what this PR does and why.
 - [ ] All existing tests pass (`pytest tests/ -q`)
 - [ ] New tests added for new functionality (if applicable)
 - [ ] Lint passes (`ruff check src/`)
+- [ ] Changelog fragment added as `changelog.d/<PR number>.<type>.md` (if user-facing; don't edit `CHANGELOG.md`, see [changelog.d/README.md](../changelog.d/README.md))
 
 ## Notes
 
