@@ -173,6 +173,33 @@ class TestOneKeyTwiceInOneCall:
         ).result_set
         assert rows == [[["c1", "c2"]], [["c3"]]]
 
+    @pytest.mark.parametrize("fallback", [False, True])
+    async def test_an_unchanged_fact_is_counted(self, store, monkeypatch, fallback):
+        await store.upsert_nodes(
+            [GraphNode(id=i, label="Person", properties={"name": i}) for i in ("a", "b")]
+        )
+        real_query = store._conn.query
+        batches = []
+
+        async def query(cypher, params=None, **kwargs):
+            if cypher.startswith("UNWIND $batch") and "RELATES" in cypher:
+                if fallback:
+                    raise RuntimeError("transient")
+                batches.append(await real_query(cypher, params, **kwargs))
+                return batches[-1]
+            return await real_query(cypher, params, **kwargs)
+
+        monkeypatch.setattr(store._conn, "query", query)
+        rels = [
+            GraphRelationship(
+                start_node_id="a", end_node_id=end, type="RELATES", properties={"fact": "a knows b"}
+            )
+            for end in ("b", "absent")
+        ]
+        assert await store.upsert_relationships(rels) == 1
+        assert await store.upsert_relationships(rels) == 1
+        assert len(batches) == (0 if fallback else 2)
+
 
 class TestChangedFactDropsItsEmbedding:
     """#431: an upsert that changes a RELATES edge's fact drops the edge's
@@ -326,3 +353,43 @@ class TestChangedFactDropsItsEmbedding:
             assert await vectors.embed_relationships() == 1
         finally:
             conn.query = real_query
+
+
+class TestRelationshipCount:
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted(self, store, rel_type):
+        end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
+        await store.upsert_nodes(
+            [
+                GraphNode(id="a", label="Person", properties={"name": "a"}),
+                GraphNode(id="b", label=end_label, properties={"name": "b"}),
+            ]
+        )
+
+        def rel(start, end):
+            return GraphRelationship(start_node_id=start, end_node_id=end, type=rel_type)
+
+        assert await store.upsert_relationships([rel("a", "absent")]) == 0
+        # A repeat counts, as it does when both are written.
+        rels = [rel("a", "b"), rel("a", "b"), rel("a", "absent"), rel("absent", "b")]
+        assert await store.upsert_relationships(rels) == 2
+        result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
+        assert result.result_set[0][0] == 1
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_two_nodes_with_one_id_do_not_hide_a_missing_endpoint(self, store, rel_type):
+        end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
+        await store.upsert_nodes(
+            [
+                GraphNode(id="apple", label="Person", properties={"name": "Apple"}),
+                GraphNode(id="apple", label="Organization", properties={"name": "Apple"}),
+                GraphNode(id="b", label=end_label, properties={"name": "b"}),
+            ]
+        )
+        rels = [
+            GraphRelationship(start_node_id=start, end_node_id="b", type=rel_type)
+            for start in ("apple", "absent")
+        ]
+        assert await store.upsert_relationships(rels) == 1
+        result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
+        assert result.result_set[0][0] == 2
