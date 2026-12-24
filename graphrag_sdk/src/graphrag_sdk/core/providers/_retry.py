@@ -21,6 +21,47 @@ logger = logging.getLogger(__name__)
 _MAX_EXC_SUMMARY_LEN = 200
 
 
+class EmbeddingResponseError(ValueError):
+    """Raised when an embedding provider returns a malformed or incomplete batch."""
+
+
+_MISSING = object()
+
+
+def extract_ordered_embeddings(
+    data: Any,
+    expected_count: int,
+    *,
+    get_index: Callable[[Any], Any],
+    get_embedding: Callable[[Any], list[float] | None],
+) -> list[list[float]]:
+    """Validate an embedding batch response and return vectors in input order.
+
+    Rejects partial, extra, duplicate, out-of-range, or ``None`` entries so a
+    provider batch anomaly can never silently attach one passage's vector to
+    another passage.
+    """
+    items = list(data) if data is not None else []
+    if len(items) != expected_count:
+        raise EmbeddingResponseError(
+            f"Embedding response count mismatch: expected {expected_count}, got {len(items)}"
+        )
+    ordered: list[Any] = [_MISSING] * expected_count
+    for item in items:
+        idx = get_index(item)
+        if not isinstance(idx, int) or isinstance(idx, bool) or not (0 <= idx < expected_count):
+            raise EmbeddingResponseError(
+                f"Embedding response index {idx!r} out of range for batch of size {expected_count}"
+            )
+        if ordered[idx] is not _MISSING:
+            raise EmbeddingResponseError(f"Duplicate embedding response index {idx}")
+        embedding = get_embedding(item)
+        if embedding is None:
+            raise EmbeddingResponseError(f"Embedding response at index {idx} is None")
+        ordered[idx] = embedding
+    return ordered
+
+
 def summarize_exception(exc: BaseException) -> str:
     """Render an exception for a sanitized one-line WARNING log.
 
@@ -303,6 +344,8 @@ def is_transient_embedding_error(exc: Exception) -> bool:
     should be raised immediately instead of binary-splitting down to
     single texts.
     """
+    if isinstance(exc, EmbeddingResponseError):
+        return True
     msg = str(exc).lower()
     non_transient = (
         "401",

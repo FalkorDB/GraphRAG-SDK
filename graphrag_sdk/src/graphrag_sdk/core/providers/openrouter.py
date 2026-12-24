@@ -16,6 +16,7 @@ from graphrag_sdk.core.models import ChatMessage, LLMResponse
 from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
     binary_split_retry_sync,
+    extract_ordered_embeddings,
     final_failure_log_level,
     summarize_exception,
 )
@@ -348,8 +349,12 @@ class OpenRouterEmbedder(Embedder):
         """Raw sync embed without retry — called by binary_split_retry_sync."""
         client = self._get_client()
         response = client.embeddings.create(model=self.model, input=texts, **kwargs)
-        sorted_data = sorted(response.data, key=lambda x: x.index)
-        return [d.embedding for d in sorted_data]
+        return extract_ordered_embeddings(
+            response.data,
+            len(texts),
+            get_index=lambda x: x.index,
+            get_embedding=lambda x: x.embedding,
+        )
 
     async def _raw_embed_async(
         self,
@@ -367,8 +372,12 @@ class OpenRouterEmbedder(Embedder):
             timeout_error=EmbeddingTimeoutError,
             operation=f"OpenRouter embedding batch with {self.model}",
         )
-        sorted_data = sorted(response.data, key=lambda x: x.index)
-        return [d.embedding for d in sorted_data]
+        return extract_ordered_embeddings(
+            response.data,
+            len(texts),
+            get_index=lambda x: x.index,
+            get_embedding=lambda x: x.embedding,
+        )
 
     def embed_documents(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
         if not texts:
