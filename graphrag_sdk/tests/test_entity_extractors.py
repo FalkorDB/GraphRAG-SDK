@@ -65,12 +65,89 @@ class TestLLMExtractor:
         for ent in entities:
             assert "chunk-42" in ent.source_chunk_ids
 
-    async def test_invalid_json_returns_empty(self):
-        extractor = LLMExtractor(MockLLM(responses=["this is not json"]))
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "Entities: [Alice, Acme",
+            '[{"name": "Alice", "type": "Per',
+            "null",
+            '{"entities": "Alice"}',
+            '["Alice", "Acme Corp"]',
+            '"Alice',
+            "nul",
+            "-1e",
+            "[{}]",
+            '[{"error": "rate limited"}]',
+            "```json",
+            "```json\n",
+            "```",
+            "null null",
+            "1 2",
+        ],
+        ids=[
+            "malformed",
+            "cut_off",
+            "null",
+            "entities_not_array",
+            "array_of_strings",
+            "cut_off_string",
+            "cut_off_null",
+            "cut_off_number",
+            "empty_object",
+            "objects_without_name",
+            "fence_only",
+            "fence_only_newline",
+            "bare_fence_only",
+            "two_nulls",
+            "two_numbers",
+        ],
+    )
+    async def test_unusable_reply_raises(self, reply):
+        """Issue #425: an unusable reply is a failed call, not a chunk with no
+        entities, so callers can report the chunk and retry it."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        extractor = LLMExtractor(MockLLM(responses=[reply]))
+        with pytest.raises(ExtractionError, match="chunk-0"):
+            await extractor.extract_entities(
+                text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
+            )
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "[]",
+            "",
+            "  \n",
+            "There are no entities in this text.",
+            "No entities found.",
+            "There are no entities.",
+            "1 entity found.",
+            "0 entities",
+        ],
+        ids=[
+            "array",
+            "empty",
+            "whitespace",
+            "prose",
+            "prose_starting_with_n",
+            "short_prose",
+            "prose_starting_with_number",
+            "prose_number_then_word",
+        ],
+    )
+    async def test_reply_without_entities_returns_empty(self, reply):
+        """A chunk without entities may be answered with nothing or a sentence,
+        the same on every retry: that is no entities, not a failed call."""
+        extractor = LLMExtractor(MockLLM(responses=[reply]))
         entities = await extractor.extract_entities(
             text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
         )
         assert entities == []
+
+    def test_parse_response_still_returns_empty_on_invalid_json(self):
+        """The static parser keeps its lenient contract for existing callers."""
+        assert LLMExtractor._parse_response("this is not json", ["Person"], "chunk-0") == []
 
     async def test_filters_invalid_names(self):
         llm = MockLLM(

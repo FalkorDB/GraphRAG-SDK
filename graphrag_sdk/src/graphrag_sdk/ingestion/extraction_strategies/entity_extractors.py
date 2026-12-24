@@ -18,7 +18,12 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from typing import Any, ClassVar
 
-from graphrag_sdk.core.exceptions import ModelImportError, ModelLoadError, ModelMissingError
+from graphrag_sdk.core.exceptions import (
+    ExtractionError,
+    ModelImportError,
+    ModelLoadError,
+    ModelMissingError,
+)
 from graphrag_sdk.core.models import ExtractedEntity
 from graphrag_sdk.core.providers import LLMInterface
 
@@ -309,6 +314,41 @@ def _json_text(item: dict[str, Any], key: str) -> str:
     return "" if value is None else str(value).strip()
 
 
+_JSON_NUMBER_PREFIX = re.compile(r"[-+0-9.eE]+")
+
+
+def _is_json_scalar_token(token: str) -> bool:
+    """Whether ``token`` is a JSON literal or number, whole or cut off."""
+    if any(lit.startswith(token) for lit in ("null", "true", "false")):
+        return True
+    return _JSON_NUMBER_PREFIX.fullmatch(token) is not None
+
+
+def _is_prose(text: str) -> bool:
+    """Whether a reply that is not JSON is free text rather than cut-off JSON.
+
+    Empty text is prose. Text holding a bracket, brace or quote, or made up
+    only of JSON literals and numbers (``nul``, ``null null``, ``1 2``), is
+    cut-off or malformed JSON, not a statement.
+    """
+    if not text:
+        return True
+    if any(c in text for c in '[{"'):
+        return False
+    return not all(_is_json_scalar_token(token) for token in text.split())
+
+
+def _json_type_name(value: Any) -> str:
+    """The JSON name of a parsed value's type, for a log line."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
+
+
 def _parse_confidence(item: dict[str, Any]) -> float | None:
     """Extract confidence from a prediction dict.
 
@@ -428,6 +468,7 @@ NER_PROMPT = (
     "  - confidence: a float 0-1 indicating how confident you are\n"
     "  - start: the character offset where the entity starts in the text\n"
     "  - end: the character offset where the entity ends in the text\n\n"
+    "If the text contains no such entities, return an empty array: []\n\n"
     "Return ONLY a JSON array of objects:\n"
     '[{{"name": "<entity_name>", "type": "<entity_type>", '
     '"description": "<brief description>", "confidence": 0.95, '
@@ -965,14 +1006,54 @@ class LLMExtractor(EntityExtractor):
         entity_types: list[str],
         source_chunk_id: str,
     ) -> list[ExtractedEntity]:
+        """Raises ``ExtractionError`` when the reply is unusable (see
+        :meth:`_load_response_json`): a lost reply, not a chunk without
+        entities."""
         prompt = NER_PROMPT.format(
             entity_types=", ".join(entity_types),
             text=text,
         )
         response = await self._llm.ainvoke(prompt)
-        return self._parse_response(
-            response.content, entity_types, source_chunk_id, self._threshold
-        )
+        try:
+            data = self._load_response_json(response.content)
+        except ValueError as exc:
+            raise ExtractionError(f"LLM NER returned {exc} for chunk {source_chunk_id}") from exc
+        return self._parse_entities_data(data, entity_types, source_chunk_id, self._threshold)
+
+    @staticmethod
+    def _load_response_json(content: str) -> list[Any]:
+        """The NER reply as its list of entity records.
+
+        The prompt asks for a JSON array; an object holding it under
+        ``entities`` is accepted too. An empty reply, or prose with no JSON
+        in it ("There are no entities in this text."), is read as no
+        entities: a chunk without entities answers that way on every retry.
+        Raises ``ValueError`` for anything else: malformed, cut off at the
+        output limit (a cut-off array, string or literal does not parse, nor
+        does a code fence with nothing after it),
+        another JSON type, an object without an ``entities`` array, or a
+        non-empty array with no named entity object (``["Alice"]``,
+        ``[{}]``). Such a reply is lost; it does not
+        mean the chunk has no entities.
+        """
+        text = _strip_markdown_fences(content)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            # A fence with nothing in it was cut off before its payload.
+            fenced = content.strip().startswith("```")
+            if _is_prose(text) and not (fenced and not text):
+                return []
+            raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
+        if isinstance(data, dict):
+            data = data.get("entities")
+            if not isinstance(data, list):
+                raise ValueError('a JSON object without an "entities" array')
+        elif not isinstance(data, list):
+            raise ValueError(f"a JSON {_json_type_name(data)}, not an array")
+        if data and not any(isinstance(item, dict) and _json_text(item, "name") for item in data):
+            raise ValueError("an array without named entity objects")
+        return data
 
     @staticmethod
     def _parse_response(
@@ -981,18 +1062,27 @@ class LLMExtractor(EntityExtractor):
         source_chunk_id: str,
         threshold: float = 0.75,
     ) -> list[ExtractedEntity]:
-        """Parse JSON array of entities from LLM response."""
-        text = _strip_markdown_fences(content)
+        """Parse JSON array of entities from LLM response.
 
+        An unusable reply gives ``[]``. ``extract_entities`` and
+        ``GraphExtraction`` do not use this: they tell such a reply apart
+        (:meth:`_load_response_json`) and report the chunk as failed.
+        """
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning("LLM NER returned invalid JSON, skipping chunk %s", source_chunk_id)
+            data = LLMExtractor._load_response_json(content)
+        except ValueError as exc:
+            logger.warning("LLM NER returned %s, skipping chunk %s", exc, source_chunk_id)
             return []
+        return LLMExtractor._parse_entities_data(data, entity_types, source_chunk_id, threshold)
 
-        if not isinstance(data, list):
-            data = data.get("entities", []) if isinstance(data, dict) else []
-
+    @staticmethod
+    def _parse_entities_data(
+        data: list[Any],
+        entity_types: list[str],
+        source_chunk_id: str,
+        threshold: float = 0.75,
+    ) -> list[ExtractedEntity]:
+        """Read the entities out of a loaded NER reply."""
         entities: list[ExtractedEntity] = []
         for item in data:
             if not isinstance(item, dict):

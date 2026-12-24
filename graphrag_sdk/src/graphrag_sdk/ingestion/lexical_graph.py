@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -130,6 +131,15 @@ class LexicalGraphWriter:
         doc_properties.pop("content_hash", None)
         doc_node = GraphNode(id=doc_info.uid, label="Document", properties=doc_properties)
         await self.graph_store.upsert_nodes([doc_node])
+        # ``upsert_nodes`` merges, so a hash from an earlier run would survive
+        # and certify the chunks written below even if this run is incomplete.
+        # A store without the method (``graph_store`` is duck-typed) keeps the
+        # previous behaviour.
+        clear_hash = getattr(self.graph_store, "clear_document_content_hash", None)
+        if clear_hash is not None:
+            cleared = clear_hash(doc_info.uid)
+            if inspect.isawaitable(cleared):
+                await cleared
 
         # Chunk nodes + PART_OF relationships
         chunk_nodes: list[GraphNode] = []

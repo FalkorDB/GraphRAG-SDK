@@ -1351,6 +1351,7 @@ GraphStore(connection: FalkorDBConnection)
 | `query_raw` | `(cypher, params=None) -> Any` | Raw Cypher execution, returns the driver's result |
 | `get_statistics` | `() -> dict` | Same keys as `GraphRAG.get_statistics()` |
 | `get_document_record` | `(document_id) -> DocumentRecord \| None` | A Document node's stored state |
+| `clear_document_content_hash` | `(document_id) -> None` | Remove a Document's `content_hash`; an ingest calls it before writing new chunks, so only a complete run certifies them |
 | `delete_all` | `() -> None` | Delete all data |
 
 ### VectorStore
