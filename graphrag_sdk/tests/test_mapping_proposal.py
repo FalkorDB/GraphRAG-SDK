@@ -87,6 +87,7 @@ class TestTypesAreReadNotGuessed:
         ("values", "expected"),
         [
             (["1 234 567", "-12 345", "999"], "INTEGER"),
+            (["\u0661 \u0662\u0663\u0664"], "INTEGER"),  # 1 234 in Arabic-Indic digits
             (["1\u00a0234", " 42 "], "INTEGER"),
             (["1 234,5", "12 345.67", "0.5"], "FLOAT"),
             (["1 234e3", "12 345.6E-2"], "FLOAT"),

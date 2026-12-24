@@ -80,7 +80,7 @@ class ColumnProfile:
 _CODE = re.compile(r"^\s*[-+]?0\d|_|\d[ \u00a0]+\d")
 # "1 234 567", "1 234,5" and "1 234e3", as many European exports write a number.
 _SPACED_THOUSANDS = re.compile(
-    r"^\s*[-+]?[1-9]\d{0,2}([ \u00a0]\d{3})+([.,]\d+)?([eE][-+]?\d+)?\s*$"
+    r"^\s*[-+]?(?!0)\d{1,3}([ \u00a0]\d{3})+([.,]\d+)?([eE][-+]?\d+)?\s*$"
 )
 # A code of digits alone. Since Python 3.11 "20240101_123456" also parses as a
 # date with a time, and a DATE would keep only its day. Matched on stripped text:
