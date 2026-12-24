@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Markdown link reference definitions are kept**
+  ([#561](https://github.com/FalkorDB/GraphRAG-SDK/pull/561)). The URL in `[docs]: https://...`
+  was missing from the structural chunks.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with

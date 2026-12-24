@@ -15,6 +15,8 @@ import zlib
 import pytest
 
 from graphrag_sdk.core.exceptions import LoaderError
+from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import StructuralChunking
+from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
 from graphrag_sdk.ingestion.loaders.pdf_loader import (
     PdfLoader,
     PdfTooLargeError,
@@ -976,6 +978,66 @@ class TestMarkdownLoader:
         chunk_text = "\n".join(c.text for c in chunks.chunks)
         assert "Alice Smith is the CTO of Initech." in chunk_text
         assert "Bob Jones runs the sales team." in chunk_text
+
+
+class TestMarkdownReferenceDefinitions:
+    """The parser makes no token for ``[docs]: https://...``, so its URL was lost."""
+
+    @staticmethod
+    def _elements(text):
+        return [(e.type, e.content, e.breadcrumbs) for e in MarkdownLoader()._parse_markdown(text)]
+
+    def test_a_definition_keeps_its_place_and_section(self):
+        text = (
+            "# One\n\nRead the [guide][docs].\n\n[docs]: https://example.com/guide\n\n"
+            "# Two\n\nMore.\n\n[end]: https://example.com/end\n"
+        )
+        assert self._elements(text) == [
+            ("header", "One", ["One"]),
+            ("paragraph", "Read the [guide][docs].", ["One"]),
+            ("paragraph", "[docs]: https://example.com/guide", ["One"]),
+            ("header", "Two", ["Two"]),
+            ("paragraph", "More.", ["Two"]),
+            ("paragraph", "[end]: https://example.com/end", ["Two"]),
+        ]
+
+    def test_adjacent_and_repeated_definitions_are_kept(self):
+        text = "[a]: /a\n[b]: /b 'a\ntitle'\nText.\n\n[a]: /other\n"
+        assert self._elements(text) == [
+            ("paragraph", "[a]: /a\n[b]: /b 'a\ntitle'", []),
+            ("paragraph", "Text.", []),
+            ("paragraph", "[a]: /other", []),
+        ]
+
+    def test_a_definition_inside_a_block_is_not_repeated(self):
+        text = "> [q]: /q\n> quote\n\n- item\n\n  [l]: /l\n\n```\n[c]: /c\n```\n"
+        assert self._elements(text) == [
+            ("blockquote", "> [q]: /q\n> quote", []),
+            ("list", "- item\n\n  [l]: /l", []),
+            ("code", "```\n[c]: /c\n```", []),
+        ]
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("[a]: /a\n> [b]: /b\n", [("paragraph", "[a]: /a"), ("blockquote", "> [b]: /b")]),
+            ("[a]: /a\n- [b]: /b\n", [("paragraph", "[a]: /a"), ("list", "- [b]: /b")]),
+            ("> [q]: /q\n[r]: /r\n", [("blockquote", "> [q]: /q"), ("paragraph", "[r]: /r")]),
+            (
+                "> [q]: /q\n[r]: /r\n[s]: /s\n",
+                [("blockquote", "> [q]: /q"), ("paragraph", "[r]: /r\n[s]: /s")],
+            ),
+        ],
+    )
+    def test_a_definition_next_to_a_block_is_kept_once(self, text, expected):
+        assert [(kind, content) for kind, content, _ in self._elements(text)] == expected
+
+    async def test_the_url_reaches_the_structural_chunks(self, ctx, tmp_path):
+        path = tmp_path / "links.md"
+        path.write_text("Read the [guide][docs].\n\n[docs]: https://example.com/guide\n")
+        document = await MarkdownLoader().load(str(path), ctx)
+        chunks = await StructuralChunking().chunk_document(document, ctx)
+        assert "https://example.com/guide" in "\n".join(c.text for c in chunks.chunks)
 
 
 class TestMarkdownLimits:
