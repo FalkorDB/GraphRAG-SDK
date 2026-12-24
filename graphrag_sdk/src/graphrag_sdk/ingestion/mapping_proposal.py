@@ -78,8 +78,13 @@ class ColumnProfile:
 # - spaces between digits that do not group thousands: "+44 20 7946 0958".
 # A number never keeps any of them, so reading the value as one would lose them.
 _CODE = re.compile(r"^\s*[-+]?0\d|_|\d[ \u00a0]+\d")
-# "1 234 567" and "1 234,5", as many European exports write a number.
-_SPACED_THOUSANDS = re.compile(r"^\s*[-+]?[1-9]\d{0,2}([ \u00a0]\d{3})+([.,]\d+)?\s*$")
+# "1 234 567", "1 234,5" and "1 234e3", as many European exports write a number.
+_SPACED_THOUSANDS = re.compile(
+    r"^\s*[-+]?[1-9]\d{0,2}([ \u00a0]\d{3})+([.,]\d+)?([eE][-+]?\d+)?\s*$"
+)
+# A code of digits alone. Since Python 3.11 "20240101_123456" also parses as a
+# date with a time, and a DATE would keep only its day.
+_DIGIT_CODE = re.compile(r"^\s*[-+]?\d[\d_ \u00a0]*([.,]\d+)?\s*$")
 
 
 def _is_code(value: str) -> bool:
@@ -100,9 +105,12 @@ def _types_holding(values: list[str]) -> frozenset[str]:
         return frozenset(holding)
     # Zip codes, phone numbers and padded account codes parse as numbers and
     # lose their leading zeros or spaces on the way. That is a code, not a quantity.
-    codes = any(_is_code(str(value)) for value in filled)
+    codes = [str(value) for value in filled if _is_code(str(value))]
+    lossy = {"INTEGER", "FLOAT"} if codes else set()
+    if any(_DIGIT_CODE.match(code) for code in codes):
+        lossy.add("DATE")
     for candidate in _TYPE_ORDER:
-        if candidate == "STRING" or (codes and candidate in ("INTEGER", "FLOAT")):
+        if candidate == "STRING" or candidate in lossy:
             continue
         probe = Column("probe", candidate)
         try:
