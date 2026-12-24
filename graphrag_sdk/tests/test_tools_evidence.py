@@ -564,6 +564,110 @@ class TestClaimChecks:
         g = ground_answer("Version 2.8 is mentioned in it [1].", contract())
         assert [u.missing for u in g.unsupported] == [["2.8"]]
 
+    @pytest.mark.parametrize(
+        ("evidence", "claim", "missing"),
+        [
+            ("a balance of 5 dollars", "-5 dollars", ["-5"]),
+            ("a balance of -5 dollars", "5 dollars", ["5"]),
+            ("a balance of 8 dollars", "-5 dollars", ["-5"]),
+            ("a balance of −1,200.00 dollars", "1200 dollars", ["1200"]),
+            ("a balance of −1,200.00 dollars", "-1200 dollars", []),
+            ("a balance of -$5", "$5", ["5"]),
+            ("a balance of -$5", "$-5", []),
+            ("a balance of minus 5 dollars", "-5 dollars", []),
+            ("a balance of -5 dollars", "negative 5 dollars", []),
+            ('{"balance":-5}', "-5 dollars", []),
+            ("a balance of 5 dollars, after -5 in May", "5 dollars", []),
+            ("a balance of –5 dollars", "-5 dollars", []),
+            ("a balance of –5 dollars", "5 dollars", ["5"]),
+            ("a balance of ‒$5", "-$5", []),
+            ("a balance of －5 dollars", "–5 dollars", []),
+            ("a balance of 8 dollars", "minus 5 dollars", ["5"]),
+        ],
+    )
+    def test_a_figure_needs_the_same_sign(self, evidence, claim, missing):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"Globex had {evidence}.")
+        g = ground_answer(f"Globex had a balance of {claim} [1].", led)
+        assert [u.missing for u in g.unsupported] == ([missing] if missing else [])
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim"),
+        [
+            ("3-5 weeks", "5 weeks"),
+            ("3 to 5 weeks", "3-5 weeks"),
+            ("5%-10% of it", "10% of it"),
+            ("5%-10% of it", "5% -10% of it"),
+            ("$5-$10 a unit", "$10 a unit"),
+            ("10 -20 units", "20 units"),
+            ("ticket INC-0314", "ticket 0314"),
+            ("the years 2020-2024", "the year 2024"),
+            ("3–5 weeks", "5 weeks"),
+            ("5%–10% of it", "10% of it"),
+        ],
+    )
+    def test_a_hyphen_is_not_a_minus_sign(self, evidence, claim):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"Globex needs {evidence}.")
+        assert ground_answer(f"Globex needs {claim} [1].", led).unsupported == []
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim"),
+        [
+            # A column of figures, or a range: the text does not say which.
+            ("Net change 120 -5", "The net change was -5"),
+            ("Net change 120 -5", "The net change was 5"),
+            ("Margins 12% -3% 7%", "The margin was -3%"),
+            ("Net change 120 –5", "The net change was -5"),
+            # The word may describe the results, or mean a subtraction.
+            ("After the negative 2023 results, staff left.", "The 2023 results were weak"),
+            ("The 2023 results were weak.", "Staff left after the negative 2023 results"),
+            ("It rose 5 points, minus 3 points from fees.", "Fees took 3 points"),
+            ("The tolerance is +/-5%.", "The tolerance is ±5%"),
+            ("The tolerance is +/-5%.", "The tolerance is 5%"),
+            ("The tolerance is +-5%.", "The tolerance is 5%"),
+            ("The tolerance is ±5%.", "The tolerance is +/-5%"),
+            ("The offer ran from day 10 -2024-01-02.", "The offer ran until 2024-01-02"),
+        ],
+    )
+    def test_a_sign_that_can_be_read_two_ways_matches_either(self, evidence, claim):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=evidence)
+        assert ground_answer(f"{claim} [1].", led).unsupported == []
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim", "missing"),
+        [
+            ("2024-01-02", "2024-02-01", ["2024-02-01"]),
+            ("2024-01-31", "2024-31-01", ["2024-31-01"]),
+            ("2024-01-02 and 2023-02-01", "2024-02-01", ["2024-02-01"]),
+            ("2024-01-02", "2024-01-02", []),
+            ("2024-01-02T10:00:00Z", "2024-01-02", []),
+            ("2024/01/02", "2024-01-02", []),
+            ("2024-1-2", "2024-01-02", []),
+            ("2024-01-02", "2024.01.02", []),
+            ("2024-01-02", "2024.02.01", ["2024.02.01"]),
+            ("build 2024.1.2.3", "build 2024.1.2.3", []),
+            ("build 1.2024.1.2", "build 1.2024.1.2", []),
+            ("build 2024.1.2.3", "2024-01-02", ["2024-01-02"]),
+            ("v1.2024-01-02", "v1.2024-02-01", ["2024-02-01"]),
+            ("v1.2024/01/02", "v1.2024/02/01", ["2024/02/01"]),
+            ("v1.2024-01-02", "v1.2024-01-02", []),
+            ("v1.2024-01-02", "2024-01-02", []),
+            ("v1.2020-01-02", "v1.2020-01-02", []),
+            ("v2.2024-01-02", "v1.2024-01-02", ["1"]),
+            ("build 1.2024.1.2", "2024-01-02", ["2024-01-02"]),
+            ("02.01.2024", "2024-01-02", []),
+            ("01/02/2024", "2024-01-02", []),
+            ("2024-01-02", "2024", []),
+        ],
+    )
+    def test_a_date_keeps_the_order_of_its_parts(self, evidence, claim, missing):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"The contract starts on {evidence}.")
+        g = ground_answer(f"The contract starts on {claim} [1].", led)
+        assert [u.missing for u in g.unsupported] == ([missing] if missing else [])
+
     def test_claim_without_its_own_citation_is_listed(self):
         answer = "Sofia Marquez signed HG-2025-118 [2]. Riverside lost power for 4 hours."
         g = ground_answer(answer, contract())

@@ -75,8 +75,38 @@ _OPENERS = frozenset(
 )
 #: A list bullet, numbered item, quote or heading prefix on a line.
 _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+")
-#: A figure in a claim: ``20``, ``2.8``, ``1,200``, the digits of ``INC-0314``.
-_FIGURE_RE = re.compile(r"\d+(?:[.,]\d+)*")
+#: Where a date may start: not inside a number, nor after a dotted one if the date
+#: is dotted too.
+_DATE_START = r"(?<!\d)(?:(?<!\d\.)|(?=\d+[-/]))"
+#: A year-first date (``2024-01-02``, ``2024/01/02``, ``2024.01.02``), kept whole so that its
+#: month and day cannot trade places. ``2024.1.2.3`` and ``1.2024.1.2`` are not
+#: dates; the one in ``v1.2024-01-02`` is.
+_DATE_RE = re.compile(rf"{_DATE_START}(\d{{4}})([-/.])(\d{{1,2}})\2(\d{{1,2}})(?!\.?\d)")
+#: No dashed or slashed date starts here, so digits after a dot belong to one figure.
+_NOT_A_DATE = r"(?!\d{4}(?:-\d{1,2}-|/\d{1,2}/)\d{1,2}(?!\.?\d))"
+#: A figure's next digit after a dot or comma.
+_MORE_DIGITS = rf"[.,]{_NOT_A_DATE}\d"
+#: Marks a negative figure once :func:`_mark_signs` has told signs from hyphens.
+_MINUS = "\u2212"
+#: Marks a figure whose sign the text leaves open; it matches either sign.
+_EITHER = "\u00b1"
+#: Hyphens and the dashes typeset text uses for a minus sign, as a regex class body.
+_DASHES = r"\-\u2010-\u2013\uff0d"
+#: What stands before a figure as its sign. ``either`` is a sign that can be read
+#: two ways: ``+/-5``, a word (``minus 5``, but also ``the negative 2023 results``)
+#: or a dash after a figure and a space (a column ``120 -5`` or a range ``10 -20``).
+#: Any other dash is a minus sign, unless it is inside a range (``3-5``,
+#: ``5%-10%``), a date or an identifier (``INC-0314``).
+_SIGN_RE = re.compile(
+    rf"(?:(?P<either>\+/?[{_DASHES}]|{_EITHER}|(?<!\w)(?:minus|negative)\s+"
+    rf"|(?<=\d )[{_DASHES}]|(?<=\d[%°$€£¥] )[{_DASHES}])"
+    rf"|(?<![\w)\]%°{_DASHES}])(?<!\d[$€£¥])[{_DASHES}])"
+    r"(?P<currency>[$€£¥]?)(?=\d)(?!\d{4}[-/.]\d{1,2}[-/.]\d)",
+    re.I,
+)
+#: A figure in a claim: ``20``, ``2.8``, ``1,200``, ``-5``, a date, the digits
+#: of ``INC-0314``. In ``v1.2024-01-02`` the figure ends before the date.
+_FIGURE_RE = re.compile(rf"{_DATE_RE.pattern}|[{_MINUS}{_EITHER}]?\d+(?:{_MORE_DIGITS}+)*")
 #: A word; a capitalised one after the first word of a sentence is a name.
 _WORD_RE = re.compile(r"[^\W\d_][\w'’-]*")
 #: Sentences a check reports, at most, per kind.
@@ -128,15 +158,15 @@ _CLAUSE_BREAK_RE = re.compile(
     re.I,
 )
 #: Curly and other look-alike apostrophes and quotes, read as straight ones so
-#: ``O’Brien`` matches ``O'Brien``.
-_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "´": "'", "“": '"', "”": '"'})
+#: ``O’Brien`` matches ``O'Brien``. The minus sign is read as a hyphen.
+_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "´": "'", "“": '"', "”": '"', "−": "-"})
 #: Words that end a company's name without being part of it ("Sensara GmbH"
 #: is "Sensara"). Words of fewer than three letters (``AG``, ``Co``) are never
 #: checked anyway.
 _LEGAL_SUFFIXES = frozenset("gmbh inc corp corporation ltd llc llp plc limited company".split())
 #: Trailing zeros of a decimal figure (``2.80``, ``40.0``), dropped before
 #: figures are compared.
-_TRAILING_ZEROS_RE = re.compile(r"(?<![\d.])(\d+)\.(\d*?)0+(?![\d.]?\d)")
+_TRAILING_ZEROS_RE = re.compile(rf"(?<![\d.])(\d+)\.{_NOT_A_DATE}(\d*?)0+(?![\d.]?\d)")
 
 
 @dataclass
@@ -673,7 +703,8 @@ def _claim_terms(sentence: str, common: frozenset[str] = frozenset()) -> list[st
     2.8 ships") it is taken as an ordinary word.
     """
     terms: list[str] = []
-    for figure in _FIGURE_RE.findall(sentence):
+    for match in _FIGURE_RE.finditer(_mark_signs(sentence)):
+        figure = match.group().replace(_MINUS, "-")
         if figure not in terms:
             terms.append(figure)
     words = [re.sub(r"['’]s$", "", w).strip("'’-") for w in _WORD_RE.findall(sentence)]
@@ -696,6 +727,12 @@ def _claim_terms(sentence: str, common: frozenset[str] = frozenset()) -> list[st
     return terms
 
 
+def _mark_signs(text: str) -> str:
+    """Signs as one mark next to the digits: :data:`_MINUS` for ``-5`` and
+    ``-$5``, :data:`_EITHER` for ``+/-5`` and ``minus 5``."""
+    return _SIGN_RE.sub(lambda m: m["currency"] + (_EITHER if m["either"] else _MINUS), text)
+
+
 def _drop_trailing_zeros(text: str) -> str:
     """``2.80`` -> ``2.8`` and ``40.0`` -> ``40``, so equal figures compare equal."""
     return _TRAILING_ZEROS_RE.sub(lambda m: m[1] + (f".{m[2]}" if m[2] else ""), text)
@@ -703,26 +740,52 @@ def _drop_trailing_zeros(text: str) -> str:
 
 def _normalise_evidence(content: str) -> str:
     """Evidence text as :func:`_in_evidence` reads it: lower-case, straight
-    quotes, no thousands separators, no trailing zeros on decimals."""
-    text = content.lower().translate(_QUOTES)
+    quotes, marked minus signs, no thousands separators, no trailing zeros on
+    decimals."""
+    text = _mark_signs(content.lower().translate(_QUOTES))
     # A thousands separator is dropped even when a unit follows it at once
     # ("10,000km"): a word boundary after the group is not required, only that
     # the group is exactly three digits ("1,2345" keeps its comma).
     return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text))
 
 
+def _date_in_evidence(date: re.Match[str], text: str) -> bool:
+    """A date must appear with its parts in the same order, whatever the
+    separator or zero padding. A year-last date (``01/02/2024``) does not say
+    which part is the month, so it matches either reading."""
+    year, _, *parts = date.groups()
+    if year not in text:
+        return False
+    first, second = (rf"0?{int(part)}" for part in parts)
+    orders = ((year, first, second), (first, second, year), (second, first, year))
+    return any(
+        re.search(rf"{_DATE_START}{'[-/.]'.join(o)}(?!\.?\d)", text) is not None for o in orders
+    )
+
+
 def _in_evidence(term: str, text: str) -> bool:
-    """A figure must appear as a number (``2.8`` matches ``2.80``). A name
+    """A figure must appear as a number with the same sign (``2.8`` matches
+    ``2.80``, ``-5`` does not match ``5``) unless either text leaves the sign
+    open (:data:`_EITHER`), and a date in the same order. A name
     must have every word of three or more letters in the text as a whole
     word ("Corvane Systems" needs both; "Smith" alone still needs "smith"),
     except a company's legal form at its end ("Acme Corporation" matches
     "Acme Corp."). Case is ignored; ``text`` is normalised by
     :func:`_normalise_evidence`."""
     # A plain substring test first: it rules out most terms much faster.
-    if term[0].isdigit():
-        figure = _drop_trailing_zeros(term.replace(",", ""))
+    if date := _DATE_RE.fullmatch(term):
+        return _date_in_evidence(date, text)
+    digits = term.lstrip(f"-{_EITHER}")
+    if digits[:1].isdigit():
+        if term.startswith("-"):
+            before = f"(?<=[{_MINUS}{_EITHER}])"
+        elif term.startswith(_EITHER):
+            before = r"(?<![\d.])"
+        else:
+            before = rf"(?<![\d.{_MINUS}])"
+        figure = _drop_trailing_zeros(digits.replace(",", ""))
         return figure in text and (
-            re.search(rf"(?<![\d.]){re.escape(figure)}(?!\d|[.,]\d)", text) is not None
+            re.search(rf"{before}{re.escape(figure)}(?!\d|{_MORE_DIGITS})", text) is not None
         )
     words = [w.lower() for w in term.split() if len(w) >= 3]
     while len(words) > 1 and words[-1] in _LEGAL_SUFFIXES:
@@ -819,8 +882,9 @@ def _check_claims(answer: str, ledger: EvidenceLedger) -> tuple[list[str], list[
         for term in terms:
             if (key, term) not in found:
                 found[key, term] = _in_evidence(term, cited_text)
-            if not found[key, term]:
-                missing.append(term)
+            shown = term.removeprefix(_EITHER)
+            if not found[key, term] and shown not in missing:
+                missing.append(shown)
         if missing and len(unsupported) < _MAX_FLAGGED:
             unsupported.append(UnsupportedClaim(sentence, missing))
     return uncited, unsupported
