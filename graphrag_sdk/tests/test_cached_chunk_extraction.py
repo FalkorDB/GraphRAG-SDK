@@ -963,7 +963,8 @@ class _ChunkScriptedLLM(MockLLM):
     orphan-cleaned them along with chunk 2.
 
     ``script`` maps a phrase found in exactly one chunk to that chunk's
-    answers, one per extraction, in order. A call for a chunk with no answer
+    answers, one per extraction, in order; an answer given as a string is
+    the reply itself. A call for a chunk with no answer
     left (an update extracting the unchanged chunk again) or for no single
     known chunk is recorded in ``unexpected_calls`` and raises. The raise alone
     does not fail a test: ``ainvoke`` retries it, ``abatch_invoke`` turns it
@@ -971,11 +972,13 @@ class _ChunkScriptedLLM(MockLLM):
     asserts ``unexpected_calls`` is empty.
     """
 
-    def __init__(self, script: dict[str, list[list[tuple[str, str, str]]]]) -> None:
+    def __init__(self, script: dict[str, list[list[tuple[str, str, str]] | str]]) -> None:
         super().__init__(strict=True)
         self._answers = {
             phrase: [
-                json.dumps(
+                entities
+                if isinstance(entities, str)
+                else json.dumps(
                     {
                         "entities": [
                             {"name": n, "type": t, "description": d} for (n, t, d) in entities
@@ -1105,6 +1108,53 @@ class TestCachedUpdateIntegration:
             "MATCH (e:__Entity__ {name: 'Alice'})-[:MENTIONED_IN]->(c:Chunk) RETURN collect(c.id)"
         )
         assert set(r.result_set[0][0] or []) <= live_chunk_ids
+
+    async def test_a_document_left_incomplete_is_extracted_in_full(self, real_falkordb_rag_factory):
+        """A chunk whose relations failed at ingest is stored with its step-1
+        entities and no relations, and the document gets no content_hash. The
+        cache rebuilt that chunk from what was stored, so the update carried
+        the gap forward and recorded the hash over it."""
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        v1, v2 = self._texts()
+        alice = [
+            ("Alice", "Person", "Engineer at Acme"),
+            ("Acme Corporation", "Organization", "Tech company"),
+        ]
+        llm = _ChunkScriptedLLM(
+            {
+                # The ingest's reply is unusable; the update extracts again.
+                "Alice works": ['{"entities": [], "relationships": null}', alice],
+                "Carol manages": [[("Carol", "Person", "Manager in Berlin")]],
+                "Dave now manages": [[("Dave", "Person", "Manager in Munich")]],
+            }
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=ExactMatchResolution())
+
+        ingested = await rag.ingest(text=v1, document_id="doc-gap", chunker=self._chunker())
+        assert len(ingested.metadata["extraction"]["relation_failed_chunks"]) == 1
+
+        async def stored_hash():
+            r = await rag._graph_store.query_raw(
+                "MATCH (d:Document {id: 'doc-gap'}) RETURN d.content_hash"
+            )
+            return r.result_set[0][0] if r.result_set else None
+
+        assert not await stored_hash()
+
+        result = await rag.update(
+            text=v2,
+            document_id="doc-gap",
+            chunker=self._chunker(),
+            cache_unchanged_chunks=True,
+        )
+
+        assert llm.unexpected_calls == []
+        assert llm.unused_answers == {}, "the chunk left incomplete was not extracted again"
+        assert result.metadata["cache_stats"] == {"cached_chunks": 0, "extracted_chunks": 2}
+        assert await stored_hash()
 
     async def test_manually_deleted_entity_not_resurrected(self, real_falkordb_rag_factory):
         from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
