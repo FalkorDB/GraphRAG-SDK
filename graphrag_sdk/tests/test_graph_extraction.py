@@ -1596,6 +1596,9 @@ _UNUSABLE_STEP1_REPLIES = {
     "cut_off_null": "nul",
     "empty_object": "[{}]",
     "objects_without_name": '[{"error": "rate limited"}]',
+    "fence_only": "```json\n",
+    "two_nulls": "null null",
+    "two_numbers": "1 2",
 }
 
 

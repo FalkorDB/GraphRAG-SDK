@@ -78,6 +78,11 @@ class TestLLMExtractor:
             "-1e",
             "[{}]",
             '[{"error": "rate limited"}]',
+            "```json",
+            "```json\n",
+            "```",
+            "null null",
+            "1 2",
         ],
         ids=[
             "malformed",
@@ -90,6 +95,11 @@ class TestLLMExtractor:
             "cut_off_number",
             "empty_object",
             "objects_without_name",
+            "fence_only",
+            "fence_only_newline",
+            "bare_fence_only",
+            "two_nulls",
+            "two_numbers",
         ],
     )
     async def test_unusable_reply_raises(self, reply):
@@ -105,8 +115,26 @@ class TestLLMExtractor:
 
     @pytest.mark.parametrize(
         "reply",
-        ["[]", "", "  \n", "There are no entities in this text.", "No entities found."],
-        ids=["array", "empty", "whitespace", "prose", "prose_starting_with_n"],
+        [
+            "[]",
+            "",
+            "  \n",
+            "There are no entities in this text.",
+            "No entities found.",
+            "There are no entities.",
+            "1 entity found.",
+            "0 entities",
+        ],
+        ids=[
+            "array",
+            "empty",
+            "whitespace",
+            "prose",
+            "prose_starting_with_n",
+            "short_prose",
+            "prose_starting_with_number",
+            "prose_number_then_word",
+        ],
     )
     async def test_reply_without_entities_returns_empty(self, reply):
         """A chunk without entities may be answered with nothing or a sentence,
