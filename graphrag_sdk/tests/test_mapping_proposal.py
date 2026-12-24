@@ -58,6 +58,49 @@ class TestTypesAreReadNotGuessed:
         rows = [{"c": "1"}, {"c": "2"}, {"c": "not a number"}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ["02134", "10001"],
+            ["2024_01", "2024_02"],
+            ["+44 20 7946 0958", "+49 30 1234567"],
+            ["212 555 1234", "2125551235"],
+            ["12\u00a034", "56\u00a078"],
+            ["20240101_123456", "20240102_080000"],
+            ["20240101 123456", "20240102 080000"],
+            [" 20240101_123456 ", "\t20240102_080000\n"],
+        ],
+    )
+    def test_a_code_that_parses_as_a_number_stays_text(self, values):
+        """Read as INTEGER, "2024_01" is stored as 202401 and a phone number
+        loses its spaces and its plus: the text the file held is gone. Read as
+        DATE, "20240101_123456" loses everything after the day."""
+        rows = [{"c": v} for v in values]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
+
+    def test_a_long_run_of_spaces_in_a_code_is_read_in_linear_time(self):
+        """With quadratic backtracking this value would take minutes."""
+        rows = [{"c": "1_" + " " * 200_000 + "X"}]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
+
+    @pytest.mark.parametrize(
+        ("values", "expected"),
+        [
+            (["1 234 567", "-12 345", "999"], "INTEGER"),
+            (["\u0661 \u0662\u0663\u0664"], "INTEGER"),  # 1 234 in Arabic-Indic digits
+            (["1\u00a0234", " 42 "], "INTEGER"),
+            (["1 234,5", "12 345.67", "0.5"], "FLOAT"),
+            (["1 234e3", "12 345.6E-2"], "FLOAT"),
+        ],
+    )
+    def test_spaces_that_group_thousands_are_still_a_number(self, values, expected):
+        rows = [{"c": v} for v in values]
+        assert profile_columns(batch_of(rows))[0].inferred_type == expected
+
+    def test_a_date_with_a_time_is_still_a_date(self):
+        rows = [{"c": "2024-01-01 10:00:00"}, {"c": "2024-01-02"}]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "DATE"
+
     def test_an_empty_column_is_a_string(self):
         rows = [{"c": ""}, {"c": ""}]
         assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
