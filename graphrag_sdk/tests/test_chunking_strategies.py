@@ -225,6 +225,29 @@ class TestContextualChunking:
         assert llm.prompts
         assert "\ufffd" not in llm.prompts[0]
 
+    @pytest.mark.parametrize(
+        "document",
+        [
+            "A {chunk_text} B",
+            "A {full_document} B",
+            "{chunk_text}{full_document} {{chunk_text}} {0} {} %s",
+        ],
+    )
+    async def test_literal_placeholders_in_source_are_not_substituted(self, ctx, document):
+        """Placeholder-like text in the document or chunk must reach the LLM verbatim (#429)."""
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm, base_chunker=FixedSizeChunking(chunk_size=8, chunk_overlap=2)
+        )
+        result = await chunker.chunk(document, ctx)
+
+        assert len(llm.prompts) == len(result.chunks) >= 2
+        for prompt, chunk in zip(llm.prompts, result.chunks):
+            doc_section = prompt.split("<document>\n", 1)[1].split("\n</document>", 1)[0]
+            chunk_section = prompt.split("<chunk>\n", 1)[1].split("\n</chunk>", 1)[0]
+            assert doc_section == document
+            assert chunk_section == chunk.metadata["original_chunk"]
+
     async def test_context_prefix_prepended(self, ctx):
         chunker = ContextualChunking(llm=_ContextualMockLLM(), max_tokens=200, overlap_sentences=1)
         result = await chunker.chunk(SAMPLE_TEXT, ctx)
