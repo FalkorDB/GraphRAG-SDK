@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **Evidence checking compares the sign of a figure and the order of a
-  date** ([#556](https://github.com/FalkorDB/GraphRAG-SDK/pull/556)), so `-5` no longer
-  matches `5`, and `2024-02-01` no longer matches `2024-01-02`.
-
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with

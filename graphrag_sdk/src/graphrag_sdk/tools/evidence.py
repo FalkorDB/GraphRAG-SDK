@@ -75,9 +75,17 @@ _OPENERS = frozenset(
 )
 #: A list bullet, numbered item, quote or heading prefix on a line.
 _LINE_PREFIX_RE = re.compile(r"^\s*(?:[-*+>]|\d+[.)]|#{1,6})\s+")
+#: Where a date may start: not inside a number, nor after a dotted one if the date
+#: is dotted too.
+_DATE_START = r"(?<!\d)(?:(?<!\d\.)|(?=\d+[-/]))"
 #: A year-first date (``2024-01-02``, ``2024/01/02``, ``2024.01.02``), kept whole so that its
-#: month and day cannot trade places. ``2024.1.2.3`` is not one.
-_DATE_RE = re.compile(r"(?<!\d)(?<!\d\.)(\d{4})([-/.])(\d{1,2})\2(\d{1,2})(?!\.?\d)")
+#: month and day cannot trade places. ``2024.1.2.3`` and ``1.2024.1.2`` are not
+#: dates; the one in ``v1.2024-01-02`` is.
+_DATE_RE = re.compile(rf"{_DATE_START}(\d{{4}})([-/.])(\d{{1,2}})\2(\d{{1,2}})(?!\.?\d)")
+#: No dashed or slashed date starts here, so digits after a dot belong to one figure.
+_NOT_A_DATE = r"(?!\d{4}(?:-\d{1,2}-|/\d{1,2}/)\d{1,2}(?!\.?\d))"
+#: A figure's next digit after a dot or comma.
+_MORE_DIGITS = rf"[.,]{_NOT_A_DATE}\d"
 #: Marks a negative figure once :func:`_mark_signs` has told signs from hyphens.
 _MINUS = "\u2212"
 #: Marks a figure whose sign the text leaves open; it matches either sign.
@@ -97,8 +105,8 @@ _SIGN_RE = re.compile(
     re.I,
 )
 #: A figure in a claim: ``20``, ``2.8``, ``1,200``, ``-5``, a date, the digits
-#: of ``INC-0314``.
-_FIGURE_RE = re.compile(rf"{_DATE_RE.pattern}|[{_MINUS}{_EITHER}]?\d+(?:[.,]\d+)*")
+#: of ``INC-0314``. In ``v1.2024-01-02`` the figure ends before the date.
+_FIGURE_RE = re.compile(rf"{_DATE_RE.pattern}|[{_MINUS}{_EITHER}]?\d+(?:{_MORE_DIGITS}+)*")
 #: A word; a capitalised one after the first word of a sentence is a name.
 _WORD_RE = re.compile(r"[^\W\d_][\w'’-]*")
 #: Sentences a check reports, at most, per kind.
@@ -158,7 +166,7 @@ _QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "´": "'", "“": '"
 _LEGAL_SUFFIXES = frozenset("gmbh inc corp corporation ltd llc llp plc limited company".split())
 #: Trailing zeros of a decimal figure (``2.80``, ``40.0``), dropped before
 #: figures are compared.
-_TRAILING_ZEROS_RE = re.compile(r"(?<![\d.])(\d+)\.(\d*?)0+(?![\d.]?\d)")
+_TRAILING_ZEROS_RE = re.compile(rf"(?<![\d.])(\d+)\.{_NOT_A_DATE}(\d*?)0+(?![\d.]?\d)")
 
 
 @dataclass
@@ -751,7 +759,7 @@ def _date_in_evidence(date: re.Match[str], text: str) -> bool:
     first, second = (rf"0?{int(part)}" for part in parts)
     orders = ((year, first, second), (first, second, year), (second, first, year))
     return any(
-        re.search(rf"(?<!\d)(?<!\d\.){'[-/.]'.join(o)}(?!\.?\d)", text) is not None for o in orders
+        re.search(rf"{_DATE_START}{'[-/.]'.join(o)}(?!\.?\d)", text) is not None for o in orders
     )
 
 
@@ -777,7 +785,7 @@ def _in_evidence(term: str, text: str) -> bool:
             before = rf"(?<![\d.{_MINUS}])"
         figure = _drop_trailing_zeros(digits.replace(",", ""))
         return figure in text and (
-            re.search(rf"{before}{re.escape(figure)}(?!\d|[.,]\d)", text) is not None
+            re.search(rf"{before}{re.escape(figure)}(?!\d|{_MORE_DIGITS})", text) is not None
         )
     words = [w.lower() for w in term.split() if len(w) >= 3]
     while len(words) > 1 and words[-1] in _LEGAL_SUFFIXES:
