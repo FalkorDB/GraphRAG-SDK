@@ -8,6 +8,11 @@ shape that lets a row and a sentence end up on the same node.
 
 from __future__ import annotations
 
+import copy
+import sys
+from collections import OrderedDict, namedtuple
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -28,6 +33,7 @@ from graphrag_sdk.ingestion.structured_pipeline import (
     StructuredIngestionPipeline,
     record_cells,
     record_chunk_uid,
+    records_content_hash,
     render_record,
 )
 
@@ -639,3 +645,236 @@ class TestATypedZeroIsAKey:
         zed = store.node(compute_entity_id("Zed Null", "Person"))
         assert zed.properties["entity_key"] == "0"
         assert sorted(r.properties["entity_key"] for r in store.references) == ["0", "7"]
+
+
+_Point = namedtuple("_Point", "x y")
+
+
+class _Code(int):
+    def __str__(self) -> str:
+        return f"CODE-{int(self)}"
+
+
+class _Tag:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return self.text
+
+
+class _Formatted:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return "constant"
+
+    def __format__(self, spec: str) -> str:
+        return self.text
+
+
+class _RoundedFloat(float):
+    def __str__(self) -> str:
+        return f"{float(self):.1f}"
+
+    def __format__(self, spec: str) -> str:
+        return str(self)
+
+
+class _MaskedInt(int):
+    def __str__(self) -> str:
+        return "***"
+
+    def __format__(self, spec: str) -> str:
+        return "***"
+
+
+class _MaskedText(str):
+    def __str__(self) -> str:
+        return "***"
+
+    def __format__(self, spec: str) -> str:
+        return "***"
+
+
+class _SelfStr(str):
+    def __str__(self) -> str:
+        return self
+
+    def __repr__(self) -> str:
+        return self
+
+
+def _hash_rows(rows: list[dict[str, Any]], mapping: Any, columns: list[str] | None = None) -> str:
+    batch = RecordBatch(
+        open_records=lambda: iter(rows),
+        columns=columns if columns is not None else list(rows[0]),
+        document_info=DocumentInfo(uid="items", path="items"),
+    )
+    return records_content_hash(batch, record_mapping_for(mapping))
+
+
+class TestContentHashKeepsTypes:
+    """The content hash is ``update()``'s no-op short circuit, so two sources
+    that write different graphs must never hash alike. A loader yielding typed
+    values (JSON, a database) can hand over values whose ``str()`` agrees while
+    the mapping casts them differently."""
+
+    ITEMS = TableMapping(
+        source="items",
+        label="Item",
+        key="item_id",
+        name="item_name",
+        properties={"tags": Column("tags", "LIST"), "note": Column("note")},
+    )
+
+    def _row(self, **cells: Any) -> dict[str, Any]:
+        return {"item_id": "I-1", "item_name": "Alpha", "tags": None, "note": None, **cells}
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            # The issue's case: a list and its repr cast to different elements.
+            ({"tags": ["red", "blue"]}, {"tags": "['red', 'blue']"}),
+            # Integers and strings stored in a LIST stay distinct in the graph.
+            ({"tags": [1, 2]}, {"tags": ["1", "2"]}),
+            # None omits the property; the text "None" writes it.
+            ({"note": None}, {"note": "None"}),
+            # Chunks keep cells verbatim, so a typed value and its text differ.
+            ({"note": True}, {"note": "True"}),
+            ({"note": 1}, {"note": "1"}),
+            ({"note": 1.5}, {"note": "1.5"}),
+            # Each writes a different STRING property and chunk cell.
+            ({"note": b"red"}, {"note": bytearray(b"red")}),
+            ({"note": (1, 2)}, {"note": _Point(1, 2)}),
+            ({"note": {"k": 1}}, {"note": OrderedDict(k=1)}),
+            ({"note": 1}, {"note": _Code(1)}),
+            # A container renders its elements with repr(), not str().
+            (
+                {"note": [datetime(2024, 1, 2, tzinfo=timezone.utc)]},
+                {"note": [datetime(2024, 1, 2, tzinfo=timezone(timedelta(0), "CUSTOM"))]},
+            ),
+            ({"note": [datetime(2024, 1, 1)]}, {"note": [datetime(2024, 1, 1, fold=1)]}),
+        ],
+    )
+    def test_values_with_the_same_text_but_different_types_differ(self, before, after):
+        assert self._hash_pair(before, after)
+
+    def test_a_delimiter_inside_a_cell_cannot_shift_a_value_into_the_next(self):
+        """Cells were joined as ``column=value\x1f``; a value holding that
+        separator could reproduce the next column's text."""
+        columns = ["a", "b"]
+        mapping = TableMapping(
+            source="items",
+            label="Item",
+            key="a",
+            name="a",
+            properties={"b": Column("b")},
+        )
+        before = [{"a": "1\x1fb=2", "b": ""}]
+        after = [{"a": "1", "b": "2\x1fb="}]
+        assert _hash_rows(before, mapping, columns) != _hash_rows(after, mapping, columns)
+
+    def test_nested_containers_are_distinguished_by_structure(self):
+        assert self._hash_pair({"tags": [["a", "b"]]}, {"tags": [["a"], ["b"]]})
+        assert self._hash_pair({"tags": ["a,b"]}, {"tags": ["a", "b"]})
+
+    @pytest.mark.parametrize(
+        "cells",
+        [
+            {"tags": ["red", "blue"], "note": "x"},
+            {"tags": ("red", "blue"), "note": 1.5},
+            {"tags": [], "note": {"k": [1, None]}},
+            {"note": date(2024, 1, 2)},
+            {"note": datetime(2024, 1, 2, 3, 4, tzinfo=timezone.utc)},
+            {"note": Decimal("1.50")},
+        ],
+    )
+    def test_equal_sources_still_hash_equal(self, cells):
+        """The no-op short circuit relies on this: an unchanged typed source
+        must hash the same on every read, or every update rewrites it."""
+        first = _hash_rows([self._row(**cells)], self.ITEMS)
+        again = _hash_rows([copy.deepcopy(self._row(**cells))], self.ITEMS)
+        assert first == again
+
+    def test_a_self_containing_value_hashes_without_recursing_forever(self):
+        looped: list[Any] = ["a"]
+        looped.append(looped)
+        assert _hash_rows([self._row(note=looped)], self.ITEMS) == _hash_rows(
+            [self._row(note=copy.deepcopy(looped))], self.ITEMS
+        )
+
+    def test_a_cycle_records_which_container_it_points_back_to(self):
+        """``[{'back': [...]}]`` and ``[{'back': {...}}]`` are different text."""
+        to_list: list[Any] = []
+        to_list.append({"back": to_list})
+        to_dict: dict[str, Any] = {}
+        to_dict["back"] = to_dict
+        assert self._hash_pair({"note": to_list}, {"note": [to_dict]})
+
+    def test_equal_fresh_instances_with_a_default_repr_hash_the_same(self):
+        """A top-level value's address-bearing ``object.__repr__`` is ignored."""
+        # Both instances stay alive, so their default reprs carry different addresses.
+        first, second = _Tag("a"), _Tag("a")
+        assert repr(first) != repr(second)
+        assert _hash_rows([self._row(note=first)], self.ITEMS) == _hash_rows(
+            [self._row(note=second)], self.ITEMS
+        )
+        assert self._hash_pair({"note": _Tag("a")}, {"note": _Tag("b")})
+
+    def test_a_value_formatted_differently_with_the_same_str_differs(self):
+        """Records render cells with an f-string, so ``__format__`` reaches the text."""
+        assert self._hash_pair({"note": _Formatted("red")}, {"note": _Formatted("blue")})
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            # A FLOAT column stores float(raw), not the display text.
+            (_RoundedFloat(1.01), _RoundedFloat(1.04)),
+            # An INTEGER column stores int(raw).
+            (_MaskedInt(1), _MaskedInt(2)),
+            (_MaskedText("a"), _MaskedText("b")),
+        ],
+    )
+    def test_a_subclass_with_the_same_text_but_a_different_value_differs(self, before, after):
+        """A built-in subclass's display text can hide a change its cast keeps."""
+        assert str(before) == str(after)
+        assert self._hash_pair({"note": before}, {"note": after})
+
+    def test_a_str_subclass_returning_itself_from_str_hashes(self):
+        """A ``__str__`` that returns the subclass itself must not recurse."""
+        value = _SelfStr("abc")
+        assert _hash_rows([self._row(note=value)], self.ITEMS) == _hash_rows(
+            [self._row(note=_SelfStr("abc"))], self.ITEMS
+        )
+        assert self._hash_pair({"note": "abc"}, {"note": value})
+
+    def test_a_date_and_its_iso_text_differ(self):
+        assert self._hash_pair({"note": date(2024, 1, 2)}, {"note": "2024-01-02"})
+
+    def test_a_missing_cell_differs_from_an_explicit_none(self):
+        """``record_cells`` allocates names over every key present, so a
+        missing header and a present-but-None one store the next cell under
+        different chunk property names."""
+        columns = ["item_id", "item_name", "HQ Country", "HQ-Country"]
+        missing = [{"item_id": "I-1", "item_name": "Alpha", "HQ-Country": "US"}]
+        explicit = [{**missing[0], "HQ Country": None}]
+        assert _hash_rows(missing, self.ITEMS, columns) != _hash_rows(explicit, self.ITEMS, columns)
+
+    def test_a_deeply_nested_cell_hashes_without_hitting_the_recursion_limit(self):
+        def nested(depth: int) -> list[Any]:
+            value: list[Any] = ["leaf"]
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        depth = sys.getrecursionlimit() * 2
+        deep = _hash_rows([self._row(tags=nested(depth))], self.ITEMS)
+        assert deep == _hash_rows([self._row(tags=nested(depth))], self.ITEMS)
+        assert deep != _hash_rows([self._row(tags=nested(depth + 1))], self.ITEMS)
+
+    def _hash_pair(self, before: dict[str, Any], after: dict[str, Any]) -> bool:
+        return _hash_rows([self._row(**before)], self.ITEMS) != _hash_rows(
+            [self._row(**after)], self.ITEMS
+        )
