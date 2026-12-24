@@ -453,3 +453,28 @@ async def test_chunk_documents():
     store.calls.clear()
     assert await ops.chunk_documents(store, []) == {}
     assert store.calls == []
+
+
+async def test_expand_triples_shows_list_columns_of_a_table_edge():
+    values = [
+        ["staff__tags", ["manager", "engineer"]],
+        ["staff__salary", 100],
+        ["staff__levels", [1, 2]],
+        ["staff__active", False],
+        ["staff__none", []],
+        ["staff__blank", ""],
+        ["staff__vector", [0.1] * ops.VECTOR_MIN_LENGTH],
+        ["staff__ids", [7] * ops.VECTOR_MIN_LENGTH],
+        ["staff__long", ["x" * 200, "y" * 200]],
+    ]
+    rows = [["Alice", "WORKS_AT", "Acme", "", "e2", 10, values]]
+    store = FakeGraphStore([("r.src_name", lambda c, p: result(rows))])
+    [triple] = await ops.expand_triples(store, ["e1"], hops=1)
+    assert triple["fact"].split("; ") == [
+        "staff__active: False",
+        "staff__ids: " + ", ".join(["7"] * ops.VECTOR_MIN_LENGTH),
+        "staff__levels: 1, 2",
+        "staff__long: " + "x" * 200 + ", " + "y" * 98 + "…[truncated]",
+        "staff__salary: 100",
+        "staff__tags: manager, engineer",
+    ]

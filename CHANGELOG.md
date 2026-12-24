@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The agent toolkit's `expand_triples` shows `LIST` columns of relationship tables**
+  ([#555](https://github.com/FalkorDB/GraphRAG-SDK/pull/555)), with the items joined by commas.
+
 ## [1.9.0]
 
 This release restores the default GLiNER extractor on fresh installs with
