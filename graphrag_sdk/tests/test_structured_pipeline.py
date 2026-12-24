@@ -674,6 +674,30 @@ class _Formatted:
         return self.text
 
 
+class _RoundedFloat(float):
+    def __str__(self) -> str:
+        return f"{float(self):.1f}"
+
+    def __format__(self, spec: str) -> str:
+        return str(self)
+
+
+class _MaskedInt(int):
+    def __str__(self) -> str:
+        return "***"
+
+    def __format__(self, spec: str) -> str:
+        return "***"
+
+
+class _MaskedText(str):
+    def __str__(self) -> str:
+        return "***"
+
+    def __format__(self, spec: str) -> str:
+        return "***"
+
+
 class _SelfStr(str):
     def __str__(self) -> str:
         return self
@@ -802,6 +826,21 @@ class TestContentHashKeepsTypes:
     def test_a_value_formatted_differently_with_the_same_str_differs(self):
         """Records render cells with an f-string, so ``__format__`` reaches the text."""
         assert self._hash_pair({"note": _Formatted("red")}, {"note": _Formatted("blue")})
+
+    @pytest.mark.parametrize(
+        ("before", "after"),
+        [
+            # A FLOAT column stores float(raw), not the display text.
+            (_RoundedFloat(1.01), _RoundedFloat(1.04)),
+            # An INTEGER column stores int(raw).
+            (_MaskedInt(1), _MaskedInt(2)),
+            (_MaskedText("a"), _MaskedText("b")),
+        ],
+    )
+    def test_a_subclass_with_the_same_text_but_a_different_value_differs(self, before, after):
+        """A built-in subclass's display text can hide a change its cast keeps."""
+        assert str(before) == str(after)
+        assert self._hash_pair({"note": before}, {"note": after})
 
     def test_a_str_subclass_returning_itself_from_str_hashes(self):
         """A ``__str__`` that returns the subclass itself must not recurse."""

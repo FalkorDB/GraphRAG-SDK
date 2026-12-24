@@ -128,7 +128,20 @@ def _encode_scalar(value: Any, nested: bool = False) -> bytes:
     name = f"{kind.__module__}.{kind.__qualname__}"
     texts = [name, str.__str__(str(value))]
     texts.append(str.__str__(repr(value) if nested else format(value, "")))
-    return _frame(b"O", b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts))
+    encoded = b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts)
+    # A subclass of a built-in can render two values identically while a cast
+    # (float(raw), int(raw), str(raw)) stores them apart, so the underlying
+    # value is kept too, read through the base type's own methods since the
+    # subclass may override them.
+    if isinstance(value, float):
+        encoded += _frame(b"F", float.__repr__(value).encode("ascii"))
+    elif isinstance(value, int):
+        encoded += _frame(b"I", int.__repr__(value).encode("ascii"))
+    elif isinstance(value, str):
+        encoded += _frame(b"S", str.__str__(value).encode("utf-8", "surrogatepass"))
+    elif isinstance(value, (bytes, bytearray)):
+        encoded += _frame(b"Y", bytes(memoryview(value)))
+    return _frame(b"O", encoded)
 
 
 def _encode_cell(value: Any) -> bytes:
