@@ -394,6 +394,13 @@ _ONE_THING = [
     ("Model 1.5", "MODEL 1.5"),
     ("Model 1.5.", "Model 1.5"),
     ("Release 1.12.2020", "release  1.12.2020"),
+    # One name in half-width and full-width kana, with and without Arabic vowel
+    # points, and with and without a variation selector.
+    ("ﾊﾞﾘ", "バリ"),
+    ("مُحَمَّد", "محمد"),
+    ("葛\U000e0100城市", "葛城市"),
+    # A dot after a vowel sign is an abbreviation mark too.
+    ("बी.जे.पी.", "बीजेपी"),
 ]
 
 # Pairs that are two things. A merge deletes a node and cannot be undone, so
@@ -436,6 +443,12 @@ _TWO_THINGS = [
     ("Version 1.5", "Version 1 5"),
     ("Model 1.5", "Model 1-5"),
     ("192.168.0.1", "19.216.80.1"),
+    # Outside the accented scripts a mark is part of the spelling: Paris and
+    # Bali, Kamal and Kamala, two Thai names, Kal and Kali in Bengali.
+    ("パリ", "バリ"),
+    ("कमल", "कमला"),
+    ("มานี", "มานิ"),
+    ("কাল", "কালী"),
 ]
 
 # A parent and its subsidiary, separated only by a word that also marks a legal

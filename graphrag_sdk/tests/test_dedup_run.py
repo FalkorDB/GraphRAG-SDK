@@ -703,14 +703,21 @@ async def test_a_merge_adds_each_description_of_a_shared_chunk_once_and_whole(gr
 
 @pytest.mark.parametrize(
     "names",
-    [("Model 1.5", "Model 15"), ("1.12.2020", "11.2.2020")],
-    ids=["version", "date"],
+    [
+        ("Model 1.5", "Model 15"),
+        ("1.12.2020", "11.2.2020"),
+        ("パリ", "バリ"),
+        ("कमल", "कमला"),
+        ("มานี", "มานิ"),
+    ],
+    ids=["version", "date", "ja", "hi", "th"],
 )
-async def test_distinct_numbers_are_not_merged_by_the_name_rule(graph, names):
+async def test_distinct_names_are_not_merged_by_the_name_rule(graph, names):
     """A dot between digits is a decimal point or a date separator, not an
-    abbreviation mark (#424). Read as one, a table row "Model 1.5" and a prose
-    mention "Model 15" shared a key, and the row absorbed the mention with no
-    judge consulted, deleting a node."""
+    abbreviation mark (#424), and a kana or vowel mark is part of the spelling.
+    Folded away, a table row "Model 1.5" and a prose mention "Model 15" shared a
+    key, and the row absorbed the mention with no judge consulted, deleting a
+    node."""
     row, mention = names
     await graph.upsert_nodes(
         [
