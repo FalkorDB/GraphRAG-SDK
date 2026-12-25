@@ -156,6 +156,10 @@ def _uninvert(text: str) -> str:
     return f"{tail} {head}"
 
 
+# Every combining mark. Python's \w leaves out most of them, the vowel signs of
+# Hindi, Thai and Bengali included, so the two patterns below have to name them.
+_MARKS = "".join(ch for ch in map(chr, range(0x20000)) if unicodedata.category(ch)[0] == "M")
+
 # A dot after a letter, before a word character or closing a word, is an
 # abbreviation mark and not a separator: split on it, "A.I." becomes the single
 # letter "i" and "U.S. Steel" becomes "u s steel". Removed, the two spellings of
@@ -166,11 +170,19 @@ def _uninvert(text: str) -> str:
 # a date or version separator. Removing it gave "Model 1.5" and "Model 15", or
 # the dates "1.12.2020" and "11.2.2020", one key and merged them. It is kept, and
 # _SEPARATOR keeps the number whole.
-_ABBREVIATION_DOT = re.compile(r"(?<=[^\W\d_])\.(?=\w|$)|(?<=\d)\.(?=[^\W\d_]|$)")
+#
+# A letter may carry a mark that _fold keeps: "बी.जे.पी." = "बीजेपी".
+_ABBREVIATION_DOT = re.compile(rf"(?<=[^\W\d_]|[{_MARKS}])\.(?=\w|$)|(?<=\d)\.(?=[^\W\d_]|$)")
 
 # _WORD, except that a dot between two digits joins them: "1.5" stays one token,
-# so it cannot meet "15", "1 5" or "1-5" on one key.
-_SEPARATOR = re.compile(r"(?:(?!(?<=\d)\.(?=\d))[\W_])+")
+# so it cannot meet "15", "1 5" or "1-5" on one key. A mark that _fold keeps is
+# part of its word: split on it, "कमल" and "कमला" are one token.
+_SEPARATOR = re.compile(rf"(?:(?!(?<=\d)\.(?=\d))[^\w{_MARKS}]|_)+")
+
+# Scripts whose marks are accents or optional vowel points, by the start of the
+# Unicode name of their letters. In any other script a mark can make a different
+# letter or vowel ("パリ" is Paris, "バリ" is Bali), so it is kept.
+_ACCENTED_SCRIPTS = ("LATIN", "GREEK", "CYRILLIC", "ARABIC", "HEBREW")
 
 # English only. Stripping foreign articles turned "Los Angeles" into "angeles"
 # and "Le Mans" into "mans" — collisions, not variants.
@@ -180,13 +192,29 @@ _LEADING_ARTICLES = frozenset({"the", "a", "an"})
 def _fold(name: str) -> str:
     """Case and diacritics folded: ``Jardín`` reads as ``jardin``.
 
-    Only the combining marks of the NFKD form are dropped, so a letter of any
+    Only combining marks of the NFKD form are dropped, so a letter of any
     other script survives: transliterating to ASCII instead threw those letters
     away and reduced "Отдел 5" and "Кабинет 5" both to "5". A base letter is
     kept as it is, which is why "Müller" and "Möller" stay two names.
+
+    A mark is dropped after a letter of :data:`_ACCENTED_SCRIPTS` or after
+    anything that is not a letter, and kept after any other letter, where it is
+    part of the spelling: "パリ" and "バリ" stay two names. A variation selector
+    only picks a glyph and is always dropped.
     """
-    decomposed = unicodedata.normalize("NFKD", name)
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+    kept: list[str] = []
+    base = ""
+    for ch in unicodedata.normalize("NFKD", name):
+        if unicodedata.category(ch)[0] != "M":
+            base = ch
+        elif (
+            not base.isalpha()
+            or unicodedata.name(base, "").startswith(_ACCENTED_SCRIPTS)
+            or "VARIATION SELECTOR" in unicodedata.name(ch, "")
+        ):
+            continue
+        kept.append(ch)
+    return "".join(kept).casefold()
 
 
 def _tokens(name: str) -> list[str]:

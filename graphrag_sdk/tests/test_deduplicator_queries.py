@@ -37,6 +37,7 @@ class TestNormalizeEntityName:
             ("Jardín Mecánico", "Jardin Mecanico"),
             ("Ayuntamiento de Calarosa.", "ayuntamiento de calarosa"),
             ("  Cape  Morrow   Light ", "Cape Morrow Light"),
+            ("ﾊﾞﾘ", "バリ"),
         ],
     )
     def test_variants_fold_together(self, a: str, b: str) -> None:
@@ -66,6 +67,9 @@ class TestNormalizeEntityName:
             ("東京", "大阪"),
             ("القاهرة", "بغداد"),
             ("東京", "Tokyo"),
+            ("パリ", "バリ"),
+            ("कमल", "कमला"),
+            ("มานี", "มานิ"),
         ],
     )
     def test_non_latin_names_do_not_collapse_together(self, a: str, b: str) -> None:
