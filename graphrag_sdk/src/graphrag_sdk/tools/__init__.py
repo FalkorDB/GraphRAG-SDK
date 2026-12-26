@@ -10,6 +10,19 @@ Canonical import: ``from graphrag_sdk.tools import GraphRAGToolkit``.
 from __future__ import annotations
 
 from graphrag_sdk.core.exceptions import ReadOnlyViolation
+from graphrag_sdk.tools.claude_mem import (
+    CLAUDE_MEM_MCP_PRESETS,
+    ClaudeMemClient,
+    ClaudeMemConfig,
+    ClaudeMemError,
+    ClaudeMemHealth,
+    ClaudeMemMemory,
+    ClaudeMemObservation,
+    ClaudeMemRecallResult,
+    ClaudeMemSaveResult,
+    ClaudeMemSearchResult,
+    ClaudeMemTimelineResult,
+)
 from graphrag_sdk.tools.errors import ToolError
 from graphrag_sdk.tools.evidence import (
     Evidence,
@@ -45,10 +58,21 @@ from graphrag_sdk.tools.specs import TOOL_NAMES, ToolSpec
 from graphrag_sdk.tools.toolkit import FinalizePolicy, GraphRAGToolkit
 
 __all__ = [
+    "CLAUDE_MEM_MCP_PRESETS",
     "TOOL_NAMES",
     "ChunkRef",
     "CitationCheckResult",
     "ClaimCheck",
+    "ClaudeMemClient",
+    "ClaudeMemConfig",
+    "ClaudeMemError",
+    "ClaudeMemHealth",
+    "ClaudeMemMemory",
+    "ClaudeMemObservation",
+    "ClaudeMemRecallResult",
+    "ClaudeMemSaveResult",
+    "ClaudeMemSearchResult",
+    "ClaudeMemTimelineResult",
     "DocSample",
     "DocumentRef",
     "EntityCard",
