@@ -254,8 +254,26 @@ def test_private_tag_redaction_nested_stray_unclosed_and_linear_time() -> None:
         "<private>outer <pri<private>mid</private>vate>inner</private> still_outer</private> tail"
     )
     assert redact_private_tags(nested_outer) == " tail"
+    # Reconstructed closer inside an original private scope MUST NOT leak SECRET
+    assert redact_private_tags("<private></pri<private>x</private>vate>SECRET</private>") == ""
+    assert (
+        redact_private_tags(
+            "<private><pri<private>x</private>vate>INNER</private>OUTER</private> safe"
+        )
+        == " safe"
+    )
     assert redact_private_tags('keep <private reason="x<y">SECRET</private> end') == "keep  end"
     assert redact_private_tags("İ<private>SECRET</private>") == "İ"
+
+    # Runtime mutation of cfg.token / cfg.worker_url cannot bypass remote HTTPS rule
+    mutated_cfg = ClaudeMemConfig(
+        worker_url="http://worker.example:37777",
+        allow_remote=True,
+        project="p",
+    )
+    mutated_cfg.token = "runtime-secret"
+    with pytest.raises(ClaudeMemError, match="https://"):
+        ClaudeMemClient(mutated_cfg).search_sync("anything")
 
 
 def test_secret_and_recursive_payload_redaction() -> None:
@@ -359,6 +377,17 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
                         "text": "Belongs to other workspace",
                         "obs_type": "decision",
                         "project": "other-proj",
+                    },
+                    {
+                        "id": 14,
+                        "title": "Null project leak",
+                        "text": "Missing project field",
+                        "project": None,
+                    },
+                    {
+                        "id": 15,
+                        "title": "Unlabelled project leak",
+                        "text": "No project key",
                     },
                 ]
             },
@@ -483,6 +512,39 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
         assert sem_res.used_semantic is True
         assert [o.id for o in sem_res.items] == ["20"]
         assert state.requests[-1]["path"] == "/api/context/semantic"
+
+        # 3a. Semantic {context, count} payload surfaces context + observation_ids & feeds recall
+        state.routes["/api/context/semantic"] = (
+            200,
+            {
+                "context": (
+                    "## Relevant Past Work\n- #10 Keep decision\n"
+                    "### User Prompt #999\n- #12 Neighbor"
+                ),
+                "count": 2,
+            },
+        )
+        sem_ctx = await client.semantic_context("graphrag ontology query")
+        assert sem_ctx.ok is True
+        assert "Keep decision" in sem_ctx.context
+        assert sem_ctx.observation_ids == ["10", "12"]
+        assert "Keep decision" in sem_ctx.to_llm_text(max_chars=500)
+
+        ctx_sem_recall = await ClaudeMemMemory(client).recall_context(
+            "graphrag ontology query", use_semantic=True, max_chars=500
+        )
+        assert "Full observation 10" in ctx_sem_recall or "Dict shape" in ctx_sem_recall
+
+        # 3b. Unparsed semantic context (no #id) still renders context text via recall_context
+        state.routes["/api/context/semantic"] = (
+            200,
+            {"context": "Use FalkorDB RO_QUERY for read-only traversals", "count": 1},
+        )
+        sem_plain = await ClaudeMemMemory(client).recall_context(
+            "read-only traversals", use_semantic=True, max_chars=500
+        )
+        assert "RO_QUERY" in sem_plain
+        state.routes["/api/context/semantic"] = _strict_semantic
 
         # 4. /api/timeline enforces anchor XOR query & filters User Prompt #n
         with pytest.raises(ClaudeMemError):
@@ -640,6 +702,14 @@ async def test_redirect_proxy_incomplete_read_oversized_and_offline_degradation(
         h = await client.health()
         assert h.ok is False
         assert "Redirect refused" in (h.error or "")
+
+        # Oversized integer (>4300 digits) triggers ValueError on Python 3.11+ -> clean failure
+        state.raw_handlers.pop("/api/health", None)
+        state.routes["/api/health"] = (200, b'{"value":' + (b"1" * 5000) + b"}")
+        default_cap_client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
+        big_int_health = await default_cap_client.health()
+        assert big_int_health.ok is False
+        assert "Invalid JSON" in (big_int_health.error or "")
 
         s = await client.search("test")
         assert s.ok is False

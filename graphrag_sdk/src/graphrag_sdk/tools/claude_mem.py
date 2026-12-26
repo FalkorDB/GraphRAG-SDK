@@ -287,7 +287,9 @@ def redact_private_tags(text: str) -> str:
     """Strip nested, reconstructed, stray-closing, and unclosed ``<private>`` tags in O(N) time."""
     out: list[str] = []
     frame_tails: list[str] = []
+    frame_reconstructed: list[bool] = []
     pending = ""
+    reconstructed_len = 0
     pos = 0
     n = len(text)
 
@@ -314,15 +316,18 @@ def redact_private_tags(text: str) -> str:
                 else:
                     _append_frame_tail(frame_tails, pending)
                 pending = ""
+                reconstructed_len = 0
                 continue
             if not frame_tails:
                 out.append(pending[:lt])
             else:
                 _append_frame_tail(frame_tails, pending[:lt])
             pending = pending[lt:]
+            reconstructed_len = max(0, reconstructed_len - lt)
 
         head = _slice_virtual(pending, text, pos, 10)
         head_len = len(head)
+        tag_is_reconstructed = reconstructed_len > 0
 
         if (
             head_len >= 8
@@ -346,7 +351,9 @@ def redact_private_tags(text: str) -> str:
                     pending, text, pos, 9, allow_quotes=True
                 )
             if status == "closed":
+                old_plen = len(pending)
                 pending, pos = _consume_virtual(pending, pos, consumed)
+                reconstructed_len = max(0, reconstructed_len - min(old_plen, consumed))
                 if self_closing:
                     back = (
                         _pop_frame_tail_back_to_lt(frame_tails)
@@ -355,8 +362,10 @@ def redact_private_tags(text: str) -> str:
                     )
                     if back:
                         pending = back + pending
+                        reconstructed_len += len(back)
                 else:
                     frame_tails.append("")
+                    frame_reconstructed.append(tag_is_reconstructed)
                 continue
             if status == "eof":
                 break
@@ -365,7 +374,9 @@ def redact_private_tags(text: str) -> str:
                 out.append(chunk)
             else:
                 _append_frame_tail(frame_tails, chunk)
+            old_plen = len(pending)
             pending, pos = _consume_virtual(pending, pos, consumed)
+            reconstructed_len = max(0, reconstructed_len - min(old_plen, consumed))
             continue
 
         if (
@@ -382,9 +393,15 @@ def redact_private_tags(text: str) -> str:
                     pending, text, pos, 10, allow_quotes=False
                 )
             if status == "closed":
+                old_plen = len(pending)
                 pending, pos = _consume_virtual(pending, pos, consumed)
+                reconstructed_len = max(0, reconstructed_len - min(old_plen, consumed))
                 if frame_tails:
+                    if tag_is_reconstructed and not frame_reconstructed[-1]:
+                        # Keep reconstructed closers from terminating an original private scope.
+                        continue
                     frame_tails.pop()
+                    frame_reconstructed.pop()
                 back = (
                     _pop_frame_tail_back_to_lt(frame_tails)
                     if frame_tails
@@ -392,20 +409,25 @@ def redact_private_tags(text: str) -> str:
                 )
                 if back:
                     pending = back + pending
+                    reconstructed_len += len(back)
                 continue
             chunk = _slice_virtual(pending, text, pos, consumed)
             if not frame_tails:
                 out.append(chunk)
             else:
                 _append_frame_tail(frame_tails, chunk)
+            old_plen = len(pending)
             pending, pos = _consume_virtual(pending, pos, consumed)
+            reconstructed_len = max(0, reconstructed_len - min(old_plen, consumed))
             continue
 
         if not frame_tails:
             out.append("<")
         else:
             _append_frame_tail(frame_tails, "<")
+        old_plen = len(pending)
         pending, pos = _consume_virtual(pending, pos, 1)
+        reconstructed_len = max(0, reconstructed_len - min(old_plen, 1))
 
     result = "".join(out)
     unclosed = _UNCLOSED_PRIVATE_RE.search(result)
@@ -463,11 +485,11 @@ def redact_payload(value: Any) -> Any:
 
 def _item_matches_project(item: Any, project: str) -> bool:
     if not isinstance(item, Mapping):
-        return True
+        return False
     item_project = item.get("project")
-    if item_project is None or item_project == "":
-        return True
-    return str(item_project) == project
+    if not isinstance(item_project, str) or item_project.strip() != project:
+        return False
+    return True
 
 
 def _extract_text_blocks(payload: Any) -> str:
@@ -622,6 +644,8 @@ class ClaudeMemSearchResult(ToolResult):
     project: str
     query: str = ""
     items: list[ClaudeMemObservation] = Field(default_factory=list)
+    context: str = ""
+    observation_ids: list[str] = Field(default_factory=list)
     used_semantic: bool = False
     error: str | None = None
 
@@ -631,6 +655,11 @@ class ClaudeMemSearchResult(ToolResult):
         if not self.ok:
             return [f"Claude-Mem search error ({self.project}): {self.error or 'failed'}"]
         mode = "semantic" if self.used_semantic else "search"
+        if not self.items and self.context:
+            return [
+                f"Claude-Mem {mode} for {self.project!r}: "
+                f"{len(self.observation_ids)} id(s) in semantic context"
+            ]
         return [f"Claude-Mem {mode} for {self.project!r}: {len(self.items)} item(s)"]
 
     def _sections(self) -> list[tuple[str, list[str]]]:
@@ -638,7 +667,11 @@ class ClaudeMemSearchResult(ToolResult):
             f"- [{obs.id}] {obs.title or obs.obs_type or 'note'}: {_snippet(obs.text, 180)}"
             for obs in self.items
         ]
-        return [("Observations", rows)] if rows else []
+        if rows:
+            return [("Observations", rows)]
+        if self.context.strip():
+            return [("Semantic Context", [self.context.strip()])]
+        return []
 
 
 class ClaudeMemTimelineResult(ToolResult):
@@ -697,11 +730,12 @@ class ClaudeMemRecallResult(ToolResult):
     query: str
     observations: list[ClaudeMemObservation] = Field(default_factory=list)
     timeline_ids: list[str] = Field(default_factory=list)
+    semantic_context: str = ""
     used_semantic: bool = False
     error: str | None = None
 
     def _preamble(self) -> list[str]:
-        if self.degraded and self.observations:
+        if self.degraded and (self.observations or self.semantic_context):
             return [
                 f"Claude-Mem recall ({self.project}) for {_snippet(self.query, 80)!r}: "
                 f"{len(self.observations)} observation(s) "
@@ -711,6 +745,11 @@ class ClaudeMemRecallResult(ToolResult):
             return [f"Claude-Mem offline ({self.project}): {self.error or 'unreachable'}"]
         if not self.ok:
             return [f"Claude-Mem recall error ({self.project}): {self.error or 'failed'}"]
+        if not self.observations and self.semantic_context:
+            return [
+                f"Claude-Mem recall ({self.project}) for {_snippet(self.query, 80)!r}: "
+                "semantic context returned"
+            ]
         return [
             f"Claude-Mem recall ({self.project}) for {_snippet(self.query, 80)!r}: "
             f"{len(self.observations)} observation(s)"
@@ -725,7 +764,12 @@ class ClaudeMemRecallResult(ToolResult):
             rows.append(
                 f"- #{obs.id} {label}{head}: {body}" if body else f"- #{obs.id} {label}{head}"
             )
-        return [("Memories", rows)] if rows else []
+        sections: list[tuple[str, list[str]]] = []
+        if rows:
+            sections.append(("Memories", rows))
+        if self.semantic_context.strip():
+            sections.append(("Semantic Context", [self.semantic_context.strip()]))
+        return sections
 
 
 def _normalize_record_kind(item: Mapping[str, Any], default_kind: str) -> str:
@@ -862,17 +906,24 @@ class ClaudeMemClient:
             hint="Set project on ClaudeMemConfig/ClaudeMemClient or pass project=... per call.",
         )
 
-    def _build_headers(self, *, include_auth: bool, has_body: bool) -> dict[str, str]:
+    def _build_headers(
+        self,
+        *,
+        include_auth: bool,
+        has_body: bool,
+        token: str | None = None,
+    ) -> dict[str, str]:
         headers: dict[str, str] = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
         }
         if has_body:
             headers["Content-Type"] = "application/json; charset=utf-8"
-        if include_auth and self.config.token:
-            token = _reject_control_chars(self.config.token, "token")
-            headers["X-Claude-Mem-Token"] = token
-            headers["Authorization"] = f"Bearer {token}"
+        effective_token = self.config.token if token is None else token
+        if include_auth and effective_token:
+            clean_token = _reject_control_chars(effective_token, "token")
+            headers["X-Claude-Mem-Token"] = clean_token
+            headers["Authorization"] = f"Bearer {clean_token}"
         return headers
 
     def _request_json_sync(
@@ -888,7 +939,17 @@ class ClaudeMemClient:
 
         Returns ``(ok, offline, status_code, parsed_json, error_message)``.
         """
-        url = f"{self.config.worker_url}{path}"
+        needs_auth = include_auth and path != "/api/health"
+        live_token: str | None = None
+        if self.config.token is not None:
+            _reject_control_chars(self.config.token, "token")
+            live_token = self.config.token.strip() or None
+        live_url = validate_worker_url(
+            self.config.worker_url,
+            allow_remote=self.config.allow_remote,
+            has_credentials=needs_auth and live_token is not None,
+        )
+        url = f"{live_url}{path}"
         if query_params:
             encoded = urllib.parse.urlencode(
                 [(k, str(v)) for k, v in query_params.items() if v is not None]
@@ -902,8 +963,9 @@ class ClaudeMemClient:
             else None
         )
         headers = self._build_headers(
-            include_auth=include_auth and path != "/api/health",
+            include_auth=needs_auth,
             has_body=body_bytes is not None,
+            token=live_token,
         )
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
 
@@ -962,7 +1024,7 @@ class ClaudeMemClient:
             return True, False, status, {}, None
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             return False, False, status, None, f"Invalid JSON response: {exc}"
         return True, False, status, parsed, None
 
@@ -1097,12 +1159,24 @@ class ClaudeMemClient:
                 error=err,
             )
         items = _extract_observations(payload, project=resolved_project)
+        context_text = ""
+        obs_ids: list[str] = []
+        if isinstance(payload, Mapping):
+            raw_ctx = payload.get("context")
+            if isinstance(raw_ctx, str):
+                context_text = raw_ctx
+                if context_text.strip():
+                    _, obs_ids, _ = extract_timeline_ids(
+                        {"content": context_text}, project=resolved_project
+                    )
         return ClaudeMemSearchResult(
             ok=True,
             offline=False,
             project=resolved_project,
             query=query,
             items=items,
+            context=context_text,
+            observation_ids=obs_ids,
             used_semantic=True,
         )
 
@@ -1274,6 +1348,9 @@ class ClaudeMemClient:
             item for item in search_res.items if item.record_kind != "observation"
         ]
         candidate_ids: list[str] = [item.id for item in obs_search_items if item.id]
+        for sem_id in search_res.observation_ids:
+            if sem_id and sem_id not in candidate_ids:
+                candidate_ids.append(sem_id)
 
         errors: list[str] = []
         any_offline = False
@@ -1338,6 +1415,7 @@ class ClaudeMemClient:
             query=query,
             observations=observations,
             timeline_ids=timeline_ids,
+            semantic_context=search_res.context,
             used_semantic=search_res.used_semantic,
             error="; ".join(errors) if errors else None,
         )
@@ -1583,7 +1661,9 @@ class ClaudeMemMemory:
             limit=limit,
             use_semantic=use_semantic,
         )
-        if (not res.ok and not res.degraded) or not res.observations:
+        if (not res.ok and not res.degraded) or (
+            not res.observations and not res.semantic_context.strip()
+        ):
             return ""
         return _render(
             res._preamble(),
