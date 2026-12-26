@@ -139,6 +139,35 @@ def test_validate_worker_url_loopback_only() -> None:
         validate_worker_url("https://cmem.example.org:8443", allow_remote=True)
         == "https://cmem.example.org:8443"
     )
+    assert (
+        validate_worker_url(
+            "https://cmem.example.org:8443", allow_remote=True, has_credentials=True
+        )
+        == "https://cmem.example.org:8443"
+    )
+    # Credentialed non-loopback HTTP MUST be rejected; local loopback HTTP with token stays allowed
+    with pytest.raises(ClaudeMemError):
+        validate_worker_url("http://worker.example:37777", allow_remote=True, has_credentials=True)
+    with pytest.raises(ClaudeMemError):
+        ClaudeMemConfig(
+            worker_url="http://worker.example:37777",
+            allow_remote=True,
+            token="secret-tok",
+            project="p",
+        )
+    local_with_tok = ClaudeMemConfig(
+        worker_url="http://127.0.0.1:37777",
+        token="secret-tok",
+        project="p",
+    )
+    assert local_with_tok.worker_url == "http://127.0.0.1:37777"
+    remote_https_with_tok = ClaudeMemConfig(
+        worker_url="https://worker.example:37777",
+        allow_remote=True,
+        token="secret-tok",
+        project="p",
+    )
+    assert remote_https_with_tok.worker_url == "https://worker.example:37777"
 
 
 def test_resolve_project_fail_closed_and_path_hash(tmp_path: Path) -> None:
@@ -212,6 +241,21 @@ def test_private_tag_redaction_nested_stray_unclosed_and_linear_time() -> None:
     elapsed = time.perf_counter() - t0
     assert out == ""
     assert elapsed < 0.5
+
+    # Linear-time safety on quadratic reconstruction attack pattern
+    n = 10_000
+    reconstruct_attack = "<pri" * n + "<private>x</private>" + "vate>x</private>" * n
+    t1 = time.perf_counter()
+    assert redact_private_tags(reconstruct_attack) == ""
+    assert time.perf_counter() - t1 < 0.5
+
+    # Nested reconstruction inside an outer <private> block & Unicode case-expansion
+    nested_outer = (
+        "<private>outer <pri<private>mid</private>vate>inner</private> still_outer</private> tail"
+    )
+    assert redact_private_tags(nested_outer) == " tail"
+    assert redact_private_tags('keep <private reason="x<y">SECRET</private> end') == "keep  end"
+    assert redact_private_tags("İ<private>SECRET</private>") == "İ"
 
 
 def test_secret_and_recursive_payload_redaction() -> None:
@@ -319,25 +363,37 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
                 ]
             },
         )
-        state.routes["/api/context/semantic"] = (
-            200,
-            {
-                "results": [
-                    {
-                        "id": "20",
-                        "title": "Semantic hit",
-                        "text": "Graph ontology rule",
-                        "project": "graphrag-proj",
-                    },
-                    {
-                        "id": "21",
-                        "title": "Foreign semantic",
-                        "text": "Should be filtered",
-                        "project": "other-proj",
-                    },
-                ]
-            },
-        )
+
+        def _strict_semantic(
+            _method: str, _parsed: Any, body: Any, _headers: Any
+        ) -> tuple[int, Any]:
+            if (
+                not isinstance(body, dict)
+                or not isinstance(body.get("q"), str)
+                or not body["q"].strip()
+            ):
+                return 400, {"error": "missing q"}
+            return (
+                200,
+                {
+                    "results": [
+                        {
+                            "id": "20",
+                            "title": "Semantic hit",
+                            "text": "Graph ontology rule",
+                            "project": "graphrag-proj",
+                        },
+                        {
+                            "id": "21",
+                            "title": "Foreign semantic",
+                            "text": "Should be filtered",
+                            "project": "other-proj",
+                        },
+                    ]
+                },
+            )
+
+        state.routes["/api/context/semantic"] = _strict_semantic
         state.routes["/api/timeline"] = (
             200,
             {
@@ -468,7 +524,17 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
 async def test_save_memory_opt_in_redaction_and_refusals() -> None:
     server, base_url, state = _start_mock_worker()
     try:
-        state.routes["/api/memory/save"] = (200, {"success": True, "id": "obs-55"})
+
+        def _strict_save(_method: str, _parsed: Any, body: Any, _headers: Any) -> tuple[int, Any]:
+            allowed_keys = {"text", "title", "project", "metadata", "cwd"}
+            if not isinstance(body, dict) or not set(body).issubset(allowed_keys):
+                extra = (
+                    sorted(set(body) - allowed_keys) if isinstance(body, dict) else ["<non-dict>"]
+                )
+                return 400, {"error": f"Unexpected top-level keys: {extra}"}
+            return 200, {"success": True, "id": "obs-55"}
+
+        state.routes["/api/memory/save"] = _strict_save
 
         # Default allow_save=False -> zero network calls
         read_only_client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
@@ -640,12 +706,24 @@ async def test_chunked_incomplete_read_query_timeline_and_memory_remember() -> N
         assert "anchor" not in tl_req["query"]
         assert len(tl_q.to_llm_text(max_chars=120)) <= 120
 
-        # High-level ClaudeMemMemory.remember + bounded rendering
+        # High-level ClaudeMemMemory.remember + strict save schema (no top-level 'type')
+        def _strict_save_901(
+            _method: str, _parsed: Any, body: Any, _headers: Any
+        ) -> tuple[int, Any]:
+            allowed_keys = {"text", "title", "project", "metadata", "cwd"}
+            if not isinstance(body, dict) or not set(body).issubset(allowed_keys):
+                return 400, {"error": "Unexpected top-level keys"}
+            return 200, {"success": True, "id": "obs-901"}
+
+        state.routes["/api/memory/save"] = _strict_save_901
         mem = ClaudeMemMemory(client)
         remembered = await mem.remember("Saved decision", title="Decision")
         assert remembered.ok is True
         assert remembered.saved is True
         assert remembered.id == "obs-901"
+        save_body = state.requests[-1]["body"]
+        assert "type" not in save_body
+        assert save_body["metadata"]["obs_type"] == "discovery"
         assert "obs-901" in remembered.to_llm_text(max_chars=200)
     finally:
         server.shutdown()
@@ -654,3 +732,104 @@ async def test_chunked_incomplete_read_query_timeline_and_memory_remember() -> N
     # Unclosed PEM block is redacted to EOF
     unclosed_pem = "prefix\n-----BEGIN EC PRIVATE KEY-----\nSECRET_KEY_BODY"
     assert redact_secrets(unclosed_pem) == f"prefix\n{REDACTED_PRIVATE_KEY_MARKER}"
+
+
+@pytest.mark.asyncio
+async def test_recall_preserves_record_kind_and_reports_partial_failures() -> None:
+    server, base_url, state = _start_mock_worker()
+    try:
+        # 1. Sessions returned by search MUST NOT be sent to /api/observations/batch
+        state.routes["/api/search"] = (
+            200,
+            {
+                "sessions": [
+                    {
+                        "id": 42,
+                        "title": "Session 42",
+                        "summary": "GraphRAG migration session",
+                        "project": "graphrag-proj",
+                    }
+                ]
+            },
+        )
+        state.routes["/api/observations/batch"] = (
+            200,
+            [
+                {
+                    "id": 42,
+                    "title": "Unrelated Obs 42",
+                    "text": "Wrong record",
+                    "project": "graphrag-proj",
+                }
+            ],
+        )
+        client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
+        sess_res = await client.recall("migration", result_type="sessions", include_timeline=False)
+        assert sess_res.ok is True
+        assert sess_res.degraded is False
+        assert len(sess_res.observations) == 1
+        assert sess_res.observations[0].id == "42"
+        assert sess_res.observations[0].record_kind == "session"
+        assert sess_res.observations[0].title == "Session 42"
+        assert not any(r["path"] == "/api/observations/batch" for r in state.requests)
+
+        # 2. Default search with mixed observations + sessions only batches observation IDs
+        state.requests.clear()
+        state.routes["/api/search"] = (
+            200,
+            {
+                "observations": [
+                    {"id": 10, "title": "Obs 10", "text": "Brief", "project": "graphrag-proj"}
+                ],
+                "sessions": [
+                    {
+                        "id": 42,
+                        "title": "Session 42",
+                        "summary": "Matched session",
+                        "project": "graphrag-proj",
+                    }
+                ],
+            },
+        )
+        state.routes["/api/observations/batch"] = (
+            200,
+            [
+                {
+                    "id": 10,
+                    "title": "Full Obs 10",
+                    "text": "Expanded obs",
+                    "project": "graphrag-proj",
+                }
+            ],
+        )
+        mixed_res = await client.recall("mixed", include_timeline=False)
+        assert mixed_res.ok is True
+        batch_reqs = [r for r in state.requests if r["path"] == "/api/observations/batch"]
+        assert len(batch_reqs) == 1
+        assert batch_reqs[0]["body"]["ids"] == ["10"]
+        assert [o.id for o in mixed_res.observations] == ["10", "42"]
+        assert [o.record_kind for o in mixed_res.observations] == ["observation", "session"]
+
+        # 3. Partial failures (timeline + batch 503) set degraded=True & error with fallback items
+        state.routes["/api/timeline"] = (
+            200,
+            {"isError": True, "content": [{"type": "text", "text": "Timeline unavailable"}]},
+        )
+        state.routes["/api/observations/batch"] = (503, {"error": "batch down"})
+        degraded_res = await client.recall("mixed", include_timeline=True)
+        assert degraded_res.ok is False
+        assert degraded_res.degraded is True
+        assert degraded_res.error is not None
+        assert "timeline:" in degraded_res.error
+        assert "batch:" in degraded_res.error
+        assert [o.id for o in degraded_res.observations] == ["10", "42"]
+        assert "degraded:" in degraded_res.to_llm_text(max_chars=500)
+
+        # High-level recall_context still surfaces fallback items on degraded recall
+        mem = ClaudeMemMemory(client)
+        degraded_ctx = await mem.recall_context("mixed", max_chars=500)
+        assert "Obs 10" in degraded_ctx
+        assert "degraded:" in degraded_ctx
+    finally:
+        server.shutdown()
+        server.server_close()

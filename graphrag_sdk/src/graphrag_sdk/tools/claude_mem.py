@@ -51,9 +51,8 @@ CLAUDE_MEM_MCP_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 _CONTROL_CHARS_RE = re.compile(r"[\r\n\x00]")
-_PRIVATE_TAG_RE = re.compile(r"<(/?)private(?:\s[^<>]*)?>", re.IGNORECASE)
-_STRAY_CLOSE_RE = re.compile(r"</private(?:\s[^<>]*)?>", re.IGNORECASE)
 _UNCLOSED_PRIVATE_RE = re.compile(r"<private(?=\s|>|$)", re.IGNORECASE)
+_PRIVATE_BACKTRACK_WINDOW = 16
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     # Case-insensitive Bearer token
@@ -110,7 +109,12 @@ def _reject_control_chars(value: str, field_name: str) -> str:
     return value
 
 
-def validate_worker_url(worker_url: str, *, allow_remote: bool = False) -> str:
+def validate_worker_url(
+    worker_url: str,
+    *,
+    allow_remote: bool = False,
+    has_credentials: bool = False,
+) -> str:
     """Validate and normalize the Claude-Mem worker URL (loopback-only by default)."""
     if not isinstance(worker_url, str) or not worker_url.strip():
         raise ClaudeMemError(
@@ -141,10 +145,16 @@ def validate_worker_url(worker_url: str, *, allow_remote: bool = False) -> str:
             "worker_url must include a valid host.",
             hint=f"Use {DEFAULT_WORKER_URL!r}.",
         )
-    if not allow_remote and not _is_loopback_host(hostname):
+    is_loopback = _is_loopback_host(hostname)
+    if not allow_remote and not is_loopback:
         raise ClaudeMemError(
             f"Non-loopback worker_url host {hostname!r} is refused when allow_remote=False.",
             hint="Use 127.0.0.1, localhost, or ::1, or explicitly set allow_remote=True.",
+        )
+    if has_credentials and not is_loopback and scheme != "https":
+        raise ClaudeMemError(
+            f"Non-loopback worker_url host {hostname!r} with credentials requires https.",
+            hint="Use an https:// URL for credentialed remote workers, or use a loopback worker.",
         )
     path = parsed.path.rstrip("/")
     return f"{scheme}://{parsed.netloc}{path}"
@@ -187,51 +197,221 @@ def resolve_project(
     )
 
 
-def _strip_matched_private_pairs(text: str) -> tuple[str, bool]:
-    """Strip matched <private>...</private> spans in linear time using a stack."""
-    starts: list[int] = []
-    out: list[str] = []
-    last = 0
-    changed = False
-    for match in _PRIVATE_TAG_RE.finditer(text):
-        is_close = bool(match.group(1))
-        if not is_close:
-            starts.append(match.start())
-        elif starts:
-            start = starts.pop()
-            if not starts:
-                out.append(text[last:start])
-                last = match.end()
-                changed = True
-    if starts:
-        # Unclosed outer <private...>: drop everything from the outermost opener to EOF.
-        out.append(text[last : starts[0]])
-        return "".join(out), True
-    if not changed:
-        return text, False
-    out.append(text[last:])
-    return "".join(out), True
+def _pop_tail_back_to_lt(out: list[str]) -> str:
+    """Pop up to ``_PRIVATE_BACKTRACK_WINDOW`` trailing chars back to the rightmost ``<``."""
+    if not out:
+        return ""
+    pulled: list[str] = []
+    total = 0
+    while out and total < _PRIVATE_BACKTRACK_WINDOW:
+        chunk = out.pop()
+        pulled.append(chunk)
+        total += len(chunk)
+    tail = "".join(reversed(pulled))
+    search_start = max(0, len(tail) - _PRIVATE_BACKTRACK_WINDOW)
+    lt = tail.rfind("<", search_start)
+    if lt == -1:
+        out.append(tail)
+        return ""
+    if lt > 0:
+        out.append(tail[:lt])
+    return tail[lt:]
+
+
+def _pop_frame_tail_back_to_lt(frame_tails: list[str]) -> str:
+    tail = frame_tails[-1]
+    lt = tail.rfind("<")
+    if lt == -1:
+        return ""
+    frame_tails[-1] = tail[:lt]
+    return tail[lt:]
+
+
+def _append_frame_tail(frame_tails: list[str], chunk: str) -> None:
+    if not chunk:
+        return
+    if len(chunk) >= _PRIVATE_BACKTRACK_WINDOW:
+        frame_tails[-1] = chunk[-_PRIVATE_BACKTRACK_WINDOW:]
+    else:
+        combined = frame_tails[-1] + chunk
+        frame_tails[-1] = combined[-_PRIVATE_BACKTRACK_WINDOW:]
+
+
+def _scan_private_tag_end(
+    pending: str,
+    text: str,
+    pos: int,
+    start_offset: int,
+    *,
+    allow_quotes: bool,
+) -> tuple[str, int, bool]:
+    """Scan virtual stream ``pending + text[pos:]`` from ``start_offset`` for ``>``."""
+    plen = len(pending)
+    n = len(text)
+    total_len = plen + (n - pos)
+    j = start_offset
+    quote: str | None = None
+    prev_ch = ""
+    while j < total_len:
+        ch = pending[j] if j < plen else text[pos + (j - plen)]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        else:
+            if ch == ">":
+                return "closed", j + 1, (allow_quotes and prev_ch == "/")
+            if ch == "<":
+                return "lt", j, False
+            if allow_quotes and ch in ('"', "'"):
+                quote = ch
+        prev_ch = ch
+        j += 1
+    return "eof", total_len, False
+
+
+def _consume_virtual(pending: str, pos: int, count: int) -> tuple[str, int]:
+    plen = len(pending)
+    if count <= plen:
+        return pending[count:], pos
+    return "", pos + (count - plen)
+
+
+def _slice_virtual(pending: str, text: str, pos: int, count: int) -> str:
+    plen = len(pending)
+    if count <= plen:
+        return pending[:count]
+    return pending + text[pos : pos + (count - plen)]
 
 
 def redact_private_tags(text: str) -> str:
-    """Iteratively strip <private>...</private>, stray </private>, and unclosed <private."""
-    current = text
-    # Bounded fixed-point loop guarantees linear-time termination.
-    max_iters = max(4, current.count("<") + 2)
-    for _ in range(max_iters):
-        stepped, pair_changed = _strip_matched_private_pairs(current)
-        if pair_changed:
-            current = stepped
+    """Strip nested, reconstructed, stray-closing, and unclosed ``<private>`` tags in O(N) time."""
+    out: list[str] = []
+    frame_tails: list[str] = []
+    pending = ""
+    pos = 0
+    n = len(text)
+
+    while pending or pos < n:
+        if not pending:
+            idx = text.find("<", pos)
+            if idx == -1:
+                if not frame_tails and pos < n:
+                    out.append(text[pos:])
+                break
+            if idx > pos:
+                if not frame_tails:
+                    out.append(text[pos:idx])
+                else:
+                    _append_frame_tail(
+                        frame_tails, text[max(pos, idx - _PRIVATE_BACKTRACK_WINDOW) : idx]
+                    )
+                pos = idx
+        elif pending[0] != "<":
+            lt = pending.find("<")
+            if lt == -1:
+                if not frame_tails:
+                    out.append(pending)
+                else:
+                    _append_frame_tail(frame_tails, pending)
+                pending = ""
+                continue
+            if not frame_tails:
+                out.append(pending[:lt])
+            else:
+                _append_frame_tail(frame_tails, pending[:lt])
+            pending = pending[lt:]
+
+        head = _slice_virtual(pending, text, pos, 10)
+        head_len = len(head)
+
+        if (
+            head_len >= 8
+            and head[:8].isascii()
+            and head[:8].lower() == "<private"
+            and (
+                head_len == 8
+                or head[8].isspace()
+                or head[8] == ">"
+                or (head[8] == "/" and head_len >= 10 and head[9] == ">")
+            )
+        ):
+            if head_len == 8:
+                break
+            if head[8] == ">":
+                status, consumed, self_closing = "closed", 9, False
+            elif head[8] == "/":
+                status, consumed, self_closing = "closed", 10, True
+            else:
+                status, consumed, self_closing = _scan_private_tag_end(
+                    pending, text, pos, 9, allow_quotes=True
+                )
+            if status == "closed":
+                pending, pos = _consume_virtual(pending, pos, consumed)
+                if self_closing:
+                    back = (
+                        _pop_frame_tail_back_to_lt(frame_tails)
+                        if frame_tails
+                        else _pop_tail_back_to_lt(out)
+                    )
+                    if back:
+                        pending = back + pending
+                else:
+                    frame_tails.append("")
+                continue
+            if status == "eof":
+                break
+            chunk = _slice_virtual(pending, text, pos, consumed)
+            if not frame_tails:
+                out.append(chunk)
+            else:
+                _append_frame_tail(frame_tails, chunk)
+            pending, pos = _consume_virtual(pending, pos, consumed)
             continue
-        cleaned = _STRAY_CLOSE_RE.sub("", current)
-        if cleaned != current:
-            current = cleaned
+
+        if (
+            head_len >= 9
+            and head[:9].isascii()
+            and head[:9].lower() == "</private"
+            and head_len > 9
+            and (head[9].isspace() or head[9] == ">")
+        ):
+            if head[9] == ">":
+                status, consumed, _ = "closed", 10, False
+            else:
+                status, consumed, _ = _scan_private_tag_end(
+                    pending, text, pos, 10, allow_quotes=False
+                )
+            if status == "closed":
+                pending, pos = _consume_virtual(pending, pos, consumed)
+                if frame_tails:
+                    frame_tails.pop()
+                back = (
+                    _pop_frame_tail_back_to_lt(frame_tails)
+                    if frame_tails
+                    else _pop_tail_back_to_lt(out)
+                )
+                if back:
+                    pending = back + pending
+                continue
+            chunk = _slice_virtual(pending, text, pos, consumed)
+            if not frame_tails:
+                out.append(chunk)
+            else:
+                _append_frame_tail(frame_tails, chunk)
+            pending, pos = _consume_virtual(pending, pos, consumed)
             continue
-        break
-    unclosed = _UNCLOSED_PRIVATE_RE.search(current)
+
+        if not frame_tails:
+            out.append("<")
+        else:
+            _append_frame_tail(frame_tails, "<")
+        pending, pos = _consume_virtual(pending, pos, 1)
+
+    result = "".join(out)
+    unclosed = _UNCLOSED_PRIVATE_RE.search(result)
     if unclosed is not None:
-        current = current[: unclosed.start()]
-    return current
+        result = result[: unclosed.start()]
+    return result
 
 
 def _redact_pem_blocks(text: str) -> str:
@@ -389,10 +569,14 @@ class ClaudeMemConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_fields(self) -> ClaudeMemConfig:
-        self.worker_url = validate_worker_url(self.worker_url, allow_remote=self.allow_remote)
         if self.token is not None:
             _reject_control_chars(self.token, "token")
             self.token = self.token.strip() or None
+        self.worker_url = validate_worker_url(
+            self.worker_url,
+            allow_remote=self.allow_remote,
+            has_credentials=self.token is not None,
+        )
         if self.project is not None or self.project_dir is not None:
             self.project = resolve_project(self.project, project_dir=self.project_dir)
         return self
@@ -407,6 +591,7 @@ class ClaudeMemObservation(BaseModel):
     title: str = ""
     text: str = ""
     obs_type: str = ""
+    record_kind: str = "observation"
     project: str | None = None
     created_at: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -507,6 +692,7 @@ class ClaudeMemRecallResult(ToolResult):
 
     ok: bool
     offline: bool = False
+    degraded: bool = False
     project: str
     query: str
     observations: list[ClaudeMemObservation] = Field(default_factory=list)
@@ -515,6 +701,12 @@ class ClaudeMemRecallResult(ToolResult):
     error: str | None = None
 
     def _preamble(self) -> list[str]:
+        if self.degraded and self.observations:
+            return [
+                f"Claude-Mem recall ({self.project}) for {_snippet(self.query, 80)!r}: "
+                f"{len(self.observations)} observation(s) "
+                f"(degraded: {self.error or 'partial failure'})"
+            ]
         if self.offline:
             return [f"Claude-Mem offline ({self.project}): {self.error or 'unreachable'}"]
         if not self.ok:
@@ -536,7 +728,30 @@ class ClaudeMemRecallResult(ToolResult):
         return [("Memories", rows)] if rows else []
 
 
-def _coerce_observation(item: Mapping[str, Any]) -> ClaudeMemObservation:
+def _normalize_record_kind(item: Mapping[str, Any], default_kind: str) -> str:
+    raw_kind = item.get("record_kind") or item.get("kind")
+    if isinstance(raw_kind, str):
+        lowered = raw_kind.strip().lower()
+        if lowered in {"observation", "observations"}:
+            return "observation"
+        if lowered in {"session", "sessions"}:
+            return "session"
+        if lowered in {"prompt", "prompts", "user_prompt"}:
+            return "prompt"
+    if default_kind == "observation":
+        raw_type = str(item.get("type") or "").strip().lower()
+        if raw_type in {"session", "sessions"}:
+            return "session"
+        if raw_type in {"prompt", "prompts", "user_prompt"}:
+            return "prompt"
+    return default_kind
+
+
+def _coerce_observation(
+    item: Mapping[str, Any],
+    *,
+    default_kind: str = "observation",
+) -> ClaudeMemObservation:
     raw_id = item.get("id") or item.get("observation_id") or ""
     title = str(item.get("title") or item.get("subtitle") or "")
     text = str(
@@ -548,6 +763,7 @@ def _coerce_observation(item: Mapping[str, Any]) -> ClaudeMemObservation:
         or ""
     )
     obs_type = str(item.get("obs_type") or item.get("type") or "")
+    record_kind = _normalize_record_kind(item, default_kind)
     project_val = item.get("project")
     project_str = str(project_val) if project_val not in (None, "") else None
     created = item.get("created_at") or item.get("createdAt")
@@ -564,6 +780,8 @@ def _coerce_observation(item: Mapping[str, Any]) -> ClaudeMemObservation:
         "summary",
         "obs_type",
         "type",
+        "record_kind",
+        "kind",
         "project",
         "created_at",
         "createdAt",
@@ -574,6 +792,7 @@ def _coerce_observation(item: Mapping[str, Any]) -> ClaudeMemObservation:
         title=title,
         text=text,
         obs_type=obs_type,
+        record_kind=record_kind,
         project=project_str,
         created_at=created_str,
         metadata=metadata,
@@ -581,15 +800,26 @@ def _coerce_observation(item: Mapping[str, Any]) -> ClaudeMemObservation:
 
 
 def _extract_observations(payload: Any, *, project: str) -> list[ClaudeMemObservation]:
-    raw_items: list[Mapping[str, Any]] = []
+    raw_items: list[tuple[Mapping[str, Any], str]] = []
     if isinstance(payload, list):
-        raw_items.extend(x for x in payload if isinstance(x, Mapping))
+        raw_items.extend((x, "observation") for x in payload if isinstance(x, Mapping))
     elif isinstance(payload, Mapping):
-        for key in ("observations", "results", "items", "sessions", "prompts"):
+        bucket_kinds = (
+            ("observations", "observation"),
+            ("results", "observation"),
+            ("items", "observation"),
+            ("sessions", "session"),
+            ("prompts", "prompt"),
+        )
+        for key, kind in bucket_kinds:
             bucket = payload.get(key)
             if isinstance(bucket, list):
-                raw_items.extend(x for x in bucket if isinstance(x, Mapping))
-    return [_coerce_observation(item) for item in raw_items if _item_matches_project(item, project)]
+                raw_items.extend((x, kind) for x in bucket if isinstance(x, Mapping))
+    return [
+        _coerce_observation(item, default_kind=kind)
+        for item, kind in raw_items
+        if _item_matches_project(item, project)
+    ]
 
 
 def _normalize_filter(value: str | Sequence[str] | None) -> str | None:
@@ -732,7 +962,7 @@ class ClaudeMemClient:
             return True, False, status, {}, None
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             return False, False, status, None, f"Invalid JSON response: {exc}"
         return True, False, status, parsed, None
 
@@ -844,7 +1074,7 @@ class ClaudeMemClient:
             )
 
         body: dict[str, Any] = {
-            "query": query,
+            "q": stripped,
             "project": resolved_project,
             "limit": limit,
         }
@@ -958,6 +1188,29 @@ class ClaudeMemClient:
             raw_text=_extract_text_blocks(payload),
         )
 
+    def _get_observations_batch_result_sync(
+        self,
+        ids: Sequence[str | int],
+        *,
+        project: str,
+    ) -> tuple[bool, bool, list[ClaudeMemObservation], str | None]:
+        clean_ids = [item for item in ids if item is not None and str(item).strip()]
+        if not clean_ids:
+            return True, False, [], None
+
+        ok, offline, _status, payload, err = self._request_json_sync(
+            "POST",
+            "/api/observations/batch",
+            json_body={
+                "ids": clean_ids,
+                "countAccess": False,
+                "project": project,
+            },
+        )
+        if not ok:
+            return False, offline, [], err
+        return True, False, _extract_observations(payload, project=project), None
+
     def get_observations_batch_sync(
         self,
         ids: Sequence[str | int],
@@ -970,22 +1223,10 @@ class ClaudeMemClient:
         defensively filters items by ``project``.
         """
         resolved_project = self._require_project(project)
-        clean_ids = [item for item in ids if item is not None and str(item).strip()]
-        if not clean_ids:
-            return []
-
-        ok, _offline, _status, payload, _err = self._request_json_sync(
-            "POST",
-            "/api/observations/batch",
-            json_body={
-                "ids": clean_ids,
-                "countAccess": False,
-                "project": resolved_project,
-            },
+        ok, _offline, observations, _err = self._get_observations_batch_result_sync(
+            ids, project=resolved_project
         )
-        if not ok:
-            return []
-        return _extract_observations(payload, project=resolved_project)
+        return observations if ok else []
 
     def recall_sync(
         self,
@@ -1028,9 +1269,17 @@ class ClaudeMemClient:
                 error=search_res.error,
             )
 
-        candidate_ids: list[str] = [item.id for item in search_res.items if item.id]
+        obs_search_items = [item for item in search_res.items if item.record_kind == "observation"]
+        non_obs_search_items = [
+            item for item in search_res.items if item.record_kind != "observation"
+        ]
+        candidate_ids: list[str] = [item.id for item in obs_search_items if item.id]
+
+        errors: list[str] = []
+        any_offline = False
         timeline_ids: list[str] = []
-        if include_timeline:
+        norm_result_type = _normalize_filter(result_type)
+        if include_timeline and norm_result_type not in {"sessions", "prompts"}:
             if candidate_ids:
                 tl = self.timeline_sync(
                     anchor=candidate_ids[0],
@@ -1049,6 +1298,9 @@ class ClaudeMemClient:
                 tl = ClaudeMemTimelineResult(ok=True, project=resolved_project)
             if tl.ok:
                 timeline_ids = tl.observation_ids
+            else:
+                any_offline = any_offline or tl.offline
+                errors.append(f"timeline: {tl.error or 'failed'}")
 
         merged_ids: list[str] = []
         seen: set[str] = set()
@@ -1057,23 +1309,37 @@ class ClaudeMemClient:
                 seen.add(raw_id)
                 merged_ids.append(raw_id)
 
-        bounded_ids = merged_ids[: max(limit, 1)]
-        observations = (
-            self.get_observations_batch_sync(bounded_ids, project=resolved_project)
-            if bounded_ids
-            else []
-        )
-        if not observations and search_res.items:
-            observations = search_res.items[: max(limit, 1)]
+        max_items = max(limit, 1)
+        bounded_ids = merged_ids[:max_items]
+        observations: list[ClaudeMemObservation] = []
+        if bounded_ids:
+            batch_ok, batch_offline, batch_obs, batch_err = (
+                self._get_observations_batch_result_sync(bounded_ids, project=resolved_project)
+            )
+            if batch_ok:
+                observations = batch_obs
+            else:
+                any_offline = any_offline or batch_offline
+                errors.append(f"batch: {batch_err or 'failed'}")
 
+        if not observations and obs_search_items:
+            observations = obs_search_items[:max_items]
+
+        if non_obs_search_items and len(observations) < max_items:
+            remaining = max_items - len(observations)
+            observations = [*observations, *non_obs_search_items[:remaining]]
+
+        degraded = bool(errors)
         return ClaudeMemRecallResult(
-            ok=True,
-            offline=False,
+            ok=not degraded,
+            offline=any_offline,
+            degraded=degraded,
             project=resolved_project,
             query=query,
             observations=observations,
             timeline_ids=timeline_ids,
             used_semantic=search_res.used_semantic,
+            error="; ".join(errors) if errors else None,
         )
 
     def save_memory_sync(
@@ -1108,6 +1374,10 @@ class ClaudeMemClient:
 
         redacted_title = redact_text(title) if title else ""
         redacted_meta = redact_payload(dict(metadata)) if metadata is not None else {}
+        if obs_type:
+            clean_obs_type = redact_text(obs_type).strip()
+            if clean_obs_type and "obs_type" not in redacted_meta:
+                redacted_meta["obs_type"] = clean_obs_type
 
         body: dict[str, Any] = {
             "text": redacted_text,
@@ -1115,8 +1385,6 @@ class ClaudeMemClient:
         }
         if redacted_title:
             body["title"] = redacted_title
-        if obs_type:
-            body["type"] = obs_type
         if redacted_meta:
             body["metadata"] = redacted_meta
 
@@ -1315,7 +1583,7 @@ class ClaudeMemMemory:
             limit=limit,
             use_semantic=use_semantic,
         )
-        if not res.ok or not res.observations:
+        if (not res.ok and not res.degraded) or not res.observations:
             return ""
         return _render(
             res._preamble(),
