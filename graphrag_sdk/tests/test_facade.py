@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from unittest.mock import AsyncMock, MagicMock
@@ -1668,6 +1669,234 @@ class TestGraphRAGConfigNode:
 
         with pytest.raises(ConfigError, match="dimension"):
             await g._validate_graph_config()
+
+    async def test_concurrent_validate_graph_config_runs_once(self, mock_conn):
+        """Concurrent callers on a fresh GraphRAG run config query + embedder probe once."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        probe_calls = 0
+        query_calls = 0
+
+        async def slow_query(*args, **kwargs):
+            nonlocal query_calls
+            query_calls += 1
+            await asyncio.sleep(0.02)
+            return MagicMock(result_set=[])
+
+        async def slow_probe(text, timeout=None):
+            nonlocal probe_calls
+            probe_calls += 1
+            await asyncio.sleep(0.02)
+            return [0.1] * 8
+
+        embedder.aembed_query = slow_probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = slow_query
+
+        await asyncio.gather(*[g._validate_graph_config() for _ in range(10)])
+
+        assert query_calls == 1
+        assert probe_calls == 1
+        assert g._config_validated is True
+
+    async def test_concurrent_validate_graph_config_budget_failure_does_not_fail_unbudgeted_waiter(
+        self, mock_conn
+    ):
+        """A budget timeout in caller A must not fail concurrent unbudgeted caller B."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        a_started = asyncio.Event()
+
+        async def query_raw(*args, **kwargs):
+            return MagicMock(result_set=[])
+
+        async def probe(text, timeout=None):
+            if timeout is not None:
+                a_started.set()
+                await asyncio.sleep(0.03)
+                raise LatencyBudgetExceededError("budget exceeded in probe")
+            await asyncio.sleep(0.01)
+            return [0.1] * 8
+
+        embedder.aembed_query = probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = query_raw
+
+        async def run_a():
+            await g._validate_graph_config(ctx=Context(latency_budget_ms=20.0))
+
+        async def run_b():
+            await a_started.wait()
+            await g._validate_graph_config(ctx=None)
+
+        results = await asyncio.gather(run_a(), run_b(), return_exceptions=True)
+
+        assert isinstance(results[0], LatencyBudgetExceededError)
+        assert results[1] is None
+        assert g._config_validated is True
+
+    async def test_concurrent_validate_graph_config_short_budget_waiter_does_not_block(
+        self, mock_conn
+    ):
+        """A waiter with a short latency budget fails fast instead of blocking on a slow holder."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        holder_in_probe = asyncio.Event()
+        release_holder = asyncio.Event()
+
+        async def query_raw(*args, **kwargs):
+            return MagicMock(result_set=[])
+
+        async def probe(text, timeout=None):
+            holder_in_probe.set()
+            await release_holder.wait()
+            return [0.1] * 8
+
+        embedder.aembed_query = probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = query_raw
+
+        holder_task = asyncio.create_task(g._validate_graph_config(ctx=None))
+        await holder_in_probe.wait()
+
+        with pytest.raises(LatencyBudgetExceededError):
+            await asyncio.wait_for(
+                g._validate_graph_config(ctx=Context(latency_budget_ms=25.0)),
+                timeout=0.5,
+            )
+
+        release_holder.set()
+        await holder_task
+        assert g._config_validated is True
+
+    async def test_concurrent_validate_graph_config_transient_failure_no_convoy(self, mock_conn):
+        """Concurrent callers during a transient probe outage share one attempt and don't cache."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        query_calls = 0
+        probe_calls = 0
+        fail_probe = True
+
+        async def slow_query(*args, **kwargs):
+            nonlocal query_calls
+            query_calls += 1
+            await asyncio.sleep(0.02)
+            return MagicMock(result_set=[])
+
+        async def flaky_probe(text, timeout=None):
+            nonlocal probe_calls
+            probe_calls += 1
+            await asyncio.sleep(0.02)
+            if fail_probe:
+                raise RuntimeError("transient provider outage")
+            return [0.1] * 8
+
+        embedder.aembed_query = flaky_probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = slow_query
+
+        await asyncio.gather(*[g._validate_graph_config() for _ in range(10)])
+
+        assert query_calls == 1
+        assert probe_calls == 1
+        assert g._config_validated is False
+
+        fail_probe = False
+        await asyncio.gather(*[g._validate_graph_config() for _ in range(5)])
+
+        assert query_calls == 2
+        assert probe_calls == 2
+        assert g._config_validated is True
+
+    async def test_validate_graph_config_delete_all_invalidates_inflight(self, mock_conn):
+        """delete_all() during an in-flight validation prevents stale _config_validated=True."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        probe_started = asyncio.Event()
+        release_probe = asyncio.Event()
+
+        async def probe(text, timeout=None):
+            probe_started.set()
+            await release_probe.wait()
+            return [0.1] * 8
+
+        embedder.aembed_query = probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
+        g._graph_store.delete_all = AsyncMock()
+        g._ontology_store.clear = AsyncMock()
+
+        inflight = asyncio.create_task(g._validate_graph_config())
+        await probe_started.wait()
+        await g.delete_all()
+        release_probe.set()
+        await inflight
+
+        assert g._config_validated is False
+
+    def test_validate_graph_config_works_across_event_loops(self, mock_conn):
+        """Concurrent re-validation on a fresh event loop (like *_sync wrappers) must not fail."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        query_calls = 0
+        probe_calls = 0
+
+        async def slow_query(*args, **kwargs):
+            nonlocal query_calls
+            query_calls += 1
+            await asyncio.sleep(0.01)
+            return MagicMock(result_set=[])
+
+        async def slow_probe(text, timeout=None):
+            nonlocal probe_calls
+            probe_calls += 1
+            await asyncio.sleep(0.01)
+            return [0.1] * 8
+
+        embedder.aembed_query = slow_probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = slow_query
+
+        async def burst():
+            await asyncio.gather(*[g._validate_graph_config() for _ in range(5)])
+
+        asyncio.run(burst())
+        assert g._config_validated is True
+        assert query_calls == 1
+        assert probe_calls == 1
+
+        g._config_validated = False
+        asyncio.run(burst())
+        assert g._config_validated is True
+        assert query_calls == 2
+        assert probe_calls == 2
+
+    @pytest.mark.parametrize("budget_ms", [0.0, 0.5])
+    async def test_validate_graph_config_exhausted_budget_does_not_spawn_orphan_task(
+        self, mock_conn, budget_ms
+    ):
+        """Exhausted or <=1ms budget fails before spawning a background validation task."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        query_calls = 0
+
+        async def track_query(*args, **kwargs):
+            nonlocal query_calls
+            query_calls += 1
+            return MagicMock(result_set=[])
+
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = track_query
+
+        ctx = Context(latency_budget_ms=budget_ms)
+        with pytest.raises(LatencyBudgetExceededError):
+            await g._validate_graph_config(ctx=ctx)
+
+        await asyncio.sleep(0)
+        assert g._config_validate_task is None
+        assert g._config_validate_loop is None
+        assert query_calls == 0
+        assert g._config_validated is False
 
 
 class TestSameEmbeddingModel:
