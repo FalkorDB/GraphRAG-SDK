@@ -109,7 +109,7 @@ class DBpediaCatalog(Catalog):
     On ``link_entity(name)``:
       - SPARQL query DBpedia for entities whose ``rdfs:label`` matches
         ``name`` (with the ``@en`` language tag), filtered to
-        ``http://dbpedia.org/ontology/`` types.
+        ``http://dbpedia.org/ontology/`` and ``http://schema.org/`` types.
       - Return the local names of those types (so ``dbo:Person`` becomes
         ``"Person"``).
 
@@ -157,6 +157,8 @@ class DBpediaCatalog(Catalog):
     DEFAULT_SCHEMA_ORG_URL = "https://schema.org/version/latest/schemaorg-current-https.jsonld"
     DEFAULT_CACHE_TTL_DAYS: int | None = 30
     DBPEDIA_ONTOLOGY_PREFIX = "http://dbpedia.org/ontology/"
+    #: DBpedia also types an entity with the Schema.org equivalent of its class.
+    SCHEMA_ORG_PREFIX = "http://schema.org/"
 
     _RANGE_TO_SDK_TYPE: dict[str, str] = {
         "Text": "STRING",
@@ -257,23 +259,25 @@ class DBpediaCatalog(Catalog):
 
     def _query_dbpedia_types(self, name: str) -> list[str]:
         """SPARQL DBpedia for an entity matching ``name`` and return
-        the local names of its ``dbo:`` types.
+        the local names of its ``dbo:`` and ``schema:`` types.
 
         We map ``http://dbpedia.org/ontology/Person`` → ``"Person"`` —
-        the local name. Schema.org and DBpedia ontology types share the
-        same names for the common entity types (Person, Organization,
-        Place, Event, etc.), so the same string is used to look up the
-        Schema.org schema in :py:meth:`lookup`.
+        the local name, which :py:meth:`lookup` looks up in Schema.org.
+        The two vocabularies share some names (Person, Place, Event) but
+        not all: ``dbo:Organisation`` is ``schema:Organization`` and
+        ``dbo:Film`` is ``schema:Movie``. DBpedia states the Schema.org
+        type of an entity too, so both are read.
         """
         # ``rdfs:label "name"@en`` is the canonical English-label query.
-        # Filtering to ``dbpedia.org/ontology/`` keeps the result small
-        # and avoids tags like ``wikidata:Q5`` that the Schema.org
-        # lookup couldn't use anyway.
+        # Filtering to the two vocabularies keeps the result small and
+        # avoids tags like ``wikidata:Q5`` that the Schema.org lookup
+        # couldn't use anyway.
         query = (
             "SELECT DISTINCT ?type WHERE { "
             f'  ?entity rdfs:label "{self._sparql_escape(name)}"@en . '
             "  ?entity a ?type . "
-            f'  FILTER(STRSTARTS(STR(?type), "{self.DBPEDIA_ONTOLOGY_PREFIX}")) '
+            f'  FILTER(STRSTARTS(STR(?type), "{self.DBPEDIA_ONTOLOGY_PREFIX}") '
+            f'|| STRSTARTS(STR(?type), "{self.SCHEMA_ORG_PREFIX}")) '
             "} LIMIT 50"
         )
         url = (
@@ -294,9 +298,12 @@ class DBpediaCatalog(Catalog):
         seen: set[str] = set()
         for b in bindings:
             uri = b.get("type", {}).get("value", "")
-            if not uri.startswith(self.DBPEDIA_ONTOLOGY_PREFIX):
+            for prefix in (self.DBPEDIA_ONTOLOGY_PREFIX, self.SCHEMA_ORG_PREFIX):
+                if uri.startswith(prefix):
+                    local = uri[len(prefix) :]
+                    break
+            else:
                 continue
-            local = uri[len(self.DBPEDIA_ONTOLOGY_PREFIX) :]
             if local and local not in seen:
                 seen.add(local)
                 types.append(local)
