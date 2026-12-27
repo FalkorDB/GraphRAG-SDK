@@ -194,10 +194,10 @@ class ContextualChunking(ChunkingStrategy):
         else:
             document_ref = document_text
 
+        # Single-pass format(): chained replace() would rewrite placeholder-like
+        # text inside the already-substituted document (#429).
         prompts = [
-            _CONTEXT_PROMPT.replace("{full_document}", document_ref).replace(
-                "{chunk_text}", chunk.text
-            )
+            _CONTEXT_PROMPT.format(full_document=document_ref, chunk_text=chunk.text)
             for chunk in raw_chunks.chunks
         ]
 

@@ -5,17 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Unreleased changes are kept as fragments in [`changelog.d/`](changelog.d/README.md)
+and collected here at release time. Don't edit this file in a pull request.
+
 ## [Unreleased]
 
 ### Fixed
 
-- **Renamed or dropped table attributes stay that way**
-  ([#434](https://github.com/FalkorDB/GraphRAG-SDK/issues/434)).
-  `rename_attribute()` and `drop_attribute()` now update the stored table
-  mapping, so a re-ingest or a new instance no longer restores the old name. A
-  rename is recorded in the new `TableMapping.stored_as` field. Both calls now
-  raise `ValueError` for a property that holds a table's row key or link key.
-  If you declare the table with `ontology=`, update that declaration as well.
+- **Extraction keeps large `INTEGER` attributes exact**
+  ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers and integer
+  strings above 2^53 are no longer rounded, and those outside the signed 64-bit range are
+  dropped. Decimal strings are still converted through `float` before the range check.
 
 ## [1.9.0]
 
