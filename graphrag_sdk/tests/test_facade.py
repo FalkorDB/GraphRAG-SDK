@@ -16,6 +16,7 @@ from graphrag_sdk.core.exceptions import (
     ConfigError,
     DatabaseError,
     DocumentNotFoundError,
+    EmbeddingTimeoutError,
     LatencyBudgetExceededError,
 )
 from graphrag_sdk.core.models import (
@@ -1702,20 +1703,22 @@ class TestGraphRAGConfigNode:
     async def test_concurrent_validate_graph_config_budget_failure_does_not_fail_unbudgeted_waiter(
         self, mock_conn
     ):
-        """A budget timeout in caller A must not fail concurrent unbudgeted caller B."""
+        """Shared probe runs unbudgeted; short-budget creator times out without failing B."""
         llm = MockLLM(responses=["unused"])
         embedder = MockEmbedder(dimension=8)
-        a_started = asyncio.Event()
+        probe_started = asyncio.Event()
+        release_probe = asyncio.Event()
+        seen_timeouts: list[float | None] = []
 
         async def query_raw(*args, **kwargs):
             return MagicMock(result_set=[])
 
         async def probe(text, timeout=None):
+            seen_timeouts.append(timeout)
+            probe_started.set()
             if timeout is not None:
-                a_started.set()
-                await asyncio.sleep(0.03)
-                raise LatencyBudgetExceededError("budget exceeded in probe")
-            await asyncio.sleep(0.01)
+                raise EmbeddingTimeoutError("provider timed out under caller budget")
+            await release_probe.wait()
             return [0.1] * 8
 
         embedder.aembed_query = probe
@@ -1723,16 +1726,92 @@ class TestGraphRAGConfigNode:
         g._graph_store.query_raw = query_raw
 
         async def run_a():
-            await g._validate_graph_config(ctx=Context(latency_budget_ms=20.0))
+            await g._validate_graph_config(ctx=Context(latency_budget_ms=25.0))
 
         async def run_b():
-            await a_started.wait()
+            await probe_started.wait()
             await g._validate_graph_config(ctx=None)
 
-        results = await asyncio.gather(run_a(), run_b(), return_exceptions=True)
+        task_a = asyncio.create_task(run_a())
+        task_b = asyncio.create_task(run_b())
+        await probe_started.wait()
+        # Let caller A hit its latency budget while caller B is still waiting.
+        with pytest.raises(LatencyBudgetExceededError):
+            await task_a
+        release_probe.set()
+        await task_b
 
-        assert isinstance(results[0], LatencyBudgetExceededError)
-        assert results[1] is None
+        assert seen_timeouts == [None]
+        assert g._config_validated is True
+
+    async def test_concurrent_validate_graph_config_creator_budget_does_not_skip_dim_check(
+        self, mock_conn
+    ):
+        """A short-budget creator must not cause an unbudgeted waiter to skip ConfigError."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        probe_started = asyncio.Event()
+        release_probe = asyncio.Event()
+
+        async def query_raw(*args, **kwargs):
+            return MagicMock(result_set=[])
+
+        async def probe(text, timeout=None):
+            probe_started.set()
+            if timeout is not None:
+                raise EmbeddingTimeoutError("provider timed out under caller budget")
+            await release_probe.wait()
+            return [0.1] * 4  # wrong dimension (4 != 8)
+
+        embedder.aembed_query = probe
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = query_raw
+
+        task_a = asyncio.create_task(
+            g._validate_graph_config(ctx=Context(latency_budget_ms=25.0))
+        )
+        await probe_started.wait()
+        task_b = asyncio.create_task(g._validate_graph_config(ctx=None))
+        await asyncio.sleep(0)
+
+        with pytest.raises(LatencyBudgetExceededError):
+            await task_a
+        release_probe.set()
+        with pytest.raises(ConfigError, match="produces 4-dim vectors"):
+            await task_b
+
+        assert g._config_validated is False
+
+    async def test_validate_graph_config_cancelled_creator_does_not_block_next_caller(
+        self, mock_conn
+    ):
+        """Cancelling the only caller on a hung query_raw clears the slot for later callers."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        first_query_started = asyncio.Event()
+        never_finish = asyncio.Event()
+        query_calls = 0
+
+        async def query_raw(*args, **kwargs):
+            nonlocal query_calls
+            query_calls += 1
+            if query_calls == 1:
+                first_query_started.set()
+                await never_finish.wait()
+            return MagicMock(result_set=[])
+
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = query_raw
+
+        task_a = asyncio.create_task(g._validate_graph_config())
+        await first_query_started.wait()
+        task_a.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_a
+
+        # Next caller must start fresh instead of blocking on the orphaned hung query.
+        await asyncio.wait_for(g._validate_graph_config(), timeout=0.5)
+        assert query_calls == 2
         assert g._config_validated is True
 
     async def test_concurrent_validate_graph_config_short_budget_waiter_does_not_block(

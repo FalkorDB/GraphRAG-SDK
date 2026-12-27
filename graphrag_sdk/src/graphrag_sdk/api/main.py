@@ -372,6 +372,7 @@ class GraphRAG:
         self._config_validated = False
         self._config_validate_task: asyncio.Task[None] | None = None
         self._config_validate_loop: asyncio.AbstractEventLoop | None = None
+        self._config_validate_waiters: dict[asyncio.Task[None], int] = {}
         self._config_validate_generation: int = 0
         # Per-call strategies currently lent the facade's ontology by
         # retrieve(), with how many calls are using each.
@@ -5700,51 +5701,54 @@ class GraphRAG:
         underlying error will surface during the actual ingest/retrieve
         with full context.
         """
-        while not self._config_validated:
-            timeout: float | None = None
-            if ctx is not None and ctx.latency_budget_ms is not None:
-                timeout = ctx.provider_timeout_seconds("graph config validation")
-
-            loop = asyncio.get_running_loop()
-            task = self._config_validate_task
-            if task is None or task.done() or self._config_validate_loop is not loop:
-                gen = self._config_validate_generation
-                is_creator = True
-                task = loop.create_task(self._run_validate_graph_config(gen, ctx=ctx))
-                task.add_done_callback(self._consume_task_exception)
-                self._config_validate_task = task
-                self._config_validate_loop = loop
-            else:
-                is_creator = False
-
-            try:
-                if timeout is not None:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-                else:
-                    await asyncio.shield(task)
-            except asyncio.TimeoutError as exc:
-                assert ctx is not None and ctx.latency_budget_ms is not None
-                raise LatencyBudgetExceededError(
-                    f"Latency budget exceeded waiting for graph config validation "
-                    f"(elapsed={ctx.elapsed_ms:.1f}ms, budget={ctx.latency_budget_ms:.1f}ms)"
-                ) from exc
-            except LatencyBudgetExceededError:
-                if is_creator:
-                    raise
-                # The creator exhausted its own latency budget; retry with our
-                # own ctx if we still have budget.
-                if ctx is not None:
-                    ctx.ensure_budget("graph config validation")
-                continue
-
+        if self._config_validated:
             return
 
+        timeout: float | None = None
+        if ctx is not None:
+            ctx.ensure_budget("graph config query")
+            if ctx.latency_budget_ms is not None:
+                timeout = ctx.provider_timeout_seconds("graph config validation")
+
+        loop = asyncio.get_running_loop()
+        task = self._config_validate_task
+        if task is None or task.done() or self._config_validate_loop is not loop:
+            gen = self._config_validate_generation
+            task = loop.create_task(self._run_validate_graph_config(gen, creator_ctx=ctx))
+            task.add_done_callback(self._consume_task_exception)
+            self._config_validate_task = task
+            self._config_validate_loop = loop
+
+        self._config_validate_waiters[task] = self._config_validate_waiters.get(task, 0) + 1
+        try:
+            if timeout is not None:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            else:
+                await asyncio.shield(task)
+        except asyncio.TimeoutError as exc:
+            assert ctx is not None and ctx.latency_budget_ms is not None
+            raise LatencyBudgetExceededError(
+                f"Latency budget exceeded waiting for graph config validation "
+                f"(elapsed={ctx.elapsed_ms:.1f}ms, budget={ctx.latency_budget_ms:.1f}ms)"
+            ) from exc
+        finally:
+            remaining = self._config_validate_waiters.get(task, 1) - 1
+            if remaining <= 0:
+                self._config_validate_waiters.pop(task, None)
+                if not task.done():
+                    if self._config_validate_task is task:
+                        self._config_validate_task = None
+                        self._config_validate_loop = None
+                    task.cancel()
+            else:
+                self._config_validate_waiters[task] = remaining
+
     async def _run_validate_graph_config(
-        self, generation: int, *, ctx: Context | None = None
+        self, generation: int, *, creator_ctx: Context | None = None
     ) -> None:
         """Execute one shared validation attempt and clear the in-flight slot."""
         try:
-            validated = await self._validate_graph_config_once(ctx=ctx)
+            validated = await self._validate_graph_config_once(creator_ctx=creator_ctx)
             if validated and self._config_validate_generation == generation:
                 self._config_validated = True
         finally:
@@ -5752,12 +5756,10 @@ class GraphRAG:
                 self._config_validate_task = None
                 self._config_validate_loop = None
 
-    async def _validate_graph_config_once(self, *, ctx: Context | None = None) -> bool:
-        """Run config query + embedder probe once; return True if validated."""
+    async def _validate_graph_config_once(self, *, creator_ctx: Context | None = None) -> bool:
+        """Run config query + embedder probe once (unbudgeted); return True if validated."""
 
         try:
-            if ctx is not None:
-                ctx.ensure_budget("graph config query")
             try:
                 # Read-only: on a graph that was never written, a plain
                 # query would create the key.
@@ -5800,17 +5802,19 @@ class GraphRAG:
         # Probe the embedder once: confirm it produces vectors of the
         # configured dimension. Catches user error like
         # ``embedding_dimension=256`` paired with a 1536-dim model.
-        if ctx is not None:
-            ctx.ensure_budget("graph config embedder probe")
+        # Only short-circuit on the creator's budget when no other caller is
+        # waiting; the probe itself always runs unbudgeted so a short-budget
+        # caller cannot trigger EmbeddingTimeoutError and skip dim validation
+        # for concurrent waiters.
+        current_task = asyncio.current_task()
+        if (
+            creator_ctx is not None
+            and current_task is not None
+            and self._config_validate_waiters.get(current_task, 0) <= 1
+        ):
+            creator_ctx.ensure_budget("graph config embedder probe")
         try:
-            probe = await self.embedder.aembed_query(
-                "dim_check",
-                timeout=(
-                    ctx.provider_timeout_seconds("graph config embedder probe")
-                    if ctx is not None
-                    else None
-                ),
-            )
+            probe = await self.embedder.aembed_query("dim_check", timeout=None)
         except LatencyBudgetExceededError:
             raise
         except Exception:
