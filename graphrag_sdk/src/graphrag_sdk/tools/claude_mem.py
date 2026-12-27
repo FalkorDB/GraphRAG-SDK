@@ -21,7 +21,14 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from graphrag_sdk.tools.errors import ToolError
-from graphrag_sdk.tools.models import ToolResult, _render, _snippet
+from graphrag_sdk.tools.models import (
+    _ELLIPSIS,
+    ToolResult,
+    _fair_share,
+    _omitted,
+    _render,
+    _snippet,
+)
 
 DEFAULT_WORKER_URL = "http://127.0.0.1:37777"
 USER_AGENT = "claude-mem-graphrag-sdk/0.1.0"
@@ -642,8 +649,9 @@ def _bounded_semantic_sections(
     sections: list[tuple[str, list[str]]],
     *,
     max_chars: int,
+    weights: dict[str, int] | None = None,
 ) -> list[tuple[str, list[str]]]:
-    """Truncate a large Semantic Context item to fit the remaining ``max_chars`` budget."""
+    """Truncate a large Semantic Context item to fit its ``_render`` section budget."""
     if max_chars < 1:
         return sections
     semantic_idx = next(
@@ -652,17 +660,75 @@ def _bounded_semantic_sections(
     )
     if semantic_idx is None:
         return sections
-    other_sections = [s for i, s in enumerate(sections) if i != semantic_idx]
-    prefix = _render(preamble, other_sections, max_chars=max_chars)
-    header_line = "Semantic Context (1):"
-    available = max_chars - len(prefix) - (1 if prefix else 0) - len(header_line) - 1
     ctx_items = sections[semantic_idx][1]
-    if available < 16 or len(ctx_items) != 1 or len(ctx_items[0]) <= available:
+    if len(ctx_items) != 1:
         return sections
-    excerpt = _snippet(ctx_items[0], available)
-    updated = list(sections)
-    updated[semantic_idx] = ("Semantic Context", [excerpt])
-    return updated
+
+    # Mirror _render()'s preamble and fair-share loop up to Semantic Context so
+    # an earlier large section (e.g. Memories) leaves the exact mixed-section budget.
+    used = 0
+    has_lines = False
+    for line in preamble:
+        cost = len(line) + (1 if has_lines else 0)
+        if used + cost > max_chars:
+            return sections
+        used += cost
+        has_lines = True
+
+    non_empty = [(i, h, items) for i, (h, items) in enumerate(sections) if items]
+    sizes = [len(h) + 8 + sum(len(item) + 1 for item in items) for _, h, items in non_empty]
+    shares = [(weights or {}).get(h, 1) for _, h, _ in non_empty]
+    cut = False
+    for pos, (orig_idx, header, items) in enumerate(non_empty):
+        header_line = f"{header} ({len(items)}):"
+        full_marker = _omitted(len(items))
+        minimum = len(header_line) + 1 + len(full_marker) + 1
+        limit = used + max(_fair_share(sizes[pos:], max_chars - used, shares[pos:]), minimum)
+        limit = min(limit, max_chars)
+        if orig_idx == semantic_idx:
+            if used + minimum > limit:
+                return sections
+            cost_header = len(header_line) + (1 if has_lines else 0)
+            available = limit - (used + cost_header) - 1
+            if available < 16 or len(ctx_items[0]) <= available:
+                return sections
+            excerpt = _snippet(ctx_items[0], available)
+            updated = list(sections)
+            updated[semantic_idx] = ("Semantic Context", [excerpt])
+            return updated
+
+        if used + minimum > limit:
+            summary = f"{header}: {_ELLIPSIS}({len(items)} omitted)"
+            summary_cost = len(summary) + (1 if has_lines else 0)
+            if used + summary_cost <= limit:
+                used += summary_cost
+                has_lines = True
+                cut = True
+            elif not cut:
+                ell_cost = len(_ELLIPSIS) + (1 if has_lines else 0)
+                if used + ell_cost <= limit:
+                    used += ell_cost
+                    has_lines = True
+                    cut = True
+            continue
+
+        used += len(header_line) + (1 if has_lines else 0)
+        has_lines = True
+        fits = used + sum(len(item) + 1 for item in items) <= limit
+        for idx, item in enumerate(items):
+            marker = _omitted(len(items) - idx)
+            reserve = (len(marker) + 1) if idx < len(items) - 1 and not fits else 0
+            if used + len(item) + 1 + reserve <= limit:
+                used += len(item) + (1 if has_lines else 0)
+                has_lines = True
+            else:
+                marker_cost = len(marker) + (1 if has_lines else 0)
+                if used + marker_cost <= limit:
+                    used += marker_cost
+                    has_lines = True
+                    cut = True
+                break
+    return sections
 
 
 class ClaudeMemSearchResult(ToolResult):
@@ -704,8 +770,11 @@ class ClaudeMemSearchResult(ToolResult):
 
     def to_llm_text(self, *, max_chars: int = 8000) -> str:
         preamble = self._preamble()
-        sections = _bounded_semantic_sections(preamble, self._sections(), max_chars=max_chars)
-        return _render(preamble, sections, max_chars=max_chars, weights=self._weights())
+        weights = self._weights()
+        sections = _bounded_semantic_sections(
+            preamble, self._sections(), max_chars=max_chars, weights=weights
+        )
+        return _render(preamble, sections, max_chars=max_chars, weights=weights)
 
 
 class ClaudeMemTimelineResult(ToolResult):
@@ -807,8 +876,11 @@ class ClaudeMemRecallResult(ToolResult):
 
     def to_llm_text(self, *, max_chars: int = 8000) -> str:
         preamble = self._preamble()
-        sections = _bounded_semantic_sections(preamble, self._sections(), max_chars=max_chars)
-        return _render(preamble, sections, max_chars=max_chars, weights=self._weights())
+        weights = self._weights()
+        sections = _bounded_semantic_sections(
+            preamble, self._sections(), max_chars=max_chars, weights=weights
+        )
+        return _render(preamble, sections, max_chars=max_chars, weights=weights)
 
 
 def _normalize_record_kind(item: Mapping[str, Any], default_kind: str) -> str:
@@ -1150,10 +1222,13 @@ class ClaudeMemClient:
         limit: int = 10,
         fallback_to_search: bool = True,
     ) -> ClaudeMemSearchResult:
-        """Query ``POST /api/context/semantic`` when ``len(query.strip()) >= 3``.
+        """Query ``POST /api/context/semantic`` when ``len(query.strip()) >= 20``.
 
-        For shorter queries, never invokes ``/api/context/semantic`` and falls back
-        cleanly to ``GET /api/search?format=json`` (or returns empty if blank).
+        Queries with 1–19 non-whitespace characters never call ``/api/context/semantic``;
+        when ``fallback_to_search`` is ``True`` they fall back to
+        ``GET /api/search?format=json``, and when ``fallback_to_search`` is ``False``
+        (or the query is blank) this returns an empty success result without making
+        an HTTP request.
         """
         resolved_project = self._require_project(project)
         stripped = query.strip()
@@ -1591,7 +1666,13 @@ class ClaudeMemClient:
         limit: int = 10,
         fallback_to_search: bool = True,
     ) -> ClaudeMemSearchResult:
-        """Async ``POST /api/context/semantic`` when ``len(query.strip()) >= 3``."""
+        """Async ``POST /api/context/semantic`` when ``len(query.strip()) >= 20``.
+
+        Queries with 1–19 non-whitespace characters fall back to
+        ``GET /api/search?format=json`` when ``fallback_to_search=True``, or return
+        an empty success result with zero HTTP requests when
+        ``fallback_to_search=False`` (or blank).
+        """
         return await asyncio.to_thread(
             self.semantic_context_sync,
             query,

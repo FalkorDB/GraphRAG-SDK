@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import threading
 import time
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -25,6 +28,8 @@ from graphrag_sdk.tools.claude_mem import (
     REDACTED_MARKER,
     REDACTED_PRIVATE_KEY_MARKER,
     USER_AGENT,
+    ClaudeMemObservation,
+    ClaudeMemRecallResult,
     extract_timeline_ids,
     redact_payload,
     redact_private_tags,
@@ -515,10 +520,17 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
             assert short_res.used_semantic is False
             assert state.requests[-1]["path"] == "/api/search"
 
+        before_no_fb = len(state.requests)
+        no_fb_res = client.semantic_context_sync("ontology rule", fallback_to_search=False)
+        assert no_fb_res.ok is True
+        assert no_fb_res.used_semantic is False
+        assert no_fb_res.items == []
+        assert len(state.requests) == before_no_fb
+
         blank_res = await client.semantic_context("  ")
         assert blank_res.ok is True
         assert blank_res.items == []
-        assert state.requests[-1]["path"] == "/api/search"  # no new request sent
+        assert len(state.requests) == before_no_fb  # no new request sent
 
         sem_res = await client.semantic_context("graphrag ontology rule query")
         assert sem_res.ok is True
@@ -570,6 +582,50 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
         )
         assert len(rendered_recall) <= 4000
         assert "EXCERPT_START" in rendered_recall
+
+        # Mixed-section recall where Memories nearly fills max_chars still keeps a semantic excerpt
+        mixed_tight = ClaudeMemRecallResult(
+            ok=True,
+            project="graphrag-proj",
+            query="graphrag mixed budget",
+            observations=[
+                ClaudeMemObservation(
+                    id="10",
+                    project="graphrag-proj",
+                    title="Long decision",
+                    text="M" * 240,
+                    obs_type="decision",
+                )
+            ],
+            semantic_context=long_ctx,
+            used_semantic=True,
+        ).to_llm_text(max_chars=344)
+        assert len(mixed_tight) <= 344
+        assert "Memories" in mixed_tight
+        assert "Semantic Context" in mixed_tight
+        assert "EXCERPT_START" in mixed_tight
+
+        many_memories = ClaudeMemRecallResult(
+            ok=True,
+            project="graphrag-proj",
+            query="graphrag limit 20 budget",
+            observations=[
+                ClaudeMemObservation(
+                    id=str(i),
+                    project="graphrag-proj",
+                    title=f"Decision {i}",
+                    text="M" * 240,
+                    obs_type="decision",
+                )
+                for i in range(20)
+            ],
+            semantic_context=long_ctx,
+            used_semantic=True,
+        ).to_llm_text(max_chars=4000)
+        assert len(many_memories) <= 4000
+        assert "Memories" in many_memories
+        assert "Semantic Context" in many_memories
+        assert "EXCERPT_START" in many_memories
         state.routes["/api/context/semantic"] = _strict_semantic
 
         # 4. /api/timeline enforces anchor XOR query & filters User Prompt #n
@@ -733,7 +789,23 @@ async def test_redirect_proxy_incomplete_read_oversized_and_offline_degradation(
         state.raw_handlers.pop("/api/health", None)
         state.routes["/api/health"] = (200, b'{"value":' + (b"1" * 5000) + b"}")
         default_cap_client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
-        big_int_health = await default_cap_client.health()
+        get_max_digits = getattr(sys, "get_int_max_str_digits", None)
+        set_max_digits = getattr(sys, "set_int_max_str_digits", None)
+        prev_max_digits = get_max_digits() if callable(get_max_digits) else None
+        if prev_max_digits is not None and callable(set_max_digits):
+            set_max_digits(4300)
+            patch_ctx: Any = nullcontext()
+        else:
+            patch_ctx = mock.patch(
+                "graphrag_sdk.tools.claude_mem.json.loads",
+                side_effect=ValueError("Exceeds the limit (4300 digits)"),
+            )
+        try:
+            with patch_ctx:
+                big_int_health = await default_cap_client.health()
+        finally:
+            if prev_max_digits is not None and callable(set_max_digits):
+                set_max_digits(prev_max_digits)
         assert big_int_health.ok is False
         assert "Invalid JSON" in (big_int_health.error or "")
 
