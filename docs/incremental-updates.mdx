@@ -316,6 +316,8 @@ So an update doing orphan cleanup will always see at least one incident edge. Ra
 
 On one `GraphRAG`, `ingest()` and `update()` calls for the same `document_id` run one after another. Across processes or `GraphRAG` instances they are not coordinated: serialize them yourself.
 
+`delete_document()`, and an `ingest()` that replaces an incomplete document, wait for the ingests running on the same `GraphRAG`, and later ingests wait for them, so their orphan cleanup cannot remove an entity an ingest has written but not yet linked. An `update()` you call yourself does not wait: don't run one beside ingests whose documents may share its entities.
+
 ---
 
 ## Updates While `finalize()` Runs

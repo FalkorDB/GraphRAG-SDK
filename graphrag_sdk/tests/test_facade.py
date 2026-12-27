@@ -1639,6 +1639,58 @@ class TestWritersLock:
         await asyncio.gather(a, b, c)
         assert order == ["a in", "a out", "b in", "b out", "c in", "c out"]
 
+    async def test_a_delete_waits_for_running_ingests_and_holds_later_ones(self, graphrag):
+        import asyncio
+
+        from graphrag_sdk.core.models import DeleteDocumentResult
+
+        writers = graphrag._writers_lock()
+        order: list[str] = []
+        release = asyncio.Event()
+
+        async def delete_unlocked(document_id, **kw):
+            assert writers._updating and writers._ingests == 0
+            order.append("delete")
+            return DeleteDocumentResult(document_uid=document_id)
+
+        async def ingest(tag: str, wait: bool) -> None:
+            async with writers.shared():
+                order.append(f"{tag} in")
+                if wait:
+                    await release.wait()
+
+        graphrag._delete_document_unlocked = delete_unlocked
+        running = asyncio.create_task(ingest("a", True))
+        await asyncio.sleep(0.01)
+        delete = asyncio.create_task(graphrag.delete_document("d"))
+        await asyncio.sleep(0.01)
+        later = asyncio.create_task(ingest("b", False))
+        await asyncio.sleep(0.01)
+        assert order == ["a in"]
+        release.set()
+        await asyncio.gather(running, delete, later)
+        assert order == ["a in", "delete", "b in"]
+
+    async def test_a_table_removed_inside_an_ingest_does_not_wait_for_it(self, graphrag):
+        """Registering the ontology can remove a superseded table, and an
+        ingest holding the writers' lock can trigger that registration."""
+        import asyncio
+
+        from graphrag_sdk.core.models import DeleteDocumentResult
+
+        mapping = MagicMock(signature="sig", source="t.csv")
+        graphrag._graph_store.documents_of_table = AsyncMock(return_value=["t"])
+        graphrag._graph_store.delete_document_chunks = AsyncMock(return_value=0)
+        graphrag._delete_document_unlocked = AsyncMock(
+            return_value=DeleteDocumentResult(document_uid="t")
+        )
+        graphrag._retract_table = AsyncMock(return_value=(0, 0))
+        graphrag._signed_properties_of = MagicMock(return_value=[])
+        graphrag._ontology_store.drop_table_mapping = AsyncMock()
+        async with graphrag._writers_lock().shared():
+            await asyncio.wait_for(graphrag._remove_node_table(mapping, "t.csv"), timeout=1)
+        assert graphrag._delete_document_unlocked.await_count >= 1
+
     @pytest.mark.parametrize(
         ("stored", "recovery", "alone"),
         [(False, False, False), (True, False, True), (False, True, True)],

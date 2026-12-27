@@ -654,6 +654,33 @@ class TestIncrementalUpdateInvariants:
         assert record is not None and record.content_hash
         assert await _entity_count(rag, "Zedrick") == 1
 
+    async def test_a_delete_waits_for_an_ingest_sharing_its_entity(
+        self, real_falkordb_rag_factory
+    ):
+        """delete_document("a") while b is being ingested; both mention
+        Zedrick. The delete's orphan cleanup must not run while b has written
+        Zedrick but not yet linked him."""
+        import asyncio
+
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
+        strategies = {"extractor": extractor, "resolver": resolver}
+        await rag.ingest(text="Zedrick met Quillon.", document_id="a", **strategies)
+        held, deleted = asyncio.Event(), asyncio.Event()
+        _hold_after_writing(rag, "Zedrick", deleted, held)
+
+        b = asyncio.create_task(
+            rag.ingest(text="Zedrick met Marlowe.", document_id="b", **strategies)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+        try:
+            await rag.delete_document("a")
+        finally:
+            deleted.set()
+        await b
+
+        assert await _entity_count(rag, "Zedrick") == 1, "the delete removed b's entity"
+        assert await _entity_count(rag, "Quillon") == 0
+
     async def test_an_ingest_probes_for_recovery_once(self, real_falkordb_rag_factory):
         """The check made under the writers' lock is Phase 0's own probes, so
         an ingest with nothing to recover skips Phase 0 instead of repeating

@@ -9,15 +9,15 @@ from collections.abc import AsyncIterator
 
 
 class SharedExclusiveLock:
-    """Ingests share it; whatever runs orphan cleanup holds it alone.
+    """Ingests share it; a writer that runs orphan cleanup holds it alone.
 
-    Orphan cleanup (``update()``'s, ``delete_document()``'s, and Phase 0's
-    recovery of either) deletes an entity no chunk mentions, which is also the
+    Orphan cleanup deletes an entity no chunk mentions, which is also the
     state of an entity an ingest running beside it has written but not yet
     linked. So a cleanup waits for the running ingests, and ingests wait
-    while it runs. A cleanup that is waiting goes before ingests that
-    come after it, so a stream of ingests cannot hold it off. A hold is given
-    back on error and on cancellation.
+    while it runs. A cleanup that is waiting goes before ingests that come
+    after it, so a stream of ingests cannot hold it off. A hold is given back
+    on error and on cancellation. Which writers take it is up to its owner:
+    see ``GraphRAG._writers_lock`` and the toolkit's ``_ingest_lock``.
     """
 
     def __init__(self) -> None:

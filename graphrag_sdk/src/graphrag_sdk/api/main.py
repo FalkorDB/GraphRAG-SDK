@@ -614,13 +614,16 @@ class GraphRAG:
         return self._ontology_write_lock
 
     def _writers_lock(self) -> SharedExclusiveLock:
-        """Every ``ingest()`` on this GraphRAG holds it.
+        """Every ``ingest()`` and ``delete_document()`` on this GraphRAG holds it.
 
-        Ingests share it. One that replaces its Document through ``update()``
-        or finishes a crashed update's or delete's cleanup (see
-        :meth:`_ingest_preflight`) holds it alone: that cleanup deletes
-        entities no Document mentions, as another ingest's are until it links
-        them. Bound to the running loop, like :meth:`_ontology_lock`.
+        Ingests share it. Orphan cleanup deletes entities no Document
+        mentions, as another ingest's are until it links them, so these hold
+        it alone: ``delete_document()``, a table re-sync, and an ingest that
+        replaces its Document through ``update()`` or finishes a crashed
+        update's or delete's cleanup (see :meth:`_ingest_preflight`). An
+        ``update()`` called directly does not hold it, so its cleanup can
+        still meet a running ingest (see the incremental-updates docs).
+        Bound to the running loop, like :meth:`_ontology_lock`.
         """
         loop = asyncio.get_running_loop()
         if self._writers is None or self._writers_loop is not loop:
@@ -1433,7 +1436,9 @@ class GraphRAG:
         )
         chunks_deleted = entities_deleted = 0
         for doc_id in doc_ids:
-            deleted = await self.delete_document(doc_id, if_missing="ignore")
+            # Unlocked: this runs while the ontology is registered, which an
+            # ingest holding the writers' lock can trigger.
+            deleted = await self._delete_document_unlocked(doc_id, if_missing="ignore")
             chunks_deleted += deleted.chunks_deleted
             entities_deleted += deleted.entities_deleted
         touched, released = await self._retract_table(mapping)
@@ -5302,7 +5307,22 @@ class GraphRAG:
         if not document_id or not document_id.strip():
             raise ValueError("'document_id' must be a non-empty string")
         self._check_no_pending_marker(document_id)
+        # An ingest() or update() of this id waits for it (see _document_lock),
+        # and its orphan cleanup waits for every running ingest (see
+        # _writers_lock), which waits for it in turn.
+        async with self._document_lock(document_id):
+            async with self._writers_lock().exclusive():
+                return await self._delete_document_unlocked(document_id, if_missing=if_missing)
 
+    async def _delete_document_unlocked(
+        self,
+        document_id: str,
+        *,
+        if_missing: Literal["error", "ignore"] = "error",
+    ) -> DeleteDocumentResult:
+        """:meth:`delete_document` without its locks, for a caller that may
+        already hold the writers' lock (a table removed while the ontology is
+        registered, which can happen inside an ingest)."""
         # Phase 0: handle leftovers from any prior crashed op on this id.
         # Mirrors update()'s Phase 0 — without it, a fresh delete on a
         # doc that was mid-update or mid-delete would race the recovery.
