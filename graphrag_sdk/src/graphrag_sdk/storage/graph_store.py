@@ -686,13 +686,17 @@ class GraphStore:
         # it now holds is that node's; moving it for the other would carry the
         # first key along, and the first key's re-sync would move it back. It
         # stays, and this table's row is written fresh at its own id: the
-        # re-sync then takes this table's columns off the node it left.
+        # re-sync then takes this table's columns off the node it left. Only
+        # at an id the key derives, plain or with its digest: a node two keys
+        # share because both rows name it still follows a rename.
         owned: dict[str, list[str]] = {}
         for new_id, key, old_id, held in getattr(signed, "result_set", None) or []:
+            key_id = compute_entity_id(key, label)
             if (
                 isinstance(held, str)
                 and held != key
                 and compute_entity_id(held) == compute_entity_id(key)
+                and (old_id == key_id or old_id.startswith(f"{key_id}#"))
             ):
                 continue
             ids = owned.setdefault(new_id, [])

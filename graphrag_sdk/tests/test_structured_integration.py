@@ -1874,6 +1874,42 @@ class TestOneIdentitySchemeForBothHalves:
         ], "the node followed the name; the embedding of the old name did not"
         await rag.close()
 
+    async def test_a_renamed_row_two_tables_share_keeps_its_node(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """HR's ``E1`` and CRM's ``e1`` both name Alice Smith, so they share her
+        node, which holds CRM's key once CRM writes last. HR renaming her still
+        moves that node: only a node at the key-derived id two keys collapsed
+        onto stays put."""
+        crm = TableMapping(
+            source="crm.csv",
+            label="Person",
+            key="customer_id",
+            name="full_name",
+            properties={"email": Column("email")},
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES, crm)
+        )
+        await rag.query(
+            "CREATE (:__Entity__:Person {id:'alice_smith__person', name:'Alice Smith', "
+            "description:'led the platform team'})"
+        )
+        hr = tmp_path / "employees.csv"
+        hr.write_text("employee_id,full_name,age,job_title,org_id\nE1,Alice Smith,34,Eng,\n")
+        await rag.ingest(str(hr))
+        path = tmp_path / "crm.csv"
+        path.write_text("customer_id,full_name,email\ne1,Alice Smith,a@x.io\n")
+        await rag.ingest(str(path))
+        hr.write_text("employee_id,full_name,age,job_title,org_id\nE1,Alicia Smith,35,Eng,\n")
+        await rag.ingest(str(hr))
+
+        rows = await _rows(
+            rag, "MATCH (p:Person) RETURN p.id, p.employees__age, p.crm__email, p.description"
+        )
+        assert rows == [["alicia_smith__person", 35, "a@x.io", "led the platform team"]]
+        await rag.close()
+
 
 class TestTheFinalizeReminderCountsTables:
     """A table's rows are entities, and like a document's they are resolved
