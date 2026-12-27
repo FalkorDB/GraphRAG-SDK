@@ -125,6 +125,11 @@ def test_the_header_of_a_second_table_takes_no_header_from_the_first():
     assert evidence_text(text, find_spans(text, "Paris")) == "| City | Pop | … | Paris | 2M |"
 
 
+def test_a_rule_below_a_table_does_not_make_its_last_row_a_header():
+    text = "| Name | Role |\n|---|---|\n| Alice | CEO |\n---\n"
+    assert evidence_text(text, find_spans(text, "Alice")) == "| Name | Role | … | Alice | CEO |"
+
+
 def test_a_pipe_line_without_separator_is_not_a_table():
     text = "| just a line | with pipes |\n| another | line |\n"
     assert evidence_text(text, find_spans(text, "another")) == "| another | line |"

@@ -84,6 +84,24 @@ def _is_table_row(line: str) -> bool:
     return "|" in line and not _NOT_A_ROW.match(line)
 
 
+def _cells(line: str) -> int:
+    line = line.strip()
+    return len(line.removeprefix("|").removesuffix("|").split("|"))
+
+
+def _heads_table(text: str, line_lo: int, line_hi: int) -> bool:
+    """Whether the line ``text[line_lo:line_hi]`` has a separator right below it
+    with its own number of cells. A pipe-free rule ("---") below a table ends
+    it; it does not make the table's last row a header."""
+    if line_hi >= len(text):
+        return False
+    next_lo, next_hi = _line_at(text, line_hi + 1)
+    sep = text[next_lo:next_hi]
+    if "|" not in sep or not _TABLE_SEPARATOR.match(sep):
+        return False
+    return _cells(sep) == _cells(text[line_lo:line_hi])
+
+
 def _table_header(text: str, pos: int) -> tuple[int, int] | None:
     """The header line of the markdown table whose row holds ``pos``, when
     ``pos`` is on a table row below the header. A row alone ("| AOI | 5 of 24 |
@@ -91,12 +109,10 @@ def _table_header(text: str, pos: int) -> tuple[int, int] | None:
     lo, hi = _line_at(text, pos)
     if not _is_table_row(text[lo:hi]) or _TABLE_SEPARATOR.match(text[lo:hi]):
         return None
-    if hi < len(text):
-        next_lo, next_hi = _line_at(text, hi + 1)
-        if _TABLE_SEPARATOR.match(text[next_lo:next_hi]):
-            # A line right above a separator is a header itself, even with a
-            # table above it.
-            return None
+    if _heads_table(text, lo, hi):
+        # A line right above a separator is a header itself, even with a
+        # table above it.
+        return None
     # Up the rows to the nearest separator ("|---|---|"); the line right above
     # it is the header. A line that is not a row (a blank line, a heading, a
     # list item) ends the table first.
@@ -120,10 +136,7 @@ def _in_table(text: str, line_lo: int, line_hi: int) -> bool:
     markdown table."""
     if _table_header(text, line_lo) is not None:
         return True
-    if not _is_table_row(text[line_lo:line_hi]) or line_hi >= len(text):
-        return False
-    next_lo, next_hi = _line_at(text, line_hi + 1)
-    return bool(_TABLE_SEPARATOR.match(text[next_lo:next_hi]))
+    return _is_table_row(text[line_lo:line_hi]) and _heads_table(text, line_lo, line_hi)
 
 
 def _with_table_headers(text: str, windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
