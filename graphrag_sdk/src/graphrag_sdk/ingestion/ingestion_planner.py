@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import fnmatch
+import functools
 import json
 import logging
 import math
@@ -888,58 +889,79 @@ _RULE_KEYS = frozenset(
 )
 
 
-def _double_star_segments(pattern: str) -> list[int]:
-    """Where each ``**/`` that starts a folder segment begins.
+def _glob_parts(pattern: str) -> tuple[list[str], list[str]]:
+    """Split ``pattern`` into fixed-width chunks and the gaps between them.
 
-    A ``**/`` inside a bracket expression (``[!/**/]``) is part of the class,
-    not a segment, so it is left alone.
+    A gap is ``*`` (any text) or ``**/`` (a ``**/`` that starts a folder
+    segment: no folder, or any number of them); ``gaps[i]`` sits between
+    ``chunks[i]`` and ``chunks[i + 1]``, and adjacent gaps merge. A ``*`` or
+    ``**/`` inside a bracket expression (``[!/**/]``) is part of the class. A
+    ``[`` with no closing ``]`` is a literal and a ``]`` right after ``[`` or
+    ``[!`` belongs to the class, as in fnmatch.
     """
-    found: list[int] = []
-    in_class = False
+    chunks, gaps = [""], []
     i = 0
     while i < len(pattern):
         char = pattern[i]
-        if in_class:
-            if char == "]":
-                in_class = False
-            i += 1
-            continue
         if char == "[":
-            in_class = True
-            i += 1
+            j = i + 1
+            if pattern[j : j + 1] == "!":
+                j += 1
+            if pattern[j : j + 1] == "]":
+                j += 1
+            close = pattern.find("]", j)
+            if close != -1:
+                chunks[-1] += pattern[i : close + 1]
+                i = close + 1
+                continue
+        if char == "*":
+            if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+                gap, i = "**/", i + 3
+            else:
+                gap = "*"
+                while pattern[i : i + 1] == "*":
+                    i += 1
+            if gaps and not chunks[-1]:
+                # "*" next to "**/" is just "*", as "*" crosses folders.
+                gaps[-1] = gap if gap == gaps[-1] else "*"
+            else:
+                gaps.append(gap)
+                chunks.append("")
             continue
-        if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
-            found.append(i)
+        chunks[-1] += char
         i += 1
-    return found
+    return chunks, gaps
 
 
-def _double_star_variants(pattern: str) -> list[str]:
-    """``pattern``, and each form of it with ``**/`` segments dropped.
+@functools.lru_cache(maxsize=256)
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """One regex for ``pattern``, where ``**/`` also matches no folder.
 
-    ``**/`` stands for no folder as well as any number of them, so
-    ``docs/**/*.md`` also matches ``docs/a.md``, which a plain translation
-    of the pattern would not (it needs a folder between the slashes). The
-    form with every ``**/`` dropped is always tried; the forms with only
-    some of them dropped are capped, as a pattern with many segments would
-    otherwise expand exponentially.
+    Chunks are translated as fnmatch does, ``*`` becomes ``.*`` and ``**/``
+    becomes ``(?:.*/)?``, so ``docs/**/*.md`` matches ``docs/a.md`` as well
+    as ``docs/x/a.md`` (as ``glob.translate`` does on Python 3.13). Every gap
+    but the last takes the earliest chunk that fits and never backtracks, as
+    fnmatch does for ``*``, so many gaps cannot blow up the match time. That
+    is safe because what follows such a chunk is again a gap, and a chunk
+    before ``**/`` ends with ``/``.
     """
-    segments = _double_star_segments(pattern)
-    if not segments:
-        return [pattern]
-    flat = pattern
-    for at in reversed(segments):
-        flat = flat[:at] + flat[at + 3 :]
-    variants = [pattern] if not flat or flat == pattern else [pattern, flat]
-    queue = [pattern]
-    while queue and len(variants) < 32:
-        current = queue.pop()
-        for at in _double_star_segments(current):
-            shorter = current[:at] + current[at + 3 :]
-            if shorter and shorter not in variants:
-                variants.append(shorter)
-                queue.append(shorter)
-    return variants
+    chunks, gaps = _glob_parts(pattern)
+    regex = [_translate_chunk(chunks[0])]
+    for n, gap in enumerate(gaps):
+        chunk = _translate_chunk(chunks[n + 1])
+        if n == len(gaps) - 1:
+            regex.append((".*" if gap == "*" else "(?:.*/)?") + chunk)
+        else:
+            lazy = ".*?" if gap == "*" else "(?:.*?/)??"
+            # An atomic group, written so that Python 3.10 accepts it.
+            regex.append(f"(?=(?P<gap{n}>{lazy}{chunk}))(?P=gap{n})")
+    return re.compile("(?s:" + "".join(regex) + ")\\Z")
+
+
+def _translate_chunk(chunk: str) -> str:
+    translated = fnmatch.translate(chunk)
+    # Strip fnmatch's "(?s:" prefix and ")\Z" suffix.
+    return translated[4 : translated.rindex(")")]
 
 
 def match_path(pattern: str, path: str) -> bool:
@@ -954,13 +976,12 @@ def match_path(pattern: str, path: str) -> bool:
     path = path.replace("\\", "/").lower()
     if not pattern:
         return False
-    candidates = _double_star_variants(pattern)
-    name = path.rsplit("/", 1)[-1]
-    for pat in candidates:
-        if fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, "*/" + pat):
-            return True
-        if "/" not in pat and fnmatch.fnmatchcase(name, pat):
-            return True
+    if _compile_glob(pattern).match(path) or _compile_glob("*/" + pattern).match(path):
+        return True
+    chunks, gaps = _glob_parts(pattern)
+    flat = "".join(c + ("*" if g == "*" else "") for c, g in zip(chunks, gaps + [""]))
+    if flat and "/" not in flat:
+        return bool(_compile_glob(flat).match(path.rsplit("/", 1)[-1]))
     return False
 
 
