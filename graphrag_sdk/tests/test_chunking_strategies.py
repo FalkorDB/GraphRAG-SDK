@@ -591,6 +591,9 @@ class TestStructuralChunking:
             StructuralChunking,
         )
 
+        chunker = StructuralChunking(fallback_chunker=FixedSizeChunking(chunk_size=200))
+        assert (chunker.max_tokens, chunker.encoding_name) == (384, "cl100k_base")
+
     @pytest.mark.parametrize(
         ("cap", "error"),
         [("512", TypeError), (True, TypeError), (2.5, TypeError), (0, ValueError)],
@@ -605,9 +608,6 @@ class TestStructuralChunking:
         fallback.max_tokens = cap
         with pytest.raises(error, match="fallback chunker's 'max_tokens'"):
             StructuralChunking(fallback_chunker=fallback)
-
-        chunker = StructuralChunking(fallback_chunker=FixedSizeChunking(chunk_size=200))
-        assert (chunker.max_tokens, chunker.encoding_name) == (384, "cl100k_base")
 
     def test_fallback_encoding_unknown_to_tiktoken_is_not_used(self):
         from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
