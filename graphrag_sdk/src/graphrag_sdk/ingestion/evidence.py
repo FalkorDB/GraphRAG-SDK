@@ -86,7 +86,8 @@ def _is_table_row(line: str) -> bool:
 
 def _cells(line: str) -> int:
     line = line.strip()
-    return len(line.removeprefix("|").removesuffix("|").split("|"))
+    # An escaped pipe (`\|`) is cell content, not a column break.
+    return len(re.split(r"(?<!\\)\|", line.removeprefix("|").removesuffix("|")))
 
 
 def _heads_table(text: str, line_lo: int, line_hi: int) -> bool:

@@ -130,6 +130,11 @@ def test_a_rule_below_a_table_does_not_make_its_last_row_a_header():
     assert evidence_text(text, find_spans(text, "Alice")) == "| Name | Role | … | Alice | CEO |"
 
 
+def test_an_escaped_pipe_is_not_a_column_break():
+    text = "Name | Role\n--- | ---\nAlice | CEO\nCity\\|Region | Pop\n--- | ---\nParis | 2M\n"
+    assert evidence_text(text, find_spans(text, "City")) == "City\\|Region | Pop"
+
+
 def test_a_pipe_line_without_separator_is_not_a_table():
     text = "| just a line | with pipes |\n| another | line |\n"
     assert evidence_text(text, find_spans(text, "another")) == "| another | line |"
