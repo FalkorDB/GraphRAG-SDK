@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import inspect
@@ -53,6 +54,7 @@ from graphrag_sdk.core.models import (
     Ontology,
     RagResult,
     RetrieverResult,
+    TextChunks,
     UpdateResult,
     ensure_no_pending_marker,
     reject_reserved_labels,
@@ -269,6 +271,30 @@ def _strip_and_load_json(text: str) -> Any:
     a parser-corrupted chunk would be permanently skipped on every rerun.
     """
     return json.loads(_strip_markdown_fences(text))
+
+
+def _backfill_field(payload: Any, key: str, expected: type) -> Any:
+    """Return ``payload[key]`` for a backfill response.
+
+    ``payload.get(key, [])`` only covers a missing key: a model that answers
+    ``{"entities": null}`` hands ``None`` to the merge, which then fails with
+    a bare ``TypeError``. A missing key, or a response that is not a JSON
+    object, still reads as the empty default. A key that is present but not
+    of ``expected`` type (null, a number, a string) raises ``ValueError`` so
+    the :py:class:`BackfillExecutor` lands the chunk in ``failed_chunks`` and
+    leaves it unmarked for a retry, instead of failing later inside the merge.
+    """
+    if not isinstance(payload, dict):
+        return expected()
+    if key not in payload:
+        return expected()
+    value = payload[key]
+    if not isinstance(value, expected):
+        raise ValueError(
+            f"backfill response field {key!r} is {type(value).__name__}, "
+            f"expected {expected.__name__}"
+        )
+    return value
 
 
 _QUESTION_REWRITE_PROMPT = (
@@ -587,7 +613,10 @@ class GraphRAG:
         current = asyncio.current_task()
         if current is not None and self._ontology_init_task is current:
             return
-        async with self._ontology_lock():
+        async with (
+            self._write_lock_to_declare(self.ontology.relationship_tables),
+            self._ontology_lock(),
+        ):
             if self._ontology_initialized:
                 return
             self._ontology_init_task = current
@@ -608,6 +637,21 @@ class GraphRAG:
             self._ontology_write_lock = asyncio.Lock()
             self._ontology_write_loop = loop
         return self._ontology_write_lock
+
+    def _write_lock_to_declare(
+        self, relationship_tables: list[RelationshipMapping]
+    ) -> contextlib.AbstractAsyncContextManager[None]:
+        """The write lock, held alone, for registering relationship tables.
+
+        Declaring a relationship table can replace a proposed node table, which
+        deletes its Document under the ontology lock, and a delete holds the
+        write lock alone. An update holds the write lock and then takes the
+        ontology lock, so the write lock is taken first here too: the other
+        order deadlocked the two.
+        """
+        if relationship_tables:
+            return self._write_lock().exclusive()
+        return contextlib.nullcontext()
 
     async def _initialize_ontology(self) -> None:
         """The body of :meth:`_ensure_ontology_initialized`; the caller holds the lock."""
@@ -764,7 +808,10 @@ class GraphRAG:
         concurrent call waits and then registers its own ontology.
         """
         current = asyncio.current_task()
-        async with self._ontology_lock():
+        async with (
+            self._write_lock_to_declare(ontology.relationship_tables),
+            self._ontology_lock(),
+        ):
             previous, previous_working = self.ontology, self._global_ontology
             self.ontology = ontology
             self._ontology_initialized = False
@@ -1690,7 +1737,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> dict[str, Any]:
             payload = _strip_and_load_json(text)
-            return payload.get("results", {}) if isinstance(payload, dict) else {}
+            return _backfill_field(payload, "results", dict)
 
         async def _merge(parsed: dict[str, Any], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = dropped = 0
@@ -1837,7 +1884,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("entities", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "entities", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -2030,7 +2077,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("links", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "links", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -2620,7 +2667,10 @@ class GraphRAG:
         Registration reads the stored ontology, decides against it and writes;
         two of them interleaved decide against a state the other is changing.
         """
-        async with self._ontology_lock():
+        async with (
+            self._write_lock_to_declare(incoming.relationship_tables),
+            self._ontology_lock(),
+        ):
             return await self._register_structured_ontology_locked(incoming)
 
     async def _register_structured_ontology_locked(self, incoming: Ontology) -> Ontology:
@@ -3740,6 +3790,7 @@ class GraphRAG:
                         # Deleted while this waited for the lock: write it afresh.
                         if_missing="ingest",
                         require_complete_extraction=False,
+                        allow_empty=False,
                     )
             if moved:
                 return await self._ingest_single(
@@ -4547,6 +4598,14 @@ class GraphRAG:
         the document is promoted without one, so the next ``ingest()`` or
         ``update()`` re-runs and repairs it instead of skipping.
 
+        If extraction itself came back incomplete (a chunk's entity or
+        relationship step failed, or a model response had a malformed
+        ``entities`` / ``relationships`` field), ``update()`` raises
+        ``ExtractionError`` before anything but the pending Document and Chunk
+        nodes is written: the pending copy is dropped and the live document
+        keeps its chunks and relationship facts, so the same text can be
+        updated again.
+
         State-machine cutover (crash-safe). Columns:
         ``pend`` = pending Document exists;
         ``r2c`` = ``ready_to_commit`` marker on the pending;
@@ -4619,7 +4678,10 @@ class GraphRAG:
                 chunk whose mention edges an earlier SDK version wrote:
                 those never recorded what the chunk said, so it is
                 extracted again, as is text that more than one stored
-                chunk of this document holds. Cache effectiveness is
+                chunk of this document holds. When the stored document
+                has no content hash (its last ingest or update was
+                incomplete, or it predates SDK 1.1), nothing is reused
+                and every chunk is extracted again. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
                 (``cached_chunks`` / ``extracted_chunks``). Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
@@ -4665,8 +4727,10 @@ class GraphRAG:
         Raises:
             ValueError: Invalid argument combination, the resolved id
                 refers to text-mode without an explicit ``document_id``, or
-                the new content produced no chunks (the document is left
-                unchanged; use :meth:`delete_document` to remove it).
+                non-empty new content produced no chunks (the document is
+                left unchanged; use :meth:`delete_document` to remove it).
+                Empty or whitespace-only content replaces the document with
+                an empty one.
             DocumentNotFoundError: Id unknown and ``if_missing="error"``.
             ExtractionError: A chunk failed extraction (entities or
                 relations) or was skipped. The previous version stays live.
@@ -4729,6 +4793,7 @@ class GraphRAG:
         ctx: Context | None = None,
         loaded_document: DocumentOutput | None = None,
         require_complete_extraction: bool = True,
+        allow_empty: bool = True,
     ) -> UpdateResult:
         """:meth:`update`, optionally given the document already loaded.
 
@@ -4738,6 +4803,8 @@ class GraphRAG:
         ``require_complete_extraction=False`` keeps ingest's contract for that
         route: a chunk that fails extraction is left out and the document is
         stored without a hash, so the next ingest repairs it.
+        ``allow_empty=False`` refuses empty text instead of replacing the
+        document with an empty one, so an ingest cannot wipe it by accident.
         """
         preloaded_document = loaded_document
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
@@ -5031,6 +5098,9 @@ class GraphRAG:
                 inner=active_extractor,
                 graph_store=self._graph_store,
                 document_id=resolved_id,
+                # No stored hash means the last run of this document was
+                # incomplete; re-extract every chunk instead of reusing it.
+                reuse_stored_chunks=bool(existing.content_hash),
             )
             active_extractor = cache_wrapper
 
@@ -5054,8 +5124,25 @@ class GraphRAG:
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
+            if (
+                allow_empty
+                and not pipeline_result.chunks_indexed
+                and not loaded_text.lstrip("\ufeff").strip()
+            ):
+                # Empty text (an empty file) chunks to nothing and writes no
+                # Document, so write the pending one: the cutover then
+                # replaces the old content with an empty document. Non-empty
+                # text with no chunks (a chunker that dropped every passage)
+                # still fails the commit and keeps the old content.
+                await pipeline._build_lexical_graph(
+                    pipeline_result.document_info, TextChunks(), ctx
+                )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
+            # An incomplete extraction lands here too: the pipeline raises it
+            # right after extraction, before any entity or relationship is
+            # written, so dropping the pending Document and Chunk nodes leaves
+            # the graph as it was and the live document intact.
             # cleanup_pending_documents only removes pendings WITHOUT the
             # commit marker, so this is safe even under racing retries.
             try:
@@ -5067,9 +5154,9 @@ class GraphRAG:
         if not pipeline_result.chunks_indexed and (
             await self._graph_store.get_document_record(pending_id) is None
         ):
-            # The chunker found nothing to write (empty or whitespace-only
-            # content), so there is no pending Document to commit. The
-            # live version is untouched.
+            # Nothing was written (a chunker that dropped every passage, or
+            # empty text handed over by ingest()), so there is no pending
+            # Document to commit. The live version is untouched.
             raise ValueError(
                 f"update: the new content of '{resolved_id}' produced no chunks, "
                 "so the document was left unchanged. Use delete_document() to "

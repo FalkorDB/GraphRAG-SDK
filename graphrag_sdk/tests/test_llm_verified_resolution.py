@@ -136,6 +136,11 @@ class TestLLMVerifiedResolutionInit:
         with pytest.raises(ValueError):
             LLMVerifiedResolution(hard_threshold=0.85, soft_threshold=0.85)
 
+    @pytest.mark.parametrize("bad", [0, -1, False])
+    def test_rejects_max_llm_concurrency_below_one(self, bad):
+        with pytest.raises(ValueError, match="max_llm_concurrency must be >= 1"):
+            LLMVerifiedResolution(max_llm_concurrency=bad)
+
     def test_valid_defaults_accepted(self):
         r = LLMVerifiedResolution()
         assert r.hard_threshold == 0.95

@@ -10,9 +10,10 @@
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 #: Longest text cut for one mention, in characters.
 MAX_EVIDENCE_CHARS = 400
@@ -43,6 +44,12 @@ def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
             lo += 1
     while lo < start and text[lo].isspace():
         lo += 1
+    if lo < start:
+        line_lo, line_hi = _line_at(text, lo)
+        if lo == line_lo and _TABLE_SEPARATOR.match(text[line_lo:line_hi]):
+            # A table's separator line ("--- | ---") is markup, not a row, so
+            # the window starts at the row under it and the header above it.
+            lo = min(start, line_hi + 1)
     hi = hi_limit
     m = _END.search(text, end, hi_limit)
     if m:
@@ -50,6 +57,11 @@ def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
     elif hi < len(text):
         while hi > end and not text[hi - 1].isspace():
             hi -= 1
+    line_lo, line_hi = _line_at(text, start)
+    if _in_table(text, line_lo, line_hi):
+        # A table row is cut at its line, whatever its pipes and the rows or
+        # separator around it.
+        lo, hi = max(lo, line_lo), min(hi, line_hi)
     return lo, max(hi, end)
 
 
@@ -62,25 +74,71 @@ def _line_at(text: str, pos: int) -> tuple[int, int]:
     return lo, len(text) if hi < 0 else hi
 
 
+# A heading or a list item ends a table, even with a pipe in it.
+_NOT_A_ROW = re.compile(r"^\s*(?:#|[-*+•]\s|\d+[.)]\s)")
+
+
+def _is_table_row(line: str) -> bool:
+    """Whether a line can be a Markdown table row. The leading pipe is
+    optional, so ``Name | Role`` heads a table just as ``| Name | Role |``
+    does."""
+    return "|" in line and not _NOT_A_ROW.match(line)
+
+
+def _cells(line: str) -> int:
+    line = line.strip()
+    # An escaped pipe (`\|`) is cell content, not a column break.
+    return len(re.split(r"(?<!\\)\|", line.removeprefix("|").removesuffix("|")))
+
+
+def _heads_table(text: str, line_lo: int, line_hi: int) -> bool:
+    """Whether the line ``text[line_lo:line_hi]`` has a separator right below it
+    with its own number of cells. A pipe-free rule ("---") below a table ends
+    it; it does not make the table's last row a header."""
+    if line_hi >= len(text):
+        return False
+    next_lo, next_hi = _line_at(text, line_hi + 1)
+    sep = text[next_lo:next_hi]
+    if "|" not in sep or not _TABLE_SEPARATOR.match(sep):
+        return False
+    return _cells(sep) == _cells(text[line_lo:line_hi])
+
+
 def _table_header(text: str, pos: int) -> tuple[int, int] | None:
     """The header line of the markdown table whose row holds ``pos``, when
     ``pos`` is on a table row below the header. A row alone ("| AOI | 5 of 24 |
     pass |") does not say what its cells are; its header does."""
     lo, hi = _line_at(text, pos)
-    if not text[lo:hi].lstrip().startswith("|"):
+    if not _is_table_row(text[lo:hi]) or _TABLE_SEPARATOR.match(text[lo:hi]):
         return None
-    lines: list[tuple[int, int]] = []
+    if _heads_table(text, lo, hi):
+        # A line right above a separator is a header itself, even with a
+        # table above it.
+        return None
+    # Up the rows to the nearest separator ("|---|---|"); the line right above
+    # it is the header. A line that is not a row (a blank line, a heading, a
+    # list item) ends the table first.
     while lo > 0:
         prev_lo, prev_hi = _line_at(text, lo - 1)
-        if not text[prev_lo:prev_hi].lstrip().startswith("|"):
-            break
-        lines.append((prev_lo, prev_hi))
+        if not _is_table_row(text[prev_lo:prev_hi]):
+            return None
+        if _TABLE_SEPARATOR.match(text[prev_lo:prev_hi]):
+            if prev_lo == 0:
+                return None
+            head_lo, head_hi = _line_at(text, prev_lo - 1)
+            if _is_table_row(text[head_lo:head_hi]) and _heads_table(text, head_lo, head_hi):
+                return head_lo, head_hi
+            return None
         lo = prev_lo
-    # The table's first line is its header when the line under it is the
-    # separator ("|---|---|"); the row itself is not its own header.
-    if len(lines) >= 2 and _TABLE_SEPARATOR.match(text[lines[-2][0] : lines[-2][1]]):
-        return lines[-1]
     return None
+
+
+def _in_table(text: str, line_lo: int, line_hi: int) -> bool:
+    """Whether the line ``text[line_lo:line_hi]`` is a row or the header of a
+    markdown table."""
+    if _table_header(text, line_lo) is not None:
+        return True
+    return _is_table_row(text[line_lo:line_hi]) and _heads_table(text, line_lo, line_hi)
 
 
 def _with_table_headers(text: str, windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -185,6 +243,24 @@ def is_whole_word(text: str, start: int, end: int) -> bool:
     return not (end < len(text) and _one_word(text[end], text[end - 1]))
 
 
+def _folded_spans(text: str, name: str) -> Iterator[tuple[int, int]]:
+    """Every (possibly overlapping) occurrence of ``name`` in ``text`` when both
+    are case folded, as spans of the original ``text``."""
+    needle = name.casefold()
+    # Folding can change a length ("ß" -> "ss"), so an index into the folded
+    # text is mapped back through the folded offset where each character ends.
+    # A match that starts or ends inside one character's folding is no match.
+    ends = list(itertools.accumulate(len(c.casefold()) for c in text))
+    folded = "".join(c.casefold() for c in text)
+    at = {0: 0} | {end: i + 1 for i, end in enumerate(ends)}
+    pos = folded.find(needle)
+    while pos != -1:
+        start, end = at.get(pos), at.get(pos + len(needle))
+        if start is not None and end is not None:
+            yield start, end
+        pos = folded.find(needle, pos + 1)
+
+
 def find_spans(text: str, name: str) -> list[tuple[int, int]]:
     """Every occurrence of ``name`` in ``text`` as a whole word
     (:func:`is_whole_word`), whatever its case, none overlapping another.
@@ -198,12 +274,7 @@ def find_spans(text: str, name: str) -> list[tuple[int, int]]:
     name = name.strip()
     if not name:
         return []
-    folded = name.casefold()
-    found = [
-        m.span(1)
-        for m in re.finditer(f"(?=({re.escape(name)}))", text, re.IGNORECASE)
-        if text[m.start(1) : m.end(1)].casefold() == folded and is_whole_word(text, *m.span(1))
-    ]
+    found = [(s, e) for s, e in _folded_spans(text, name) if is_whole_word(text, s, e)]
     if any(c.isupper() for c in name):
         cased = [(s, e) for s, e in found if not text[s:e].islower()]
         found = cased if cased or name.isupper() else found

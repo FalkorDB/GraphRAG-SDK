@@ -36,6 +36,10 @@ _REJECTION_RE = re.compile(
     r"unsupported|not supported|does not support|doesn't support|don't support",
     re.IGNORECASE,
 )
+# Anthropic's 400 for newer Claude models ("`temperature` is deprecated for
+# this model."). Only counts when "is deprecated" follows the name itself, so a
+# deprecated model, or another parameter in the same message, is not read as one.
+_TEMPERATURE_DEPRECATED_RE = re.compile(r"(?<!\w)temperature\W{0,2}\s+is deprecated", re.IGNORECASE)
 # Whole names only: ``max_completion_tokens`` must not read as ``max_tokens``.
 _PARAM_RES = {
     "temperature": re.compile(r"(?<!\w)temperature(?!\w)"),
@@ -58,13 +62,13 @@ def rejected_params(exc: BaseException) -> set[str]:
     Only a 400 answer counts (LiteLLM's ``UnsupportedParamsError`` and the
     ``BadRequestError`` of LiteLLM and the OpenAI SDK all carry
     ``status_code == 400``), and only when its message says a parameter is
-    not supported.
+    not supported, or that ``temperature`` is deprecated.
     """
     if getattr(exc, "status_code", None) != 400:
         return set()
     text = str(exc)
     if not _REJECTION_RE.search(text):
-        return set()
+        return {"temperature"} if _TEMPERATURE_DEPRECATED_RE.search(text) else set()
     return {name for name, pattern in _PARAM_RES.items() if pattern.search(text)}
 
 
@@ -110,20 +114,23 @@ class SamplingParams:
         instance defaults *temperature* and *max_tokens*: a caller's
         ``max_tokens`` (renamed when the model wants ``max_completion_tokens``)
         replaces the default, ``max_tokens=None`` from the caller means no
-        cap, and the default never overwrites a caller's
-        ``max_completion_tokens``. A dropped temperature is dropped whoever
-        set it.
+        cap, and a caller's ``max_completion_tokens`` is never sent beside the
+        default. A dropped temperature is dropped whoever set it.
         """
         if self.omits_temperature(_effort_of(kw)):
             kw.pop("temperature", None)
         else:
             kw.setdefault("temperature", temperature)
         key = "max_completion_tokens" if self.use_max_completion_tokens else "max_tokens"
+        other = "max_tokens" if key == "max_completion_tokens" else "max_completion_tokens"
         if "max_tokens" in kw:
             cap = kw.pop("max_tokens")
             if cap is not None:
                 kw[key] = cap
-        elif max_tokens is not None:
+        elif max_tokens is not None and other not in kw:
+            # The caller capped the request in the other spelling: a default
+            # in this one would go out beside it, and two caps leave the
+            # provider to pick one.
             kw.setdefault(key, max_tokens)
 
     def adapt(self, exc: BaseException, sent: dict[str, Any]) -> bool:

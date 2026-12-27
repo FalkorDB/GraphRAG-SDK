@@ -379,6 +379,82 @@ class TestIncrementalUpdateInvariants:
         )
         assert await _entity_count(rag, "Other") == 1
 
+    @pytest.mark.parametrize("content", [b"", b"\xef\xbb\xbf"], ids=["empty", "bom_only"])
+    async def test_update_to_empty_file_clears_document(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, content
+    ):
+        """A file that is empty once decoded (0 bytes, or only a BOM) chunks
+        to nothing. update() to it used to fail at the commit point, because
+        no pending Document was written, and kept the old content."""
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        resolver = ExactMatchResolution()
+        llm = scripted_llm([("Carol", "Person", "Original entity")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        path = tmp_path / "notes.txt"
+        path.write_text("Carol is here.", encoding="utf-8")
+        await rag.ingest(str(path), document_id="doc-A", resolver=resolver)
+        assert await _entity_count(rag, "Carol") == 1
+
+        path.write_bytes(content)
+        result = await rag.update(str(path), document_id="doc-A", resolver=resolver)
+
+        assert result.chunks_indexed == 0
+        assert result.chunks_deleted == 1
+        assert await _entity_count(rag, "Carol") == 0
+        rows = await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'doc-A'}) "
+            "OPTIONAL MATCH (d)-[:PART_OF]->(c:Chunk) "
+            "RETURN d.content_hash IS NOT NULL, count(c)"
+        )
+        assert rows.result_set == [[True, 0]]
+        pending = await rag._graph_store.query_raw(
+            "MATCH (d:Document) WHERE d.id CONTAINS '__pending__' RETURN count(d)"
+        )
+        assert pending.result_set == [[0]]
+        # The recorded hash is the empty text's: the same file is now a no-op.
+        assert (await rag.update(str(path), document_id="doc-A", resolver=resolver)).no_op
+
+    async def test_update_with_no_chunks_from_nonempty_text_keeps_document(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path
+    ):
+        """Non-empty text that a chunker turns into no chunks is not an empty
+        document: update() must fail and keep the old content, without
+        recording the new hash."""
+        from graphrag_sdk.ingestion.chunking_strategies.callable_chunking import (
+            CallableChunking,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        resolver = ExactMatchResolution()
+        llm = scripted_llm([("Carol", "Person", "Original entity")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        path = tmp_path / "notes.txt"
+        path.write_text("Carol is here.", encoding="utf-8")
+        await rag.ingest(str(path), document_id="doc-A", resolver=resolver)
+        old_hash = (
+            await rag._graph_store.query_raw(
+                "MATCH (d:Document {id: 'doc-A'}) RETURN d.content_hash"
+            )
+        ).result_set
+
+        path.write_text("Carol has left.", encoding="utf-8")
+        drop_all = CallableChunking(lambda text: [])
+        with pytest.raises(ValueError, match="produced no chunks"):
+            await rag.update(str(path), document_id="doc-A", chunker=drop_all, resolver=resolver)
+
+        assert await _entity_count(rag, "Carol") == 1
+        rows = await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'doc-A'}) "
+            "OPTIONAL MATCH (d)-[:PART_OF]->(c:Chunk) "
+            "RETURN d.content_hash, count(c)"
+        )
+        assert rows.result_set == [[old_hash[0][0], 1]]
+
     async def test_concurrent_updates_preserve_shared_entity(
         self, real_falkordb_rag_factory, scripted_llm, resolver
     ):
@@ -1950,12 +2026,15 @@ class TestIngestOfChangedDocument:
 
         with pytest.raises(ValueError, match="produced no chunks"):
             await rag.ingest(text=empty, document_id="memo")
-        with pytest.raises(ValueError, match="produced no chunks"):
-            await rag.update(text=empty, document_id="memo")
 
         assert await _document_chunk_texts(rag, "memo") == [v1]
         record = await rag._graph_store.get_document_record("memo")
         assert record.content_hash == content_hash(v1)
+
+        # An explicit update() to empty text is a deliberate replacement.
+        result = await rag.update(text=empty, document_id="memo")
+        assert result.chunks_indexed == 0
+        assert await _document_chunk_texts(rag, "memo") == []
 
 
 @pytest.mark.asyncio

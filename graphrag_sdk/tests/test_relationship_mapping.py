@@ -629,6 +629,56 @@ async def test_a_relationship_declaration_replaces_a_proposed_node_table_on_real
 
 
 @pytest.mark.integration
+async def test_replacing_a_proposal_beside_a_table_update_does_not_deadlock_on_real_falkordb(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    """set_ontology() replacing a proposed node table deletes its Document while
+    holding the ontology lock; an update() beside it holds the write lock and
+    waits for the ontology lock. Each used to wait for the other forever."""
+    import asyncio
+
+    entities = [Entity(label="Unit"), Entity(label="Batch")]
+    rag = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=None,
+        ontology=Ontology(entities=entities, tables=_unit_and_batch_tables()),
+    )
+    unit = tmp_path / "unit.csv"
+    unit.write_text("unit_id\nU-1\nU-2\n", encoding="utf-8")
+    await rag.ingest(str(unit))
+    path = write_csv(tmp_path, ["U-1,B-1,CONSUMED_BATCH,2026-09-20"])
+    await rag.ingest(str(path))  # undeclared: stored as a proposal
+    unit.write_text("unit_id\nU-1\nU-2\nU-3\n", encoding="utf-8")
+
+    retire = rag._retire_superseded_proposals
+    retiring = asyncio.Event()
+
+    async def retire_once_the_update_waits(incoming, existing):
+        retiring.set()
+        await asyncio.sleep(0.2)  # the update takes the write lock meanwhile
+        return await retire(incoming, existing)
+
+    rag._retire_superseded_proposals = retire_once_the_update_waits
+    declared = Ontology(
+        entities=entities,
+        tables=_unit_and_batch_tables(),
+        relationship_tables=[consumed_mapping()],
+    )
+
+    async def update_once_retiring():
+        await retiring.wait()
+        return await rag.update(str(unit))
+
+    await asyncio.wait_for(
+        asyncio.gather(rag.set_ontology(declared), update_once_retiring()), timeout=20
+    )
+    stored = await rag._ontology_store.load()
+    assert [m.source for m in stored.relationship_tables] == ["consumed_batch.csv"]
+    units = await rag._graph_store.query_raw("MATCH (u:Unit) RETURN count(u)")
+    assert units.result_set == [[3]]
+
+
+@pytest.mark.integration
 async def test_a_proposal_whose_key_an_edge_table_uses_is_not_replaced_on_real_falkordb(
     real_falkordb_rag_factory, llm, tmp_path
 ):
