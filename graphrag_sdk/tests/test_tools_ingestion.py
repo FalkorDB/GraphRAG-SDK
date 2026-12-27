@@ -6,6 +6,7 @@ against a real FalkorDB in test_tools_integration.py."""
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import os
 import time
@@ -376,6 +377,16 @@ class TestRulePlanner:
             ("*.md", "notes/a.md", True),
             ("*.MD", "Notes/A.md", True),
             ("**/*.md", "a.md", True),
+            # "**/" stands for no folder too, not only for some folder.
+            ("docs/**/*.md", "docs/a.md", True),
+            ("docs/**/*.md", "docs/x/a.md", True),
+            ("sub/**/x.md", "sub/x.md", True),
+            ("sub/**/x.md", "sub/a/x.md", True),
+            ("a/**/**/b.md", "a/b.md", True),
+            ("docs/**/*.md", "other/a.md", False),
+            # An unclosed "[" is a literal and does not hide a later "**/".
+            ("docs/[abc/**/*.md", "docs/[abc/a.md", True),
+            ("docs/[abc/**/*.md", "docs/[abc/s/a.md", True),
             ("notes/*", "notes/deep/a.md", True),
             ("notes/*", "other/a.md", False),
             ("*.pdf", "a.md", False),
@@ -385,6 +396,48 @@ class TestRulePlanner:
     )
     def test_match_path(self, pattern, path, expected):
         assert match_path(pattern, path) is expected
+
+    def test_every_double_star_dropped_is_always_tried(self):
+        """The no-folder form survives a pattern with many ``**/`` segments."""
+        pattern = "a/" + "".join(f"**/{name}/" for name in "bcdefgh") + "**/i.md"
+        assert match_path(pattern, "a/" + "/".join("bcdefgh") + "/i.md")
+
+    @pytest.mark.parametrize("names", ["bcdefg", "bcdefgh"])
+    def test_each_double_star_matches_no_folder_or_one(self, names):
+        """Every mix of empty and non-empty ``**/`` matches, at 7 and 8 segments."""
+        pattern = "a/" + "".join(f"**/{name}/" for name in names) + "**/z.md"
+        for mask in itertools.product((False, True), repeat=len(names) + 1):
+            extra = ["q/" if add else "" for add in mask]
+            path = "a/" + "".join(e + n + "/" for e, n in zip(extra, names)) + extra[-1] + "z.md"
+            assert match_path(pattern, path), path
+
+    @pytest.mark.parametrize(
+        "pattern",
+        [
+            "/".join(["**"] * 40) + "/" + "*a" * 10 + ".md",
+            "**/a/" * 40 + "z.md",
+            "**/*a*/" * 40 + "q",
+        ],
+    )
+    def test_many_double_stars_match_fast(self, pattern):
+        start = time.perf_counter()
+        for _ in range(200):
+            assert match_path(pattern, "a/" * 60 + "b" * 30 + ".md") is False
+        assert time.perf_counter() - start < 2
+
+    def test_file_name_fallback_is_prepared_once_per_pattern(self):
+        from graphrag_sdk.ingestion import ingestion_planner
+
+        ingestion_planner._compile_name_glob.cache_clear()
+        for path in ("docs/a.pdf", "docs/b.pdf", "docs/c.pdf"):
+            assert match_path("**/*.md", path) is False
+        info = ingestion_planner._compile_name_glob.cache_info()
+        assert (info.misses, info.hits) == (1, 2)
+
+    def test_double_star_inside_a_bracket_is_not_a_segment(self):
+        """``[!/**/]`` is a character class: dropping its ``**/`` would widen it."""
+        assert match_path("docs/[!/**/]a.md", "docs/*a.md") is False
+        assert match_path("docs/[!/**/]a.md", "docs/xa.md") is True
 
     def test_plan_rule_from_dict(self):
         rule = PlanRule.from_dict({"match": "*.md", "chunker": "structural", "reason": "headings"})
