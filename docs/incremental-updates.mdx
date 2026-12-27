@@ -314,7 +314,7 @@ Raising `update_concurrency` above 1 is unsafe in general because the orphan-cle
 
 So an update doing orphan cleanup will always see at least one incident edge. Raising the default to ≥2 is **only safe** if you can independently guarantee that no two parallel updates can share an entity in their candidate snapshots. The integration test `test_concurrent_updates_preserve_shared_entity` is the tripwire for this invariant — break it before bumping the value.
 
-Concurrent updates to the **same** `document_id` are not supported: serialize them yourself.
+On one `GraphRAG`, `ingest()` and `update()` calls for the same `document_id` run one after another. Across processes or `GraphRAG` instances they are not coordinated: serialize them yourself.
 
 ---
 

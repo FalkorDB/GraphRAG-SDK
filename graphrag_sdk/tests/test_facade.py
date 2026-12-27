@@ -1691,6 +1691,56 @@ class TestDocumentLock:
         assert order[3:] == ["a out", "b in", "b out"]
         assert graphrag._document_locks == {}
 
+    async def test_the_task_holding_it_does_not_wait_for_itself(self, graphrag):
+        """ingest() hands off to update(), which takes the same lock."""
+        import asyncio
+
+        order: list[str] = []
+        go = asyncio.Event()
+
+        async def other() -> None:
+            await go.wait()
+            async with graphrag._document_lock("d"):
+                order.append("other")
+
+        waiting = asyncio.create_task(other())  # started outside the hold
+        async with graphrag._document_lock("d"):
+            go.set()
+            await asyncio.sleep(0)
+            async with graphrag._document_lock("d"):
+                order.append("nested")
+            await asyncio.sleep(0.01)
+            assert order == ["nested"]  # another task still waits
+        await asyncio.wait_for(waiting, timeout=1)
+        assert order == ["nested", "other"]
+        assert graphrag._document_locks == {}
+
+    async def test_an_update_waits_for_an_ingest_of_its_document(self, graphrag):
+        import asyncio
+
+        ran: list[str] = []
+
+        async def update_document(resolved_id, **kw):
+            ran.append(resolved_id)
+
+        graphrag._validate_graph_config = AsyncMock()
+        graphrag._update_document = update_document
+        release = asyncio.Event()
+
+        async def ingest() -> None:
+            async with graphrag._document_lock("d"):
+                await release.wait()
+
+        held = asyncio.create_task(ingest())
+        await asyncio.sleep(0)
+        update = asyncio.create_task(graphrag.update(text="t", document_id="d"))
+        other = asyncio.create_task(graphrag.update(text="t", document_id="e"))
+        await asyncio.sleep(0.01)
+        assert ran == ["e"]
+        release.set()
+        await asyncio.gather(held, update, other)
+        assert ran == ["e", "d"]
+
     async def test_a_failed_ingest_lets_the_next_one_in(self, graphrag):
         import asyncio
 

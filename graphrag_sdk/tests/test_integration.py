@@ -654,6 +654,43 @@ class TestIncrementalUpdateInvariants:
         assert record is not None and record.content_hash
         assert await _entity_count(rag, "Zedrick") == 1
 
+    async def test_an_update_of_a_document_waits_for_its_ingest(
+        self, real_falkordb_rag_factory
+    ):
+        """update() of a document while it is still being ingested, so it
+        has no content_hash yet. The update must wait and then replace the
+        finished ingest, not cut over beneath it."""
+        import asyncio
+
+        from graphrag_sdk.ingestion.pipeline import content_hash
+
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
+        strategies = {"extractor": extractor, "resolver": resolver}
+        held, updated = asyncio.Event(), asyncio.Event()
+        _hold_after_writing(rag, "Zedrick", updated, held)
+
+        ingest = asyncio.create_task(
+            rag.ingest(text="Zedrick met Marlowe.", document_id="doc", **strategies)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+
+        async def update():
+            try:
+                return await rag.update(
+                    text="Quillon stayed home.", document_id="doc", **strategies
+                )
+            finally:
+                updated.set()
+
+        ingested, result = await asyncio.gather(ingest, update())
+
+        assert not ingested.metadata.get("incomplete_writes"), ingested.metadata
+        assert result.replaced_existing
+        record = await rag._graph_store.get_document_record("doc")
+        assert record is not None and record.content_hash == content_hash("Quillon stayed home.")
+        assert await _entity_count(rag, "Zedrick") == 0, "the ingest's text outlived the update"
+        assert await _entity_count(rag, "Quillon") == 1
+
     async def test_batch_recovery_waits_for_siblings_before_orphan_cleanup(
         self, real_falkordb_rag_factory, tmp_path
     ):

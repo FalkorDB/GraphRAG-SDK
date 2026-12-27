@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import functools
 import hashlib
@@ -281,6 +282,15 @@ _QUESTION_REWRITE_PROMPT = (
     "or explanation.\n\n"
     "Conversation:\n{history}\n\n"
     "Last question: {question}\n\nRewritten question:"
+)
+
+
+# (GraphRAG id, document id) pairs whose document lock this task already holds,
+# so an operation holding one (ingest() handing off to update(), update()
+# falling through to ingest()) does not wait for itself. A task it starts
+# meanwhile inherits them, as part of that operation. See _document_lock.
+_DOCUMENTS_HELD: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvars.ContextVar(
+    "graphrag_documents_held", default=frozenset()
 )
 
 
@@ -619,15 +629,23 @@ class GraphRAG:
 
     @contextlib.asynccontextmanager
     async def _document_lock(self, document_id: str) -> AsyncIterator[None]:
-        """Held by an ingest of ``document_id``, so a second one waits for it.
+        """Held by an ``ingest()`` or ``update()`` of ``document_id``, so a
+        second one waits for it.
 
         A Document's ``content_hash`` is written last, so one still being
         ingested looks like one an earlier run left incomplete, which
-        ``ingest()`` replaces through ``update()``: a second ingest of the same
-        id would replace the first mid-write. Ingests of different ids do not
-        wait for each other. Within this process only; bound to the running
-        loop, like :meth:`_writers_lock`.
+        ``ingest()`` and ``update()`` replace: a second call for the same id
+        would replace the first mid-write. Calls for different ids do not
+        wait for each other, and a call made while this task holds the lock
+        (``ingest()`` handing off to ``update()``) does not wait for itself.
+        Within this process only; bound to the running loop, like
+        :meth:`_writers_lock`.
         """
+        key = (id(self), document_id)
+        held = _DOCUMENTS_HELD.get()
+        if key in held:
+            yield
+            return
         loop = asyncio.get_running_loop()
         if self._document_locks_loop is not loop:
             self._document_locks = {}
@@ -639,7 +657,11 @@ class GraphRAG:
         entry[1] += 1
         try:
             async with entry[0]:
-                yield
+                token = _DOCUMENTS_HELD.set(held | {key})
+                try:
+                    yield
+                finally:
+                    _DOCUMENTS_HELD.reset(token)
         finally:
             entry[1] -= 1
             if entry[1] == 0 and locks.get(document_id) is entry:
@@ -4763,7 +4785,45 @@ class GraphRAG:
             document_id = self._table_document_id(mapping)
         resolved_id = self._resolve_document_id(source, text, document_id)
         self._check_no_pending_marker(resolved_id)
+        # An ingest() or update() of this id waits for this one (see
+        # _document_lock).
+        async with self._document_lock(resolved_id):
+            return await self._update_document(
+                resolved_id,
+                source=source,
+                text=text,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                cache_unchanged_chunks=cache_unchanged_chunks,
+                if_missing=if_missing,
+                force=force,
+                record_loader=record_loader,
+                strict_mapping=strict_mapping,
+                mapping=mapping,
+                ctx=ctx,
+            )
 
+    async def _update_document(
+        self,
+        resolved_id: str,
+        *,
+        source: str | None,
+        text: str | None,
+        loader: LoaderStrategy | None,
+        chunker: ChunkingStrategy | None,
+        extractor: ExtractionStrategy | None,
+        resolver: ResolutionStrategy | None,
+        cache_unchanged_chunks: bool,
+        if_missing: Literal["error", "ingest"],
+        force: bool,
+        record_loader: RecordLoaderStrategy | None,
+        strict_mapping: bool,
+        mapping: TableMapping | None,
+        ctx: Context,
+    ) -> UpdateResult:
+        """:meth:`update` for a resolved id, holding its document lock."""
         # ── Phase 0: pre-cleanup — handle leftover from a prior crash
         # of update(), delete_document(), or post-cutover cleanup. ──
         await self._phase0_recover_prior_operations(resolved_id, ctx)
