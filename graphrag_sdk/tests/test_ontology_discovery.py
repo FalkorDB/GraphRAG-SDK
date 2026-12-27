@@ -1808,7 +1808,8 @@ class TestDiscoverGrounded:
                 with lock:
                     in_flight += 1
                     peak = max(peak, in_flight)
-                release.wait(timeout=5)
+                    (second_started if first_started.is_set() else first_started).set()
+                release.wait(timeout=10)
                 with lock:
                     in_flight -= 1
                 return Entity(label=type_name, properties=[])
@@ -1816,6 +1817,8 @@ class TestDiscoverGrounded:
             def relations_among(self, names):
                 return []
 
+        first_started = threading.Event()
+        second_started = threading.Event()
         src = tmp_path / "doc.txt"
         src.write_text("Alice works at Acme")
         task = asyncio.create_task(
@@ -1830,15 +1833,16 @@ class TestDiscoverGrounded:
             )
         )
 
-        # The first lookup is held; a second one starting now means the cap is
-        # not applied to the lookup.
-        await asyncio.sleep(0.2)
-        with lock:
-            started = in_flight
-        assert started == 1, f"{started} catalog lookups ran at once with concurrency=1"
-
-        release.set()
-        await asyncio.wait_for(task, timeout=10)
+        try:
+            # Wait for the first lookup to start, however slow the runner is.
+            assert await asyncio.to_thread(first_started.wait, 30), "no catalog lookup started"
+            # The first lookup is held; a second one starting while it is held
+            # means the cap is not applied to the lookup.
+            overlapped = await asyncio.to_thread(second_started.wait, 0.5)
+            assert not overlapped, "2 catalog lookups ran at once with concurrency=1"
+        finally:
+            release.set()
+        await asyncio.wait_for(task, timeout=30)
         assert peak == 1
 
     @pytest.mark.asyncio
