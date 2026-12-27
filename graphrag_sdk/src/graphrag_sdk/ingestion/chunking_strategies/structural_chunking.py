@@ -23,6 +23,8 @@ class StructuralChunking(ChunkingStrategy):
 
     Args:
         fallback_chunker: Chunker to handle oversized elements. Default: SentenceTokenCapChunking.
+            Its ``max_tokens`` and ``encoding_name``, when it has them, also
+            apply to the structural chunks; otherwise the defaults below do.
         max_tokens: Maximum tokens per structural chunk. Default: 384
             (measured best for relationship extraction; see
             SentenceTokenCapChunking for why).
@@ -57,8 +59,24 @@ class StructuralChunking(ChunkingStrategy):
                     "fallback chunker directly."
                 )
             self.fallback_chunker = fallback_chunker
-            self.max_tokens = 384
-            self.encoding_name = "cl100k_base"
+            cap = getattr(fallback_chunker, "max_tokens", None)
+            if cap is None:
+                cap = 384
+            elif not isinstance(cap, int) or isinstance(cap, bool):
+                raise TypeError(
+                    "StructuralChunking: the fallback chunker's 'max_tokens' must be an "
+                    f"int, got {type(cap).__name__}."
+                )
+            elif cap < 1:
+                raise ValueError(
+                    f"StructuralChunking: the fallback chunker's 'max_tokens' must be >= 1, "
+                    f"got {cap}."
+                )
+            self.max_tokens = cap
+            encoding = getattr(fallback_chunker, "encoding_name", None)
+            self.encoding_name = (
+                encoding if encoding in tiktoken.list_encoding_names() else "cl100k_base"
+            )
         else:
             self.max_tokens = max_tokens if max_tokens is not StructuralChunking._UNSET else 384
             self.encoding_name = (
@@ -144,7 +162,7 @@ class StructuralChunking(ChunkingStrategy):
             else:
                 el_text = el.content or ""
 
-            el_tokens = len(enc.encode(el_text))
+            el_tokens = len(enc.encode(el_text, disallowed_special=()))
 
             if el_tokens > self.max_tokens:
                 # Emit current buffer first
@@ -164,7 +182,7 @@ class StructuralChunking(ChunkingStrategy):
                         prefix_str = f"[Fragmented Element - Part {idx}/{total_parts}]\n"
 
                     final_text = f"{prefix_str}{sc.text}"
-                    final_tokens = len(enc.encode(final_text))
+                    final_tokens = len(enc.encode(final_text, disallowed_special=()))
 
                     if final_tokens > self.max_tokens:
                         ctx.log(

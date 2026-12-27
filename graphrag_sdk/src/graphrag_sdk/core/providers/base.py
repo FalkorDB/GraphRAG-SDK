@@ -15,7 +15,7 @@ from pydantic import BaseModel
 
 from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import ChatMessage, LLMResponse
-from graphrag_sdk.core.providers._retry import summarize_exception
+from graphrag_sdk.core.providers._retry import final_failure_log_level, summarize_exception
 from graphrag_sdk.core.providers._timeout import validate_timeout, wait_for_provider_call
 
 logger = logging.getLogger(__name__)
@@ -167,7 +167,10 @@ class LLMInterface(ABC):
                     )
                     logger.debug("LLM call failure details", exc_info=True)
                     await asyncio.sleep(delay)
-        logger.error(
+        # ERROR, unless the caller retries this temporary failure itself
+        # (ontology discovery): see final_failure_log_level.
+        logger.log(
+            final_failure_log_level(last_exc),
             "LLM call failed after %d attempts: %s",
             max_retries,
             summarize_exception(last_exc) if last_exc is not None else "UnknownError",
@@ -273,16 +276,21 @@ class LLMInterface(ABC):
         Args:
             prompts: List of prompt strings to process.
             max_concurrency: Override the instance default concurrency limit.
+                Must be >= 1 when given.
             max_retries: Retry count passed to each ``ainvoke`` call.
             **kwargs: Extra arguments forwarded to ``ainvoke``.
 
         Returns:
             List of ``LLMBatchItem`` in the same order as *prompts*.
         """
+        if max_concurrency is None:
+            max_concurrency = self.max_concurrency
+        elif max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         if not prompts:
             return []
 
-        sem = asyncio.Semaphore(max_concurrency or self.max_concurrency)
+        sem = asyncio.Semaphore(max_concurrency)
 
         async def _call(i: int, prompt: str) -> LLMBatchItem:
             async with sem:

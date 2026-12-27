@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.exceptions import IngestionError
@@ -20,12 +21,11 @@ from graphrag_sdk.core.models import (
     TextChunk,
     TextChunks,
 )
-from graphrag_sdk.ingestion.pipeline import IngestionPipeline
 from graphrag_sdk.ingestion.chunking_strategies.base import ChunkingStrategy
 from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
 from graphrag_sdk.ingestion.loaders.base import LoaderStrategy
+from graphrag_sdk.ingestion.pipeline import IngestionPipeline
 from graphrag_sdk.ingestion.resolution_strategies.base import ResolutionStrategy
-
 
 # ── Stub strategies ─────────────────────────────────────────────
 
@@ -477,6 +477,49 @@ class TestExtractionReportReachesCaller:
         assert len(set(report["failed_chunks"])) == 3
         assert report["extraction_failed"] is True
 
+    async def test_require_complete_extraction_writes_no_graph_data(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """Failed chunks reject the run right after extraction, so no entity or
+        RELATES edge reaches the graph and the caller only has the lexical
+        layer to drop."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        pipeline = self._pipeline(self._ReportingExtractor(), mock_graph_store, mock_vector_store)
+        pipeline.require_complete_extraction = True
+        with pytest.raises(ExtractionError, match="extraction incomplete: 1 chunk\\(s\\) failed"):
+            await pipeline.run("doc.txt", ctx)
+        written_labels = {
+            n.label for call in mock_graph_store.upsert_nodes.await_args_list for n in call.args[0]
+        }
+        written_types = {
+            r.type
+            for call in mock_graph_store.upsert_relationships.await_args_list
+            for r in call.args[0]
+        }
+        assert written_labels <= {"Document", "Chunk"}
+        assert written_types <= {"PART_OF", "NEXT_CHUNK"}
+        mock_vector_store.index_chunks.assert_not_awaited()
+
+    async def test_require_complete_extraction_passes_a_complete_run(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        class _Clean(ExtractionStrategy):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[GraphNode(id="e1", label="Entity", properties={"name": "Test"})],
+                    chunks_attempted=len(chunks.chunks),
+                )
+
+        pipeline = self._pipeline(_Clean(), mock_graph_store, mock_vector_store)
+        pipeline.require_complete_extraction = True
+        result = await pipeline.run("doc.txt", ctx)
+        assert result.nodes_created == 1
+        written_labels = {
+            n.label for call in mock_graph_store.upsert_nodes.await_args_list for n in call.args[0]
+        }
+        assert "Entity" in written_labels
+
     async def test_run_clean_extraction_reports_no_failures(
         self, ctx, mock_graph_store, mock_vector_store
     ):
@@ -843,6 +886,78 @@ class TestPruneMethod:
         result = pipeline._prune(data, ontology)
         assert len(result.relationships) == 1
         assert result.relationships[0].start_node_id == "p"
+
+    def test_prune_reports_one_example_per_mismatched_pair(self):
+        pipeline = IngestionPipeline(
+            loader=StubLoader(),
+            chunker=StubChunker(),
+            extractor=StubExtractor(),
+            resolver=StubResolver(),
+            graph_store=MagicMock(),
+            vector_store=MagicMock(),
+        )
+        ontology = Ontology(
+            entities=[Entity(label="Person"), Entity(label="Company")],
+            relations=[Relation(label="WORKS_AT", patterns=[("Person", "Company")])],
+        )
+        rels = [
+            GraphRelationship(
+                start_node_id="c",
+                end_node_id=end,
+                type="RELATES",
+                properties={"rel_type": "WORKS_AT", "description": desc},
+            )
+            for end, desc in [("p", "Acme employs Ann. " * 20), ("p2", "second")]
+        ]
+        data = GraphData(
+            nodes=[
+                GraphNode(id="p", label="Person", properties={"name": "Ann"}),
+                GraphNode(id="p2", label="Person"),
+                GraphNode(id="c", label="Company", properties={"name": "Acme"}),
+            ],
+            relationships=rels,
+        )
+        _, report = pipeline._prune_with_report(data, ontology)
+        assert report["pattern_mismatches"] == {"WORKS_AT": {"Company->Person": 2}}
+        example = report["pattern_examples"]["WORKS_AT"]["Company->Person"]
+        assert example.startswith("Acme -> Ann: Acme employs Ann.")
+        assert len(example) == 160 and example.endswith("…")
+
+    def test_prune_reports_unknown_endpoints_apart_from_pattern_mismatches(self):
+        pipeline = IngestionPipeline(
+            loader=StubLoader(),
+            chunker=StubChunker(),
+            extractor=StubExtractor(),
+            resolver=StubResolver(),
+            graph_store=MagicMock(),
+            vector_store=MagicMock(),
+        )
+        ontology = Ontology(
+            entities=[Entity(label="Person"), Entity(label="Company")],
+            relations=[Relation(label="WORKS_AT", patterns=[("Person", "Company")])],
+        )
+        data = GraphData(
+            nodes=[
+                GraphNode(id="p", label="Person"),
+                GraphNode(id="c", label="Company"),
+                GraphNode(id="u", label="Unknown"),
+            ],
+            relationships=[
+                GraphRelationship(
+                    start_node_id=start,
+                    end_node_id=end,
+                    type="RELATES",
+                    properties={"rel_type": "WORKS_AT"},
+                )
+                for start, end in [("p", "u"), ("u", "c"), ("c", "p")]
+            ],
+        )
+        pruned, report = pipeline._prune_with_report(data, ontology)
+        assert pruned.relationships == []
+        assert report["unknown_endpoints"] == {"WORKS_AT": 2}
+        assert report["pattern_mismatches"] == {"WORKS_AT": {"Company->Person": 1}}
+        assert set(report["pattern_examples"]["WORKS_AT"]) == {"Company->Person"}
+        assert report["unknown"] == 1
 
     def test_prune_open_relation_patterns(self):
         """Relation with empty patterns allows any direction."""
@@ -1220,6 +1335,38 @@ class TestContentHashRequiresCompleteWrites:
         # The run itself still reports what it attempted.
         assert result.chunks_indexed == 3
 
+    async def test_short_relationship_count_is_not_reported_as_created(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """An edge the store dropped must not appear in relationships_created (#472 item 8)."""
+
+        class RelExtractor(StubExtractor):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[
+                        GraphNode(id="e1", label="Entity", properties={"name": "Test"}),
+                        GraphNode(id="e2", label="Entity", properties={"name": "Other"}),
+                    ],
+                    relationships=[
+                        GraphRelationship(start_node_id="e1", end_node_id="e2", type="RELATED_TO")
+                    ],
+                )
+
+        def _write(rels):
+            # Drop the extracted relationship; leave the lexical edges and the
+            # mention edges alone.
+            if any(getattr(rel, "type", None) == "RELATED_TO" for rel in rels):
+                return 0
+            return len(rels)
+
+        mock_graph_store.upsert_relationships = AsyncMock(side_effect=_write)
+        result = await self._pipeline(
+            mock_graph_store, mock_vector_store, extractor=RelExtractor()
+        ).run("r.txt", ctx)
+
+        assert any(s.startswith("relationships 0/") for s in result.metadata["incomplete_writes"])
+        assert result.relationships_created == result.metadata["mention_edges_created"]
+
     async def test_short_mention_count_withholds_the_hash(
         self, ctx, mock_graph_store, mock_vector_store
     ):
@@ -1244,6 +1391,92 @@ class TestContentHashRequiresCompleteWrites:
         assert not self._hash_written(mock_graph_store)
         assert result.metadata["incomplete_writes"] == ["mentions 2/3"]
 
+    async def test_short_mention_count_is_not_reported_as_created(
+        self, ctx, mock_graph_store, mock_vector_store
+    ):
+        """A mention edge the store dropped must not appear in relationships_created."""
+        from graphrag_sdk.core.models import EntityMention
+
+        class MentionExtractor(StubExtractor):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[GraphNode(id="e1", label="Entity", properties={"name": "Alice"})],
+                    relationships=[],
+                    mentions=[EntityMention(entity_id="e1", chunk_id=c.uid) for c in chunks.chunks],
+                )
+
+        def _drop_one_mention(rels):
+            return len(rels) - 1 if rels and rels[0].type == "MENTIONED_IN" else len(rels)
+
+        mock_graph_store.upsert_relationships = AsyncMock(side_effect=_drop_one_mention)
+        result = await self._pipeline(
+            mock_graph_store, mock_vector_store, extractor=MentionExtractor()
+        ).run("r.txt", ctx)
+
+        assert result.metadata["incomplete_writes"] == ["mentions 2/3"]
+        assert result.metadata["mention_edges_created"] == 2
+        assert result.relationships_created == 2
+
+    @pytest.mark.parametrize(
+        "dropped",
+        [
+            GraphNode(id="", label="Person"),  # removed by the quality filter
+            GraphNode(id="   ", label="Person"),  # whitespace-only IDs are invalid too
+            GraphNode(id="no-label", label="   "),  # whitespace-only labels are invalid too
+            GraphNode(id="acme", label="Company"),  # pruned: not in the ontology
+        ],
+    )
+    async def test_mentions_of_dropped_nodes_are_not_written(
+        self, ctx, mock_graph_store, mock_vector_store, dropped
+    ):
+        from graphrag_sdk.core.models import EntityMention
+
+        class MentionExtractor(StubExtractor):
+            async def extract(self, chunks, ontology, ctx):
+                nodes = [GraphNode(id="alice", label="Person"), dropped]
+                return GraphData(
+                    nodes=nodes,
+                    relationships=[],
+                    mentions=[
+                        EntityMention(entity_id=n.id, chunk_id=chunks.chunks[0].uid) for n in nodes
+                    ],
+                )
+
+        # Like the real store: an edge to a node that was never written does not MATCH.
+        written_ids: set[str] = set()
+
+        def _upsert_nodes(nodes):
+            written_ids.update(n.id for n in nodes)
+            return len(nodes)
+
+        def _upsert_relationships(rels):
+            return sum(
+                1
+                for r in rels
+                if r.type != "MENTIONED_IN" or {r.start_node_id, r.end_node_id} <= written_ids
+            )
+
+        mock_graph_store.upsert_nodes = AsyncMock(side_effect=_upsert_nodes)
+        mock_graph_store.upsert_relationships = AsyncMock(side_effect=_upsert_relationships)
+        pipeline = self._pipeline(mock_graph_store, mock_vector_store, extractor=MentionExtractor())
+        pipeline.ontology = (
+            Ontology()
+            if not dropped.label.strip()
+            else Ontology(entities=[Entity(label="Person")])
+        )
+        result = await pipeline.run("r.txt", ctx)
+
+        mentioned = [
+            r.start_node_id
+            for call in mock_graph_store.upsert_relationships.call_args_list
+            for r in call[0][0]
+            if r.type == "MENTIONED_IN"
+        ]
+        assert mentioned == ["alice"]
+        assert result.metadata["mention_edges_created"] == 1
+        assert "incomplete_writes" not in result.metadata
+        assert self._hash_written(mock_graph_store)
+
     async def test_unembedded_chunks_withhold_the_hash(
         self, ctx, mock_graph_store, mock_vector_store
     ):
@@ -1254,7 +1487,7 @@ class TestContentHashRequiresCompleteWrites:
         result = await self._pipeline(mock_graph_store, mock_vector_store).run("r.txt", ctx)
 
         assert not self._hash_written(mock_graph_store)
-        assert result.metadata["incomplete_writes"] == ["chunks indexed 0/3"]
+        assert result.metadata["incomplete_writes"] == ["chunks embedded 0/3"]
 
     async def test_stores_that_report_nothing_are_taken_at_their_word(
         self, ctx, mock_graph_store, mock_vector_store

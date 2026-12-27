@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 from graphrag_sdk.core.context import Context
+from graphrag_sdk.core.descriptions import set_description
 from graphrag_sdk.core.models import (
     DocumentInfo,
     EntityMention,
@@ -20,6 +21,34 @@ from graphrag_sdk.core.models import (
     GraphRelationship,
     TextChunks,
 )
+
+
+def merge_mentions(mentions: list[EntityMention]) -> list[EntityMention]:
+    """One mention per (entity, chunk). Two that land on one — two names with
+    one entity id, or a remap onto a survivor — become one holding both
+    mentions' spans and descriptions, each once, in order: its MENTIONED_IN
+    edge is the only record of them."""
+    spans: dict[tuple[str, str], list[tuple[int, int]]] = {}
+    said: dict[tuple[str, str], list[str]] = {}
+    for m in mentions:
+        key = (m.entity_id, m.chunk_id)
+        pairs = spans.setdefault(key, [])
+        for pair in zip(m.spans[0::2], m.spans[1::2]):
+            if pair not in pairs:
+                pairs.append(pair)
+        held = said.setdefault(key, [])
+        for d in m.descriptions:
+            if d not in held:
+                held.append(d)
+    return [
+        EntityMention(
+            entity_id=entity_id,
+            chunk_id=chunk_id,
+            spans=[x for pair in pairs for x in pair],
+            descriptions=said[(entity_id, chunk_id)],
+        )
+        for (entity_id, chunk_id), pairs in spans.items()
+    ]
 
 
 def _reported_short(reported: Any, expected: int) -> bool:
@@ -35,6 +64,17 @@ def _reported_short(reported: Any, expected: int) -> bool:
     duck-typed store.
     """
     return isinstance(reported, int) and not isinstance(reported, bool) and reported < expected
+
+
+def _node_properties(metadata: dict[str, Any], **own: Any) -> dict[str, Any]:
+    """Node properties from caller metadata plus the node's own fields.
+
+    The node's own fields win over same-named metadata, and an ``id`` key is
+    dropped: it would re-key the node its edges are matched on.
+    """
+    properties = {**metadata, **own}
+    properties.pop("id", None)
+    return properties
 
 
 class LexicalGraphWriter:
@@ -85,11 +125,10 @@ class LexicalGraphWriter:
         description of the shortfall for the caller to record.
         """
         # Document node
-        doc_node = GraphNode(
-            id=doc_info.uid,
-            label="Document",
-            properties={"path": doc_info.path or "", **doc_info.metadata},
-        )
+        doc_properties = _node_properties(doc_info.metadata, path=doc_info.path or "")
+        # Only _mark_content_hash may record this, once the run is complete.
+        doc_properties.pop("content_hash", None)
+        doc_node = GraphNode(id=doc_info.uid, label="Document", properties=doc_properties)
         await self.graph_store.upsert_nodes([doc_node])
 
         # Chunk nodes + PART_OF relationships
@@ -100,15 +139,8 @@ class LexicalGraphWriter:
         prev_chunk_id: str | None = None
 
         for chunk in chunks.chunks:
-            chunk_node = GraphNode(
-                id=chunk.uid,
-                label="Chunk",
-                properties={
-                    "text": chunk.text,
-                    "index": chunk.index,
-                    **chunk.metadata,
-                },
-            )
+            properties = _node_properties(chunk.metadata, text=chunk.text, index=chunk.index)
+            chunk_node = GraphNode(id=chunk.uid, label="Chunk", properties=properties)
             chunk_nodes.append(chunk_node)
 
             # Document -[PART_OF]-> Chunk
@@ -164,7 +196,9 @@ class LexicalGraphWriter:
         With global dedup controlling entity cardinality, uncapped mentions
         provide richer entity-chunk connectivity for retrieval.
 
-        Returns ``(edges attempted, shortfall)`` where ``shortfall`` is ``None``
+        Returns ``(edges written, shortfall)`` where ``edges written`` is the
+        count the store reported (the number attempted when it reports
+        nothing, as ``_reported_short`` does), and ``shortfall`` is ``None``
         when the store reported every edge written.
         """
         mentions: list[EntityMention] = graph_data.mentions or []
@@ -172,22 +206,37 @@ class LexicalGraphWriter:
         if not mentions:
             return 0, None
 
-        seen: set[tuple[str, str]] = set()
         mention_rels: list[GraphRelationship] = []
-        for m in mentions:
-            key = (m.entity_id, m.chunk_id)
-            if key in seen:
-                continue
-            seen.add(key)
+        for m in merge_mentions(mentions):
+            props: dict = {}
+            if m.spans:
+                props["spans"] = list(m.spans)
+            if m.descriptions:
+                # As on a node: the pieces in one string with their count,
+                # each taken off on its own. Each text is one piece (a "|" in
+                # it made " ¦ ", as a node reads a custom extractor's text
+                # that has no count), so the edge's pieces match the node's.
+                set_description(props, m.descriptions)
             mention_rels.append(
                 GraphRelationship(
                     start_node_id=m.entity_id,
                     end_node_id=m.chunk_id,
                     type="MENTIONED_IN",
+                    properties=props,
                 )
             )
         written = await self.graph_store.upsert_relationships(mention_rels)
         ctx.log(f"Wrote {len(mention_rels)} MENTIONED_IN edges (uncapped)")
+        # Count what the store reported, as step 7 does for entity
+        # relationships: a store that drops a mention edge returns a short
+        # count, and the shortfall is already recorded in
+        # ``incomplete_writes``. Reporting the attempted count here made the
+        # run's relationship total disagree with its own shortfall.
+        reported = (
+            written
+            if isinstance(written, int) and not isinstance(written, bool)
+            else len(mention_rels)
+        )
         if _reported_short(written, len(mention_rels)):
-            return len(mention_rels), f"mentions {written}/{len(mention_rels)}"
-        return len(mention_rels), None
+            return reported, f"mentions {written}/{len(mention_rels)}"
+        return reported, None

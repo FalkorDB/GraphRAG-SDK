@@ -27,6 +27,9 @@ class CosineReranker(RerankingStrategy):
     """
 
     def __init__(self, embedder: Embedder, top_k: int = 15) -> None:
+        if top_k < 0:
+            # A negative limit slices from the end: -1 returned every item but the last.
+            raise ValueError(f"top_k must be zero or more, got {top_k}")
         self._embedder = embedder
         self._top_k = top_k
 
@@ -52,9 +55,11 @@ class CosineReranker(RerankingStrategy):
             return RetrieverResult(items=result.items[: self._top_k], metadata=result.metadata)
 
         scored: list[tuple[int, float]] = []
+        unscored: list[tuple[int, None]] = []
         for i, vec in enumerate(vectors[1:]):
-            if vec is None:
-                scored.append((i, 0.0))
+            if not vec:
+                # No embedding: there is nothing to compare, so rank it last.
+                unscored.append((i, None))
                 continue
             v = np.array(vec)
             v_norm = np.linalg.norm(v)
@@ -67,7 +72,7 @@ class CosineReranker(RerankingStrategy):
         scored.sort(key=lambda x: x[1], reverse=True)
 
         items = []
-        for idx, sim in scored[: self._top_k]:
+        for idx, sim in [*scored, *unscored][: self._top_k]:
             original = result.items[idx]
             items.append(
                 RetrieverResultItem(

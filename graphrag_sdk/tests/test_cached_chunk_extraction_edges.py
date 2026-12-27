@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from graphrag_sdk.core.context import Context
+from graphrag_sdk.core.exceptions import ExtractionError
 from graphrag_sdk.core.models import (
     EntityMention,
     GraphData,
@@ -400,11 +401,47 @@ class TestChunkCacheEdges:
         assert r.result_set[0][0] == 2, "each duplicate chunk needs its own mention"
 
         r = await rag._graph_store.query_raw(
-            "MATCH (e:__Entity__ {name:'Alice'}) RETURN e.source_chunk_ids"
+            "MATCH (:__Entity__ {name:'Alice'})-[:MENTIONED_IN]->(c:Chunk) RETURN collect(c.id)"
         )
         srcs = set(r.result_set[0][0] or [])
         live = await _live_chunk_ids(rag, "doc")
         assert len(srcs) == 2 and srcs <= live
+        await _assert_no_dangling_provenance(rag)
+
+    @pytest.mark.parametrize("failure", ["failed_chunks", "relation_failed_chunks", "skipped"])
+    async def test_incomplete_extraction_keeps_previous_version(self, make_rag, failure):
+        """No cutover on a failed or skipped chunk: the repeated chunk is
+        re-extracted, so its old mentions and provenance must stay."""
+
+        class IncompleteExtractor(ScriptedExtractor):
+            async def extract(self, chunks: TextChunks, ontology, ctx) -> GraphData:
+                if failure == "skipped":
+                    return GraphData(chunks_skipped=len(chunks.chunks))
+                return GraphData(**{failure: [c.uid for c in chunks.chunks]})
+
+        rag = make_rag()
+        await rag.ingest(
+            text=SEP.join([C_ALICE, C_ALICE, C_CAROL]),
+            document_id="doc",
+            chunker=SepChunking(),
+            extractor=ScriptedExtractor(),
+            resolver=ExactMatchResolution(),
+        )
+        before = await _snapshot(rag)
+        chunk_ids = await _live_chunk_ids(rag, "doc")
+
+        with pytest.raises(ExtractionError, match="extraction incomplete"):
+            await rag.update(
+                text=SEP.join([C_ALICE, C_ALICE, C_DAVE]),
+                document_id="doc",
+                chunker=SepChunking(),
+                extractor=IncompleteExtractor(),
+                resolver=ExactMatchResolution(),
+                cache_unchanged_chunks=True,
+            )
+
+        assert await _snapshot(rag) == before
+        assert await _live_chunk_ids(rag, "doc") == chunk_ids
         await _assert_no_dangling_provenance(rag)
 
     async def test_other_document_provenance_untouched(self, make_rag):
@@ -439,7 +476,7 @@ class TestChunkCacheEdges:
         )
 
         r = await rag._graph_store.query_raw(
-            "MATCH (e:__Entity__ {name:'Acme'}) RETURN e.source_chunk_ids"
+            "MATCH (:__Entity__ {name:'Acme'})-[:MENTIONED_IN]->(c:Chunk) RETURN collect(c.id)"
         )
         srcs = set(r.result_set[0][0] or [])
         assert b_ids and b_ids <= srcs, (

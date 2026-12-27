@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 from typing import Any
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.exceptions import IngestionError
+from graphrag_sdk.core.exceptions import ExtractionError, IngestionError
 from graphrag_sdk.core.models import (
     DocumentInfo,
     DocumentOutput,
     EntityMention,
     GraphData,
+    GraphNode,
     GraphRelationship,
     IngestionResult,
     Ontology,
@@ -28,7 +30,11 @@ from graphrag_sdk.core.models import (
 )
 from graphrag_sdk.ingestion.chunking_strategies.base import ChunkingStrategy
 from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
-from graphrag_sdk.ingestion.lexical_graph import LexicalGraphWriter, _reported_short
+from graphrag_sdk.ingestion.lexical_graph import (
+    LexicalGraphWriter,
+    _reported_short,
+    merge_mentions,
+)
 from graphrag_sdk.ingestion.loaders.base import LoaderStrategy
 from graphrag_sdk.ingestion.resolution_strategies.base import ResolutionStrategy
 
@@ -38,6 +44,33 @@ logger = logging.getLogger(__name__)
 # "pattern mismatch" warning. Enough to spot the inversion; bounded
 # so a misconfigured ontology can't flood logs.
 _PATTERN_MISMATCH_SAMPLE_SIZE = 3
+# Longest fact description kept as a pattern-mismatch example.
+_PATTERN_EXAMPLE_CHARS = 160
+
+
+def content_hash(text: str) -> str:
+    """The content hash stored on a Document node (SHA-256 hex of the text).
+
+    The single definition: the unchanged-document short-circuit in
+    :meth:`IngestionPipeline.run` and the facade's pre-planning check both
+    compare against it, so they cannot drift apart.
+    """
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+#: Alias used inside ``run``, where ``content_hash`` is a local variable.
+document_content_hash = content_hash
+
+
+def _relation_example(src: GraphNode, tgt: GraphNode, rel: GraphRelationship) -> str:
+    """``"Source -> Target: description"`` for one relation, shortened."""
+    text = f"{src.properties.get('name') or src.id} -> {tgt.properties.get('name') or tgt.id}"
+    desc = str(rel.properties.get("description") or "").strip()
+    if desc:
+        text = f"{text}: {desc}"
+    if len(text) > _PATTERN_EXAMPLE_CHARS:
+        text = text[: _PATTERN_EXAMPLE_CHARS - 1] + "…"
+    return text
 
 
 def _has_explicit(info: DocumentInfo, field: str) -> bool:
@@ -187,6 +220,7 @@ class IngestionPipeline(LexicalGraphWriter):
         ontology: Ontology | None = None,
         *,
         schema: Ontology | None = None,  # DEPRECATED: use ``ontology=`` instead
+        require_complete_extraction: bool = False,
     ) -> None:
         # Back-compat: legacy ``schema=`` kwarg forwards to ``ontology=``.
         if schema is not None:
@@ -213,6 +247,9 @@ class IngestionPipeline(LexicalGraphWriter):
         self.graph_store = graph_store
         self.vector_store = vector_store
         self.ontology = ontology or Ontology()
+        # Raise instead of writing a partial extraction. For callers that
+        # replace existing data with what this run writes (``update()``).
+        self.require_complete_extraction = require_complete_extraction
 
     async def run(
         self,
@@ -307,7 +344,7 @@ class IngestionPipeline(LexicalGraphWriter):
             # (timestamps, randomized ordering, run-id watermarks, etc.)
             # will produce a different hash on every run and the no-op
             # short-circuit will never fire — correct, just not optimal.
-            content_hash = hashlib.sha256(document.text.encode("utf-8")).hexdigest()
+            content_hash = document_content_hash(document.text)
 
             # Unchanged re-ingest short-circuit — before chunking, so a
             # no-op costs one graph lookup and nothing else (contextual and
@@ -361,6 +398,13 @@ class IngestionPipeline(LexicalGraphWriter):
             # recorded and the next ingest repairs it by re-running.
             incomplete_writes: list[str] = []
 
+            # A model that cannot load fails here, before step 3 writes the
+            # document's chunks, rather than at step 4 with them half-written.
+            # A strategy that does not subclass ExtractionStrategy may lack it.
+            prepared = getattr(self.extractor, "prepare", lambda: None)()
+            if inspect.isawaitable(prepared):
+                await prepared
+
             # Step 3: Build lexical graph (MANDATORY — not a strategy).
             ctx.log("Step 3/9: Building lexical graph (provenance chain)")
             lexical_shortfall = await self._build_lexical_graph(document.document_info, chunks, ctx)
@@ -370,13 +414,28 @@ class IngestionPipeline(LexicalGraphWriter):
             # Step 4: Extract entities & relationships
             ctx.log("Step 4/9: Extracting entities & relationships")
             graph_data = await self.extractor.extract(chunks, self.ontology, ctx)
+            if self.require_complete_extraction and (
+                graph_data.failed_chunks
+                or graph_data.relation_failed_chunks
+                or graph_data.chunks_skipped
+            ):
+                raise ExtractionError(
+                    f"extraction incomplete: {len(graph_data.failed_chunks)} chunk(s) failed, "
+                    f"relations failed for {len(graph_data.relation_failed_chunks)}, "
+                    f"{graph_data.chunks_skipped} skipped"
+                )
 
             # Step 4b: Quality filter — remove empty-ID and invalid nodes
             graph_data = self._filter_quality(graph_data)
 
             # Step 5: Prune against ontology
             ctx.log("Step 5/9: Pruning against ontology")
-            graph_data = self._prune(graph_data, self.ontology)
+            graph_data, prune_report = self._prune_with_report(graph_data, self.ontology)
+            # Mentions of dropped nodes would be counted as failed MENTIONED_IN writes.
+            kept = {n.id for n in graph_data.nodes}
+            graph_data = graph_data.model_copy(
+                update={"mentions": [m for m in graph_data.mentions if m.entity_id in kept]}
+            )
 
             # Step 6: Resolve duplicate entities
             ctx.log("Step 6/9: Resolving duplicates")
@@ -441,18 +500,18 @@ class IngestionPipeline(LexicalGraphWriter):
                 ctx.log("Step 8/9: Writing mentions (uncapped)")
                 return await self._write_mentions(graph_data, ctx)
 
-            async def _step_index_chunks() -> str | None:
+            async def _step_index_chunks() -> Any:
                 ctx.log("Step 9/9: Embedding & indexing chunks")
-                indexed = await self.vector_store.index_chunks(chunks)
-                if _reported_short(indexed, len(chunks.chunks)):
-                    return f"chunks indexed {indexed}/{len(chunks.chunks)}"
-                return None
+                return await self.vector_store.index_chunks(chunks)
 
-            (mentions_written, mentions_shortfall), index_shortfall = await asyncio.gather(
+            (mentions_written, mentions_shortfall), indexed = await asyncio.gather(
                 _step_mentions(),
                 _step_index_chunks(),
             )
-            incomplete_writes.extend(s for s in (mentions_shortfall, index_shortfall) if s)
+            if mentions_shortfall:
+                incomplete_writes.append(mentions_shortfall)
+            if _reported_short(indexed, len(chunks.chunks)):
+                incomplete_writes.append(f"chunks embedded {indexed}/{len(chunks.chunks)}")
 
             # Step 9b: only now record the content hash. Writing it in step 3
             # meant a failure in extraction or the graph write left a
@@ -464,6 +523,9 @@ class IngestionPipeline(LexicalGraphWriter):
             # an embedding by a rate-limited embedder must not be certified
             # complete, or it would never be repaired (galshubeli on #309).
             result_metadata: dict[str, Any] = {
+                # What the ontology filter dropped, by type (see
+                # ``_prune_with_report``); empty when nothing was dropped.
+                "pruned": prune_report,
                 "merged_entities": resolved.merged_count,
                 "raw_nodes": len(graph_data.nodes),
                 "raw_relationships": len(graph_data.relationships),
@@ -479,6 +541,16 @@ class IngestionPipeline(LexicalGraphWriter):
                     "extraction_failed": graph_data.extraction_failed,
                 },
             }
+            # ``chunks_indexed`` counts the chunks written to the graph; this
+            # says how many of them this run embedded and stored, so a caller
+            # need not parse ``incomplete_writes``. A chunk left out had its
+            # embedding call or its vector write fail. An ingest rewriting a
+            # chunk in place keeps the vector an earlier ingest stored for it;
+            # ``GraphRAG.update()`` writes new chunks under its pending id and
+            # deletes the old ones, vectors included. Absent when the store
+            # reported no count (no embedder configured: nothing was attempted).
+            if isinstance(indexed, int) and not isinstance(indexed, bool):
+                result_metadata["chunks_embedded"] = indexed
             # The extractor reports per-chunk failures instead of raising, so
             # a partial extraction must withhold the hash the same way a
             # partial write does — otherwise the next ingest would skip a
@@ -507,7 +579,14 @@ class IngestionPipeline(LexicalGraphWriter):
             else:
                 await self._mark_content_hash(document.document_info.uid, content_hash)
 
-            total_rels = len(resolved.relationships) + mentions_written
+            # Count what the store reported writing, not what it was handed: a
+            # store that drops an edge returns a short count, and the run already
+            # records that shortfall in ``incomplete_writes``. A store that
+            # reports nothing (None, a mock) is taken at its word, as
+            # ``_reported_short`` does.
+            total_rels = (
+                rels_written if isinstance(rels_written, int) else len(resolved.relationships)
+            ) + mentions_written
             result = IngestionResult(
                 document_info=document.document_info,
                 nodes_created=len(resolved.nodes),
@@ -531,6 +610,12 @@ class IngestionPipeline(LexicalGraphWriter):
             raise IngestionError(f"Pipeline failed: {exc}") from exc
 
     def _prune(self, graph_data: GraphData, ontology: Ontology) -> GraphData:
+        """Filter graph data to the ontology; see :meth:`_prune_with_report`."""
+        return self._prune_with_report(graph_data, ontology)[0]
+
+    def _prune_with_report(
+        self, graph_data: GraphData, ontology: Ontology
+    ) -> tuple[GraphData, dict[str, Any]]:
         """Filter graph data to only include ontology-conforming nodes and relationships.
 
         Each check runs only when the corresponding ontology section is populated:
@@ -544,15 +629,38 @@ class IngestionPipeline(LexicalGraphWriter):
 
         When both sections are empty the pipeline is in open-ontology mode and
         the graph is returned unchanged.
+
+        Also returns what was dropped, so a caller can see which types its
+        ontology is missing: ``{}`` when nothing was dropped, otherwise
+        ``entities`` (label -> count), ``relations`` (undeclared rel_type ->
+        count), ``pattern_mismatches`` (rel_type -> {"Src->Tgt": count}),
+        ``pattern_examples`` (rel_type -> {"Src->Tgt": one dropped fact}) and
+        ``dangling`` (relations whose endpoint entity was dropped), each key
+        present only when non-empty. ``unknown`` counts kept "Unknown"
+        entities: extraction told the ontology's types stores anything else
+        as "Unknown", so this is where the missing entity types show up.
+        ``unknown_endpoints`` (rel_type -> count) holds relations dropped
+        because an endpoint is one of those "Unknown" entities: no pattern can
+        name "Unknown", so they point at a missing entity type, not a missing
+        pattern, and are left out of ``pattern_mismatches``.
         """
         if not ontology.entities and not ontology.relations:
-            return graph_data
+            return graph_data, {}
+
+        dropped_entities: dict[str, int] = {}
+        dropped_relations: dict[str, int] = {}
+        dangling = 0
+        unknown = 0
 
         # --- Node filtering (keep "Unknown" — low-confidence entities) ---
         allowed_labels = {e.label for e in ontology.entities}
         if allowed_labels:
             allowed_labels.add("Unknown")
             pruned_nodes = [n for n in graph_data.nodes if n.label in allowed_labels]
+            for n in graph_data.nodes:
+                if n.label not in allowed_labels:
+                    dropped_entities[n.label] = dropped_entities.get(n.label, 0) + 1
+            unknown = sum(1 for n in pruned_nodes if n.label == "Unknown")
         else:
             pruned_nodes = graph_data.nodes
 
@@ -570,12 +678,15 @@ class IngestionPipeline(LexicalGraphWriter):
         # type or pruned endpoints). Direction inversion is the most common
         # cause and the hardest to debug without a structured warning.
         pattern_mismatches: dict[str, list[tuple[str, str]]] = {}
+        pattern_examples: dict[str, dict[str, str]] = {}
+        unknown_endpoints: dict[str, int] = {}
         for r in graph_data.relationships:
             rel_label = r.properties.get("rel_type", r.type)
 
             src = nodes_by_id.get(r.start_node_id)
             tgt = nodes_by_id.get(r.end_node_id)
             if src is None or tgt is None:
+                dangling += 1
                 continue
 
             if not allowed_rels:
@@ -587,9 +698,17 @@ class IngestionPipeline(LexicalGraphWriter):
                 pruned_rels.append(r)
             elif valid_pairs and (src.label, tgt.label) in valid_pairs:
                 pruned_rels.append(r)
+            elif valid_pairs and "Unknown" in (src.label, tgt.label):
+                unknown_endpoints[rel_label] = unknown_endpoints.get(rel_label, 0) + 1
             elif valid_pairs:
                 # Declared rel type, but (src, tgt) doesn't match any pattern.
                 pattern_mismatches.setdefault(rel_label, []).append((src.label, tgt.label))
+                examples = pattern_examples.setdefault(rel_label, {})
+                pair = f"{src.label}->{tgt.label}"
+                if pair not in examples:
+                    examples[pair] = _relation_example(src, tgt, r)
+            else:
+                dropped_relations[rel_label] = dropped_relations.get(rel_label, 0) + 1
 
         pruned_node_count = len(graph_data.nodes) - len(pruned_nodes)
         pruned_rel_count = len(graph_data.relationships) - len(pruned_rels)
@@ -609,13 +728,38 @@ class IngestionPipeline(LexicalGraphWriter):
                 sample,
             )
 
+        report: dict[str, Any] = {}
+        if dropped_entities:
+            report["entities"] = dropped_entities
+        if dropped_relations:
+            report["relations"] = dropped_relations
+        if pattern_mismatches:
+            mismatch_counts: dict[str, dict[str, int]] = {}
+            for rel_label, observed in pattern_mismatches.items():
+                counts: dict[str, int] = {}
+                for src_label, tgt_label in observed:
+                    key = f"{src_label}->{tgt_label}"
+                    counts[key] = counts.get(key, 0) + 1
+                mismatch_counts[rel_label] = counts
+            report["pattern_mismatches"] = mismatch_counts
+            report["pattern_examples"] = pattern_examples
+        if dangling:
+            report["dangling"] = dangling
+        if unknown:
+            report["unknown"] = unknown
+        if unknown_endpoints:
+            report["unknown_endpoints"] = unknown_endpoints
+
         # ``model_copy`` rather than rebuilding field-by-field, so report
         # fields (``chunks_attempted``, ``failed_chunks``, ...) survive.
-        return graph_data.model_copy(update={"nodes": pruned_nodes, "relationships": pruned_rels})
+        pruned = graph_data.model_copy(update={"nodes": pruned_nodes, "relationships": pruned_rels})
+        return pruned, report
 
     def _filter_quality(self, graph_data: GraphData) -> GraphData:
         """Remove nodes with empty IDs or labels, and dangling relationships."""
-        valid_nodes = [n for n in graph_data.nodes if n.id and n.label]
+        valid_nodes = [
+            n for n in graph_data.nodes if n.id and n.id.strip() and n.label and n.label.strip()
+        ]
         removed = len(graph_data.nodes) - len(valid_nodes)
         if removed:
             logger.info(f"Quality filter removed {removed} invalid nodes")
@@ -646,18 +790,17 @@ class IngestionPipeline(LexicalGraphWriter):
         MENTIONED_IN edges always land on a node that exists in the
         graph. The ``visited`` guard makes a malformed cyclic remap
         terminate at the cycle's entry point rather than loop forever.
+
+        A mention keeps its ``spans`` and ``descriptions``: its MENTIONED_IN
+        edge is the only record of them. Two mentions that land on one
+        (entity, chunk) become one holding both (``merge_mentions``).
         """
-        rewritten: list[EntityMention] = []
-        seen: set[tuple[str, str]] = set()
+        remapped: list[EntityMention] = []
         for m in graph_data.mentions:
             new_id = m.entity_id
             visited: set[str] = set()
             while new_id in remap and new_id not in visited:
                 visited.add(new_id)
                 new_id = remap[new_id]
-            key = (new_id, m.chunk_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            rewritten.append(EntityMention(entity_id=new_id, chunk_id=m.chunk_id))
-        return graph_data.model_copy(update={"mentions": rewritten})
+            remapped.append(m.model_copy(update={"entity_id": new_id}))
+        return graph_data.model_copy(update={"mentions": merge_mentions(remapped)})

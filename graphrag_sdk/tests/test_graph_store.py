@@ -113,22 +113,26 @@ class TestGraphStoreUpsertNodes:
 
 
 class TestUpsertNodesKeepsProvenance:
-    """Entity-level ``source_chunk_ids`` is a union across writes, never a replace.
+    """An entity carries no ``source_chunk_ids`` or ``spans``: which chunks
+    mention it, and where, is on its ``MENTIONED_IN`` edges, one per chunk.
+    A list on the node grew with every mention and was rewritten on every
+    write."""
 
-    Two documents mentioning one entity both leave their chunks on it; the
-    ``MENTIONED_IN`` edges already said so and the property must agree.
-    """
-
-    async def test_an_entity_write_unions_source_chunk_ids(self, graph_store, mock_connection):
+    async def test_an_entity_write_leaves_provenance_to_the_edges(
+        self, graph_store, mock_connection
+    ):
         await graph_store.upsert_nodes(
-            [GraphNode(id="acme", label="Organization", properties={"source_chunk_ids": ["c2"]})]
+            [
+                GraphNode(
+                    id="acme",
+                    label="Organization",
+                    properties={"name": "Acme", "source_chunk_ids": ["c2"], "spans": "{}"},
+                )
+            ]
         )
-        cypher = upsert_calls(mock_connection)[0][0][0]
-        assert "coalesce(n.source_chunk_ids, []) AS old" in cypher
-        assert "SET n += item.properties" in cypher
-        assert "n.source_chunk_ids = CASE WHEN size(contrib) = 0" in cypher
-        assert "old + [c IN contrib WHERE NOT c IN old]" in cypher
-        assert cypher.index("SET n += item.properties") < cypher.index("n.source_chunk_ids = CASE")
+        cypher, params = upsert_calls(mock_connection)[0][0]
+        assert "source_chunk_ids" not in cypher
+        assert params["batch"] == [{"id": "acme", "properties": {"name": "Acme"}}]
 
     async def test_a_structural_write_replaces_as_before(self, graph_store, mock_connection):
         await graph_store.upsert_nodes(
@@ -138,7 +142,7 @@ class TestUpsertNodesKeepsProvenance:
         assert "SET n += item.properties" in cypher
         assert "source_chunk_ids = CASE" not in cypher
 
-    async def test_the_per_item_fallback_unions_too(self, graph_store, mock_connection):
+    async def test_the_per_item_fallback_leaves_it_off_too(self, graph_store, mock_connection):
         async def fail_the_batch(cypher, params=None):
             if "UNWIND" in cypher:
                 raise Exception("batch fail")
@@ -146,15 +150,22 @@ class TestUpsertNodesKeepsProvenance:
 
         mock_connection.query = AsyncMock(side_effect=fail_the_batch)
         await graph_store.upsert_nodes(
-            [GraphNode(id="acme", label="Organization", properties={"name": "Acme"})]
+            [
+                GraphNode(
+                    id="acme",
+                    label="Organization",
+                    properties={"name": "Acme", "source_chunk_ids": ["c1"]},
+                )
+            ]
         )
         fallback = [
-            call[0][0]
+            call
             for call in mock_connection.query.call_args_list
             if "UNWIND" not in call[0][0] and not _is_index_housekeeping(call[0][0])
         ]
         assert len(fallback) == 1
-        assert "n.source_chunk_ids = CASE WHEN size(contrib) = 0" in fallback[0]
+        assert "source_chunk_ids" not in fallback[0][0][0]
+        assert fallback[0][0][1]["properties"] == {"name": "Acme"}
 
 
 class TestUpsertNodesMarksNothingForDedup:
@@ -230,7 +241,7 @@ class TestOneKeyTwiceInOneCall:
         )
         batch = upsert_calls(mock_connection)[0][0][1]["batch"]
         assert batch == [
-            {"id": "x", "properties": {"name": "B", "age": 3, "source_chunk_ids": ["c1", "c2"]}},
+            {"id": "x", "properties": {"name": "B", "age": 3}},
             {"id": "y", "properties": {"name": "Y"}},
         ]
         assert count == 4
@@ -300,7 +311,7 @@ class TestOneKeyTwiceInOneCall:
             ]
         )
         batch = upsert_calls(mock_connection)[0][0][1]["batch"]
-        assert batch == [{"start_id": "a", "end_id": "b", "properties": {"w": 2}}]
+        assert batch == [{"start_id": "a", "end_id": "b", "properties": {"w": 2}, "weight": 2}]
 
     @staticmethod
     def _fail_batches(mock_connection):
@@ -342,9 +353,7 @@ class TestOneKeyTwiceInOneCall:
         )
 
         calls = self._per_item_calls(mock_connection)
-        assert [params["properties"] for _, params in calls] == [
-            {"name": "B", "source_chunk_ids": ["c1", "c2"]}
-        ]
+        assert [params["properties"] for _, params in calls] == [{"name": "B"}]
         assert count == 2
 
     async def test_the_per_item_fallback_sends_each_edge_key_once(
@@ -441,7 +450,7 @@ class TestUpsertReferenceNodes:
             " the name, not the unsigned identity it gets via coalesce, and not provenance,"
             " which is unioned like every other write's"
         )
-        assert "n.source_chunk_ids = CASE WHEN size(contrib) = 0" in cypher
+        assert "source_chunk_ids" not in cypher
 
     async def test_empty_input_writes_nothing(self, graph_store, mock_connection):
         assert await graph_store.upsert_reference_nodes([]) == 0
@@ -700,6 +709,32 @@ class TestGraphStoreUpsertRelationships:
         # Unknown rel type defaults to __Entity__ labels
         assert "`__Entity__`" in cypher
 
+    async def test_no_reply_counts_as_written(self, graph_store, mock_connection, caplog):
+        """A connection that returns ``None`` does not count; trust the write."""
+        mock_connection.query = AsyncMock(return_value=None)
+        rels = [
+            GraphRelationship(start_node_id="a", end_node_id="b", type="RELATES"),
+            GraphRelationship(start_node_id="a", end_node_id="b", type="KNOWS"),
+        ]
+        with caplog.at_level("WARNING"):
+            assert await graph_store.upsert_relationships(rels) == 2
+        assert not caplog.records
+        assert len(upsert_calls(mock_connection)) == 2
+
+    @pytest.mark.parametrize("rows", [[], [[]], [[float("nan")]], [[float("inf")]]])
+    async def test_a_reply_without_a_count_counts_as_written(
+        self, graph_store, mock_connection, caplog, rows
+    ):
+        async def reply(cypher, params=None):
+            return MagicMock(result_set=[] if _is_index_housekeeping(cypher) else rows)
+
+        mock_connection.query = AsyncMock(side_effect=reply)
+        rels = [GraphRelationship(start_node_id="a", end_node_id="b", type="KNOWS")]
+        with caplog.at_level("WARNING"):
+            assert await graph_store.upsert_relationships(rels) == 1
+        assert not caplog.records
+        assert len(upsert_calls(mock_connection)) == 1
+
     async def test_upsert_sanitizes_control_chars_in_batch_params(
         self, graph_store, mock_connection
     ):
@@ -917,6 +952,41 @@ class TestGraphStoreUpsertRelationships:
         params = mock_connection.query.call_args[0][1]
         assert len(params["batch"]) == 1
         assert params["batch"][0]["start_id"] == "ok"
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted(self, graph_store, mock_connection, rel_type):
+        async def one_matched(cypher, params=None):
+            return MagicMock(result_set=[] if _is_index_housekeeping(cypher) else [[1]])
+
+        mock_connection.query = AsyncMock(side_effect=one_matched)
+        rels = [
+            GraphRelationship(start_node_id="present", end_node_id=end, type=rel_type)
+            for end in ("also-present", "absent")
+        ]
+        assert await graph_store.upsert_relationships(rels) == 1
+        cypher, params = upsert_calls(mock_connection)[0][0]
+        assert cypher.endswith(" WITH DISTINCT item RETURN sum(item.weight)")
+        assert [item["weight"] for item in params["batch"]] == [1, 1]
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted_one_by_one(
+        self, graph_store, mock_connection, rel_type
+    ):
+        """The per-item fallback counts what each query matched, too."""
+
+        async def fail_batch(cypher, params=None):
+            if _is_index_housekeeping(cypher):
+                return MagicMock(result_set=[])
+            if "UNWIND $batch" in cypher:
+                raise Exception("fail")
+            return MagicMock(result_set=[[0 if params["end_id"] == "absent" else 1]])
+
+        mock_connection.query = AsyncMock(side_effect=fail_batch)
+        rels = [
+            GraphRelationship(start_node_id="present", end_node_id=end, type=rel_type)
+            for end in ("also-present", "absent", "also-present")
+        ]
+        assert await graph_store.upsert_relationships(rels) == 2
 
     async def test_upsert_empty_relationships(self, graph_store, mock_connection):
         result = await graph_store.upsert_relationships([])
@@ -1260,6 +1330,15 @@ class TestGraphStoreDocumentLifecycle:
         cypher = mock_connection.query.call_args[0][0]
         assert "MATCH (d:Document {id: $id})" in cypher
         assert "content_hash" in cypher
+
+    async def test_get_document_record_reads_the_loader(self, graph_store, mock_connection):
+        result_mock = MagicMock()
+        result_mock.result_set = [["notes/a.md", "abc", None, None, "markdown"]]
+        mock_connection.query = AsyncMock(return_value=result_mock)
+
+        record = await graph_store.get_document_record("notes/a.md")
+        assert record is not None and record.loader == "markdown"
+        assert "d.loader AS loader" in mock_connection.query.call_args[0][0]
 
     async def test_get_document_record_returns_none_when_missing(
         self, graph_store, mock_connection
@@ -1872,6 +1951,29 @@ class TestGraphStoreIdIndex:
         idx = self.index_calls(mock_connection)
         assert idx.count("CREATE INDEX FOR (n:`Person`) ON (n.id, n.entity_key)") == 2
         assert any("DETACH DELETE" in c[0][0] for c in mock_connection.query.call_args_list)
+
+
+# ── query_raw: read-only and timeout passthrough ─────────────────
+
+
+class TestQueryRawPassthrough:
+    async def test_plain_query_keeps_the_two_argument_call(self):
+        conn = MagicMock()
+        conn.query = AsyncMock(return_value="r")
+        store = GraphStore(conn)
+        assert await store.query_raw("MATCH (n) RETURN n") == "r"
+        conn.query.assert_awaited_with("MATCH (n) RETURN n", None)
+
+    async def test_read_only_and_timeout_are_forwarded(self):
+        conn = MagicMock()
+        conn.query = AsyncMock(return_value="r")
+        store = GraphStore(conn)
+        await store.query_raw("MATCH (n) RETURN n", {"a": 1}, read_only=True, timeout=50)
+        conn.query.assert_awaited_with("MATCH (n) RETURN n", {"a": 1}, timeout=50, read_only=True)
+        await store.query_raw("MATCH (n) RETURN n", read_only=True)
+        conn.query.assert_awaited_with("MATCH (n) RETURN n", None, timeout=None, read_only=True)
+        await store.query_raw("MATCH (n) RETURN n", timeout=20)
+        conn.query.assert_awaited_with("MATCH (n) RETURN n", None, timeout=20, read_only=False)
 
 
 class TestNewIndexIsReadyBeforeItsFirstQuery:

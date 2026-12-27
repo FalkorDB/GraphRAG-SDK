@@ -9,11 +9,23 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import unicodedata
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 from graphrag_sdk.core.connection import FalkorDBConnection
+from graphrag_sdk.core.descriptions import (
+    DESCRIPTION_COUNT_KEY,
+    LEGACY_LIST_KEY,
+    description_count,
+    description_piece,
+    description_pieces,
+    join_description,
+    set_description,
+    shared_earlier_pieces,
+    split_description,
+)
 from graphrag_sdk.core.exceptions import DatabaseError
 from graphrag_sdk.core.models import (
     RESERVED_NODE_LABELS,
@@ -25,9 +37,17 @@ from graphrag_sdk.core.models import (
 )
 from graphrag_sdk.storage.deduplicator import properties_to_carry
 from graphrag_sdk.storage.merge_query import (
+    MAX_DESCRIPTION_MEMBERS,
+    SAID_VERSION,
+    SAID_VERSION_KEY,
+    combined_descriptions,
     copy_on_server,
+    description_count_of,
+    description_members,
     fold_query,
     handled,
+    joined_description,
+    mention_update,
     read_for_merge,
     snapshot_params,
 )
@@ -37,7 +57,7 @@ from graphrag_sdk.storage.system_store import (
     deleted_record_clause,
     is_system_label,
 )
-from graphrag_sdk.utils.cypher import sanitize_cypher_label
+from graphrag_sdk.utils.cypher import merge_key_value, sanitize_cypher_label
 
 
 class ReferenceNode(NamedTuple):
@@ -67,18 +87,110 @@ logger = logging.getLogger(__name__)
 #: type, a node gone), and is read again.
 _FOLD_READS = 3
 
-# An entity's ``source_chunk_ids`` is every chunk that mentioned it, across
-# documents. ``SET n += props`` alone replaces the list with the incoming
-# write's, so the second document to mention an entity erased the first's
-# provenance — the same fault the RELATES edge path and the merge queries
-# (``merge_query``) already guard against, with the same union. Bound after the MERGE as
-# ``old`` (what the node has) and ``contrib`` (what this write brings).
-# A write carrying no list — a table row, a re-embed — leaves the node's list
-# alone rather than giving it ``[]``. ``strip_stale_provenance`` is the
-# counterpart that removes a deleted chunk's id.
-_UNION_NODE_PROVENANCE = (
-    "SET n.source_chunk_ids = CASE WHEN size(contrib) = 0 THEN n.source_chunk_ids "
-    "ELSE old + [c IN contrib WHERE NOT c IN old] END"
+# An entity carries no ``source_chunk_ids``: which chunks mention it is what its
+# MENTIONED_IN edges say, one edge per chunk, written once and deleted with the
+# chunk. A list on the node grew with every mention and was rewritten on every
+# write; ``_ENTITY_ONLY_ON_EDGES`` are the keys an entity write leaves off.
+_ENTITY_ONLY_ON_EDGES = ("source_chunk_ids", "spans")
+
+
+# An entity's description pieces are JOINED across writes: a second document
+# mentioning the entity adds what it says instead of replacing what the first
+# said (``SET n += props`` alone kept only the last write's). ``d_old`` is what
+# the node holds, ``d_new`` what this write brings, each read by
+# ``description_members`` (split at "|" when there is a count, else read whole);
+# the node keeps them as one string joined with " | ", with their count. The
+# total is bounded by ``MAX_DESCRIPTION_MEMBERS`` per write and by finalize()'s
+# ``summarise_long_descriptions``.
+
+# What a write leaves on the node: what it held, plus this write's new members,
+# up to ``$cap`` — but never fewer than it held (a merge can leave more).
+_KEEP_DESCRIPTIONS = (
+    "CASE WHEN size(d_old) >= $cap THEN d_old "
+    "ELSE (d_old + [d IN d_new WHERE NOT d IN d_old])[..$cap] END"
+)
+
+# One string; an earlier version's ``descriptions`` list goes with the write.
+_JOIN_DESCRIPTION = (
+    f"SET n.description = {joined_description('d_all')}, "
+    f"n.{DESCRIPTION_COUNT_KEY} = {description_count_of('d_all')}, n.descriptions = null"
+)
+
+
+# A RELATES write that changes the edge's fact drops its embedding, which was
+# made from the old text: finalize() embeds only edges without one (#431).
+# Runs last, after a relationship-table write may have restored the old fact.
+# A FOREACH, not a WITH ... WHERE: every row must reach the count that follows.
+_DROP_STALE_FACT_EMBEDDING = (
+    " FOREACH (_ IN CASE WHEN coalesce(r.fact, '') <> coalesce(prev_fact, '') "
+    "THEN [1] ELSE [] END | SET r.embedding = null)"
+)
+
+
+def _held(var: str) -> str:
+    """What a read returns beside ``description`` for
+    :meth:`GraphStore._members`: the piece count and an earlier version's list."""
+    count = DESCRIPTION_COUNT_KEY
+    return f"{{descriptions: {var}.descriptions, {count}: {var}.{count}}}"
+
+
+def _reported_count(result: Any, attempted: int) -> int:
+    """The number a write query's ``RETURN`` reports, at most ``attempted``.
+    An aggregate always returns a row, so a reply without a number is from a
+    store that does not count, and is read as everything written. So is no
+    reply at all (``None``), an empty row or a non-finite number, which a
+    custom connection may return."""
+    rows = getattr(result, "result_set", None)
+    row = rows[0] if isinstance(rows, list) and rows else None
+    value = row[0] if isinstance(row, list | tuple) and row else None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return attempted
+    return min(int(value), attempted)
+
+
+def _mention_union(props: str, carry: str = "") -> str:
+    """What a mention-edge write does after its MERGE of ``r``: mark an edge
+    it creates as this version's (``SAID_VERSION_KEY``; one that existed
+    keeps what it had), set the write's ``props``, then combine its spans and
+    descriptions with what the edge held, as a merge does
+    (``merge_query.mention_update``). ``carry`` (``", item"``) names a variable
+    the caller reads afterwards."""
+    return (
+        f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION} "
+        f"WITH r{carry}, {props} AS props, coalesce(r.spans, []) AS old_spans, "
+        f"{description_members('r')} AS old_ds "
+        f"WITH r{carry}, props, old_spans, "
+        f"{combined_descriptions('old_ds', 'props')} AS all_ds "
+        f"SET r += props SET {mention_update('r', 'props')}"
+    )
+
+
+#: A node with more descriptions than this is summarised into one by finalize().
+SUMMARISE_OVER_MEMBERS = 5
+#: Longest summary written, in characters: the prompt asks for a length, this
+#: enforces it.
+MAX_SUMMARY_CHARS = 1000
+#: Entities one batch of summary calls covers, so a large graph is summarised
+#: page by page rather than with every prompt built at once.
+SUMMARY_PAGE = 200
+#: Marks an entity whose description holds an LLM summary. Text cannot be taken
+#: out of a summary, so after a delete that touched it, it is rebuilt from its
+#: mention edges instead.
+SUMMARISED_KEY = "description_summarised"
+#: Reads of an entity's description before a cleanup gives up taking a removed
+#: document's text off it: the write is skipped when something else wrote the
+#: description since the read, and the entity is read again, after a wait that
+#: grows by ``_DESCRIPTION_READ_WAIT_S`` each time.
+_DESCRIPTION_READS = 5
+_DESCRIPTION_READ_WAIT_S = 0.05
+
+_DESCRIPTION_SUMMARY_PROMPT = (
+    "Summarise the following descriptions of the entity '{name}' into a single "
+    "concise description (max {max_tokens} tokens). Keep every fact that "
+    "identifies it or tells it apart from similar entities, with names, "
+    "numbers, dates and codes exactly as written.\n\n"
+    "Descriptions:\n{passages}\n\n"
+    "Summary:"
 )
 
 # How long a write waits for an index it just created to finish building before
@@ -298,10 +410,17 @@ class GraphStore:
             folded: dict[str, tuple[GraphNode, dict[str, Any], int, set[Any] | None]] = {}
             for n, cid in cleaned_group:
                 props = self._clean_properties(n.properties)
+                if is_entity:
+                    for key in _ENTITY_ONLY_ON_EDGES:
+                        props.pop(key, None)
                 if cid in folded:
                     first, acc, weight, seen = folded[cid]
                     props, seen = self._fold_properties(
-                        acc, props, union_provenance=is_entity, seen=seen
+                        acc,
+                        props,
+                        union_provenance=False,
+                        seen=seen,
+                        join_descriptions=is_entity,
                     )
                     folded[cid] = (first, props, weight + 1, seen)
                 else:
@@ -317,16 +436,20 @@ class GraphStore:
                     # vector, and that is what the next finalize() looks for.
                     query += (
                         "WITH n, item, "
-                        "     coalesce(n.source_chunk_ids, []) AS old, "
-                        "     coalesce(item.properties.source_chunk_ids, []) AS contrib "
+                        f"     {description_members('n')} AS d_old, "
+                        f"     {description_members('item.properties')} AS d_new "
+                        "WITH n, item, "
+                        f"     {_KEEP_DESCRIPTIONS} AS d_all "
                         "SET n += item.properties "
-                        f"{_UNION_NODE_PROVENANCE} "
+                        f"{_JOIN_DESCRIPTION} "
                         "SET n:__Entity__"
                     )
                 else:
                     query += "SET n += item.properties"
                 try:
-                    await self._conn.query(query, {"batch": batch_data})
+                    await self._conn.query(
+                        query, {"batch": batch_data, "cap": MAX_DESCRIPTION_MEMBERS}
+                    )
                     count += sum(weight for *_, weight in batch)
                 except Exception as exc:
                     logger.warning(
@@ -341,15 +464,17 @@ class GraphStore:
                         if is_entity:
                             q += (
                                 "WITH n, $properties AS props, "
-                                "     coalesce(n.source_chunk_ids, []) AS old, "
-                                "     coalesce($properties.source_chunk_ids, []) AS contrib "
+                                f"     {description_members('n')} AS d_old, "
+                                f"     {description_members('$properties')} AS d_new "
+                                "WITH n, props, "
+                                f"     {_KEEP_DESCRIPTIONS} AS d_all "
                                 "SET n += props "
-                                f"{_UNION_NODE_PROVENANCE} "
+                                f"{_JOIN_DESCRIPTION} "
                                 "SET n:__Entity__"
                             )
                         else:
                             q += "SET n += $properties"
-                        params = {"id": cid, "properties": props}
+                        params = {"id": cid, "properties": props, "cap": MAX_DESCRIPTION_MEMBERS}
                         try:
                             await self._conn.query(q, params)
                             count += weight
@@ -662,6 +787,13 @@ class GraphStore:
             sets = copy_on_server(carry)
             if carry:
                 sets.append("s += $carry")
+            if "description" in carry:
+                # Written in this version's form: an earlier version's list
+                # on the survivor goes (read first, it would hide what the
+                # fold added), and a one-piece description has no count.
+                sets.append(f"s.{LEGACY_LIST_KEY} = null")
+                if DESCRIPTION_COUNT_KEY not in carry:
+                    sets.append(f"s.{DESCRIPTION_COUNT_KEY} = null")
             result = await self.query_raw(
                 fold_query(read.kinds, sets),
                 {
@@ -726,6 +858,8 @@ class GraphStore:
             if not cleaned.strip():
                 continue
             cleaned_properties = self._clean_properties(dict(properties or {}))
+            for key in _ENTITY_ONLY_ON_EDGES:
+                cleaned_properties.pop(key, None)
             by_label.setdefault(label, []).append(
                 {
                     "id": cleaned,
@@ -757,10 +891,6 @@ class GraphStore:
                     f"ON MATCH SET n += item.claims, "
                     f"n.entity_key = coalesce(n.entity_key, item.properties.entity_key), "
                     f"n.is_stub = coalesce(n.is_stub, true) "
-                    f"WITH n, item, "
-                    f"     coalesce(n.source_chunk_ids, []) AS old, "
-                    f"     coalesce(item.properties.source_chunk_ids, []) AS contrib "
-                    f"{_UNION_NODE_PROVENANCE} "
                     f"SET n:__Entity__"
                 )
                 try:
@@ -773,6 +903,303 @@ class GraphStore:
                     raise DatabaseError(f"Reference upsert failed: {exc}") from exc
         logger.debug(f"Upserted {count} reference nodes")
         return count
+
+    @staticmethod
+    def _members(description: Any, held: Any) -> list[str]:
+        """The description pieces of a node or a mention edge
+        (:func:`description_pieces`). ``held`` is what a read returned beside
+        the string (:func:`_held`: the count and an earlier version's list),
+        or a bare list, read as an earlier version's."""
+        return description_pieces(GraphStore._held_props(description, held))
+
+    @staticmethod
+    def _held_props(description: Any, held: Any) -> dict[str, Any]:
+        """``description`` and what a read returned beside it, as properties."""
+        props: dict[str, Any] = {"description": description}
+        if isinstance(held, dict):
+            props.update(held)
+        else:
+            props[LEGACY_LIST_KEY] = held
+        return props
+
+    async def _write_description(
+        self, eid: str, old: str, members: list[str], *, summarised: bool | None = None
+    ) -> int:
+        """Set an entity's description to ``members`` — only if it still reads
+        ``old``, so a write made meanwhile is never lost. ``summarised`` sets
+        (True) or clears (False) the summary marker; ``None`` leaves it."""
+        pieces = split_description(join_description(members))
+        desc, count = join_description(pieces), description_count(pieces)
+        marker = ""
+        if summarised is not None:
+            marker = f", e.{SUMMARISED_KEY} = " + ("true" if summarised else "null")
+        r = await self._conn.query(
+            "MATCH (e:__Entity__ {id: $id}) WHERE coalesce(e.description, '') = $old "
+            f"SET e.description = $desc, e.{DESCRIPTION_COUNT_KEY} = $count, "
+            "e.descriptions = null" + marker + " RETURN count(e)",
+            # A summary is one piece: join_description replaces a "|" in it.
+            {"id": eid, "old": old, "desc": desc or None, "count": count},
+        )
+        return r.result_set[0][0] if r.result_set else 0
+
+    async def summarise_long_descriptions(
+        self,
+        llm: Any,
+        *,
+        over: int = SUMMARISE_OVER_MEMBERS,
+        max_tokens: int = 150,
+        failures: list[str] | None = None,
+    ) -> int:
+        """finalize()'s description pass: every entity holding more than
+        ``over`` descriptions gets one, the LLM's summary of the descriptions
+        it holds — an earlier summary among them, so the input is bounded by
+        what a node holds however often the entity is mentioned. Found by one
+        scan, summarised ``SUMMARY_PAGE`` entities at a time (the LLM's own
+        concurrency limit applies within a page), cut to ``MAX_SUMMARY_CHARS``,
+        and each written only if the description is unchanged since it was
+        read. Returns how many were replaced; ``failures``, when given, gets
+        each entity whose summary failed, with its error. A page whose LLM
+        call or write raises is listed there and the pass goes on, so it
+        raises only when its scan fails, before anything is written."""
+        rows = (
+            await self._conn.query(
+                # The count says how many pieces; only an earlier version's
+                # list, which has none, is read and counted.
+                "MATCH (e:__Entity__) "
+                f"WHERE e.{DESCRIPTION_COUNT_KEY} > $over OR (e.{LEGACY_LIST_KEY} IS NOT NULL "
+                f"AND size({description_members('e')}) > $over) "
+                f"RETURN e.id, e.name, coalesce(e.description, ''), {_held('e')}",
+                {"over": over},
+            )
+        ).result_set or []
+        # A count left stale by a direct write of ``description`` selects a
+        # node whose text no longer holds that many pieces: it is not long.
+        found = [
+            (eid, name or eid, current, self._members(current, held))
+            for eid, name, current, held in rows
+        ]
+        found = [row for row in found if len(row[3]) > over]
+        written = 0
+        failed: list[str] = failures if failures is not None else []
+        for start in range(0, len(found), SUMMARY_PAGE):
+            page = found[start : start + SUMMARY_PAGE]
+            prompts = [
+                _DESCRIPTION_SUMMARY_PROMPT.format(
+                    name=name,
+                    max_tokens=max_tokens,
+                    passages="\n".join(f"- {m}" for m in members),
+                )
+                for _, name, _, members in page
+            ]
+            done = 0
+            try:
+                replies = await llm.abatch_invoke(prompts)
+                for (eid, _name, current, _members), item in zip(page, replies):
+                    # Made one piece before it is measured: a "|" becomes
+                    # " ¦ ", so the limit holds for what is stored.
+                    text = description_piece(
+                        item.response.content if item.ok and item.response else ""
+                    )
+                    if not text:
+                        failed.append(f"{eid} ({item.error or 'empty reply'})")
+                    if len(text) > MAX_SUMMARY_CHARS:
+                        text = text[: MAX_SUMMARY_CHARS - 1].rsplit(" ", 1)[0].rstrip() + "…"
+                    if text:
+                        written += await self._write_description(
+                            eid, current, [text], summarised=True
+                        )
+                    done += 1
+            except Exception as exc:
+                failed.extend(f"{eid} ({exc})" for eid, *_ in page[done:])
+        if failed:
+            # Still over the limit, so the next finalize() tries them again.
+            logger.warning(
+                "Could not summarise %d long entity description(s); kept as they are: %s",
+                len(failed),
+                ", ".join(failed[:10]),
+            )
+        logger.info("Summarised %d of %d long entity descriptions", written, len(found))
+        return written
+
+    async def capture_cleanup_said(self, document_id: str, chunk_ids: list[str]) -> None:
+        """Record on the Document what its ``chunk_ids``' mention edges say,
+        before those chunks are deleted: ``cleanup_said_ids[i]`` is the entity
+        and ``cleanup_said[i]`` what one chunk said about it. The cleanup that
+        follows takes exactly that text off the entities' descriptions
+        (:meth:`rebuild_entity_descriptions`); stored with the rest of the
+        cleanup state, so a resumed cleanup still has it."""
+        ids: list[str] = []
+        said: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for start in range(0, len(chunk_ids), self._BATCH_SIZE):
+            rows = (
+                await self._conn.query(
+                    "UNWIND $cids AS cid "
+                    "MATCH (:Chunk {id: cid})<-[m:MENTIONED_IN]-(e:__Entity__) "
+                    f"RETURN e.id, m.description, {_held('m')}",
+                    {"cids": chunk_ids[start : start + self._BATCH_SIZE]},
+                )
+            ).result_set or []
+            for eid, description, descriptions in rows:
+                for d in self._members(description, descriptions):
+                    if (eid, d) not in seen:
+                        seen.add((eid, d))
+                        ids.append(eid)
+                        said.append(d)
+        await self._conn.query(
+            "MATCH (d:Document {id: $id}) SET d.cleanup_said_ids = $ids, d.cleanup_said = $said",
+            {"id": document_id, "ids": ids, "said": said},
+        )
+
+    async def get_cleanup_said(self, document_id: str) -> dict[str, set[str]]:
+        """What :meth:`capture_cleanup_said` recorded, by entity, as pieces:
+        each recorded text is one piece (:func:`description_piece`), so a
+        piece holding "|" that a cleanup an earlier version started recorded
+        is read whole, as that version's descriptions are."""
+        rows = (
+            await self._conn.query(
+                "MATCH (d:Document {id: $id}) RETURN d.cleanup_said_ids, d.cleanup_said LIMIT 1",
+                {"id": document_id},
+            )
+        ).result_set or []
+        out: dict[str, set[str]] = {}
+        if rows:
+            ids, said = rows[0]
+            for eid, d in zip(ids or [], said or []):
+                if isinstance(eid, str) and isinstance(d, str):
+                    # One piece as recorded: a cleanup an earlier version
+                    # started recorded a piece holding "|" whole.
+                    piece = description_piece(d)
+                    if piece:
+                        out.setdefault(eid, set()).add(piece)
+        return out
+
+    async def rebuild_entity_descriptions(self, ids: list[str], said: dict[str, set[str]]) -> int:
+        """After a delete or an update cut some chunks away: take what those
+        chunks said (``said``, from :meth:`capture_cleanup_said`) off the
+        descriptions of the entities in ``ids`` (only those ``said`` has text
+        for are read), so nothing a removed document said stays on them. No
+        LLM call.
+
+        - A description only a removed chunk said is dropped; one a remaining
+          mention edge still says (an unchanged chunk an update kept) stays.
+          Everything else on the node stays: text from documents ingested by
+          an earlier version, whose edges record nothing, is never lost.
+        - A node that was full (``MAX_DESCRIPTION_MEMBERS``) may have left a
+          later mention's description on its edge only; the places the
+          removed text frees are filled from the remaining edges.
+        - An entity whose description holds an LLM summary cannot have the
+          removed text taken out of the summary. When every remaining mention
+          edge says something, it is rebuilt from them
+          (``MAX_DESCRIPTION_MEMBERS`` of them, in chunk-id order, summarised
+          again by the next finalize()); otherwise its summary is kept and the
+          removed text is dropped from beside it, as above. A table row's
+          edge never says anything and holds no text, so it does not count.
+
+        Each entity is written only if unchanged since read, and read again
+        when something else wrote it meanwhile. One that still changes after
+        ``_DESCRIPTION_READS`` reads is logged and left: this runs after the
+        delete or update has taken effect, so it does not fail it.
+        Returns how many were replaced.
+        """
+        ids = list(dict.fromkeys(eid for eid in ids if said.get(eid)))
+        written = 0
+        for start in range(0, len(ids), self._BATCH_SIZE):
+            batch = ids[start : start + self._BATCH_SIZE]
+            for attempt in range(_DESCRIPTION_READS):
+                if attempt:
+                    await asyncio.sleep(_DESCRIPTION_READ_WAIT_S * attempt)
+                batch, n = await self._take_said_off(batch, said)
+                written += n
+                if not batch:
+                    break
+            else:
+                logger.warning(
+                    "%d entity description(s) kept changing while a removed "
+                    "document's text was taken off them; it may remain on: %s",
+                    len(batch),
+                    batch[:10],
+                )
+        return written
+
+    async def _take_said_off(
+        self, ids: list[str], said: dict[str, set[str]]
+    ) -> tuple[list[str], int]:
+        """One read-and-write pass of :meth:`rebuild_entity_descriptions`.
+        Returns the entities written meanwhile by something else (to read
+        again) and how many were replaced."""
+        rows = (
+            await self._conn.query(
+                "UNWIND $ids AS eid MATCH (e:__Entity__ {id: eid}) "
+                "CALL { WITH e OPTIONAL MATCH (e)-[u:MENTIONED_IN]->(c:Chunk) "
+                f"RETURN collect(CASE WHEN u IS NOT NULL AND u.{SAID_VERSION_KEY} IS NULL "
+                "AND c.record_key IS NULL THEN 1 END)[..1] AS undescribed } "
+                f"RETURN e.id, coalesce(e.description, ''), {_held('e')}, "
+                f"coalesce(e.{SUMMARISED_KEY}, false), size(undescribed) > 0",
+                {"ids": ids},
+            )
+        ).result_set or []
+        changed: list[str] = []
+        written = 0
+        for eid, current, held, summarised, undescribed in rows:
+            gone = said.get(eid, set())
+            members = self._members(current, held)
+            rebuild = summarised and not undescribed
+            if rebuild:
+                # An update removes unchanged chunks too, whose new copies say
+                # the same: a summary nothing was taken from stays.
+                if set(await self._remaining_said(eid, among=list(gone))) >= gone:
+                    continue
+                kept = await self._remaining_said(eid, limit=MAX_DESCRIPTION_MEMBERS)
+            else:
+                dropped = [m for m in members if m in gone]
+                if not dropped:
+                    continue
+                still = await self._remaining_said(eid, among=dropped)
+                if undescribed:
+                    # Two different items of an earlier version's text that
+                    # read as one piece: the removed chunk said one of them,
+                    # and an edge that records nothing may have said the other.
+                    still += shared_earlier_pieces(self._held_props(current, held))
+                kept = [m for m in members if m not in gone or m in still]
+                # Not beside a kept summary, which may already cover them.
+                if not summarised and len(members) >= MAX_DESCRIPTION_MEMBERS > len(kept):
+                    kept += await self._remaining_said(
+                        eid, limit=MAX_DESCRIPTION_MEMBERS - len(kept), besides=kept
+                    )
+            if kept == members:
+                continue
+            if await self._write_description(
+                eid, current, kept, summarised=False if rebuild else None
+            ):
+                written += 1
+            else:
+                changed.append(eid)
+        return changed, written
+
+    async def _remaining_said(
+        self,
+        eid: str,
+        *,
+        limit: int | None = None,
+        among: list[str] | None = None,
+        besides: list[str] | None = None,
+    ) -> list[str]:
+        """What ``eid``'s remaining mention edges say, each description once,
+        in the order of the first chunk (by id) that says it: only those in
+        ``among`` when given, none in ``besides``, the first ``limit``."""
+        rows = (
+            await self._conn.query(
+                "MATCH (e:__Entity__ {id: $id})-[m:MENTIONED_IN]->(c:Chunk) "
+                "WHERE m.description IS NOT NULL "
+                f"UNWIND {description_members('m')} AS d "
+                "WITH d, min(c.id) AS first "
+                "WHERE ($among IS NULL OR d IN $among) AND NOT d IN $besides "
+                "RETURN d ORDER BY first" + (" LIMIT $limit" if limit is not None else ""),
+                {"id": eid, "among": among, "besides": besides or [], "limit": limit},
+            )
+        ).result_set or []
+        return [d for (d,) in rows if isinstance(d, str) and d.strip()]
 
     async def upsert_relationships(
         self,
@@ -791,7 +1218,11 @@ class GraphStore:
                 run's edges look stale to that run's cleanup.
 
         Returns:
-            Number of relationships upserted.
+            Number of relationships upserted. One whose start or end node is
+            not in the graph is not written and not counted. A relationship-table
+            ingest that sees such a shortfall records it in ``incomplete_writes``
+            and skips :meth:`finalize_relationship_snapshot`, so no stale edges
+            are deleted on that run.
         """
         if not relationships:
             return 0
@@ -806,9 +1237,8 @@ class GraphStore:
         #
         # A relationship-table write also keeps the ``fact`` of an edge a
         # document supports: the table's is one template per mapping, and
-        # replacing the document's left the embedding of the document's text
-        # on an edge whose fact no longer said it (finalize() does not
-        # re-embed an edge that has an embedding).
+        # replacing the document's would leave an edge's fact out of step
+        # with the text its embedding was made from.
         old_snapshot = batch_snapshot = item_snapshot = ""
         if snapshot_property:
             safe_snapshot = sanitize_cypher_label(snapshot_property)
@@ -821,6 +1251,17 @@ class GraphStore:
                 "THEN old_fact ELSE r.fact END"
                 for incoming in ("item.properties", "$properties")
             )
+
+        # A dedup merge that collapses two RELATES edges stores their joined
+        # description with a piece count. A write that replaces the
+        # description replaces the count with its own (none for one piece);
+        # kept, the count would split text it was not written for at ``|``.
+        # A write without a description leaves both as they were.
+        batch_piece_count, item_piece_count = (
+            f", r.{DESCRIPTION_COUNT_KEY} = CASE WHEN {incoming}.description IS NOT NULL "
+            f"THEN {incoming}.{DESCRIPTION_COUNT_KEY} ELSE r.{DESCRIPTION_COUNT_KEY} END"
+            for incoming in ("item.properties", "props")
+        )
 
         count = 0
         for rel_type, group in by_type.items():
@@ -877,12 +1318,17 @@ class GraphStore:
                         and name not in props
                         and (value is None or isinstance(value, list))
                     )
-                rel_key = self._merge_key_value(props.get("rel_type", "")) if is_relates else ""
+                rel_key = merge_key_value(props.get("rel_type", "")) if is_relates else ""
                 key = (sid, eid, rel_key)
                 if key in folded:
                     first, acc, weight, seen = folded[key]
                     props, seen = self._fold_properties(
-                        acc, props, union_provenance=is_relates, seen=seen
+                        acc,
+                        props,
+                        union_provenance=is_relates,
+                        seen=seen,
+                        join_descriptions=rel_type == "MENTIONED_IN",
+                        union_spans=rel_type == "MENTIONED_IN",
                     )
                     folded[key] = (first, props, weight + 1, seen)
                 else:
@@ -894,8 +1340,8 @@ class GraphStore:
             for start in range(0, len(rows), self._BATCH_SIZE):
                 batch = rows[start : start + self._BATCH_SIZE]
                 batch_data = [
-                    {"start_id": sid, "end_id": eid, "properties": props}
-                    for _, sid, eid, props, _ in batch
+                    {"start_id": sid, "end_id": eid, "properties": props, "weight": weight}
+                    for _, sid, eid, props, weight in batch
                 ]
                 src_label, tgt_label = self._REL_LABEL_HINTS.get(
                     rel_type, ("__Entity__", "__Entity__")
@@ -929,13 +1375,28 @@ class GraphStore:
                         f"     coalesce(r.source_chunk_ids, []) AS old, "
                         f"     coalesce(item.properties.source_chunk_ids, []) AS contrib, "
                         f"     coalesce(r.structured_sources, []) AS old_sources, "
-                        f"     coalesce(item.properties.structured_sources, []) AS sources"
+                        f"     coalesce(item.properties.structured_sources, []) AS sources, "
+                        f"     r.fact AS prev_fact"
                         f"{old_snapshot} "
                         f"SET r += item.properties "
                         f"SET r.source_chunk_ids = old + [c IN contrib WHERE NOT c IN old], "
                         f"    r.structured_sources = old_sources + "
                         f"[s IN sources WHERE NOT s IN old_sources]"
+                        f"{batch_piece_count}"
                         f"{batch_snapshot}"
+                        f"{_DROP_STALE_FACT_EMBEDDING}"
+                    )
+                elif rel_type == "MENTIONED_IN":
+                    # A mention edge is the only record of what its chunk
+                    # said: a second write of one (a backfill of an entity
+                    # extraction already found there) adds its spans and
+                    # descriptions instead of replacing them.
+                    query = (
+                        f"UNWIND $batch AS item "
+                        f"MATCH (a:`{safe_src}` {{id: item.start_id}}), "
+                        f"(b:`{safe_tgt}` {{id: item.end_id}}) "
+                        f"MERGE (a)-[r:MENTIONED_IN]->(b) "
+                        f"{_mention_union('item.properties', ', item')}"
                     )
                 else:
                     query = (
@@ -945,9 +1406,20 @@ class GraphStore:
                         f"MERGE (a)-[r:`{safe_rel_type}`]->(b) "
                         f"SET r += item.properties"
                     )
+                # A row whose MATCH finds no endpoint is dropped, not an error.
+                # DISTINCT: one that matches several nodes with its id counts once.
+                query += " WITH DISTINCT item RETURN sum(item.weight)"
+                attempted = sum(weight for *_, weight in batch)
                 try:
-                    await self._conn.query(query, {"batch": batch_data})
-                    count += sum(weight for *_, weight in batch)
+                    result = await self._conn.query(query, {"batch": batch_data})
+                    written = _reported_count(result, attempted)
+                    count += written
+                    if written < attempted:
+                        logger.warning(
+                            f"{attempted - written} of {attempted} [{safe_rel_type}] "
+                            f"relationship(s) not written: no start or end node "
+                            f"({safe_src}→{safe_tgt}) with the given id"
+                        )
                 except Exception as exc:
                     logger.warning(
                         f"Batch upsert failed for [{safe_rel_type}] "
@@ -976,14 +1448,24 @@ class GraphStore:
                                 f"     coalesce(r.source_chunk_ids, []) AS old, "
                                 f"     coalesce($properties.source_chunk_ids, []) AS contrib, "
                                 f"     coalesce(r.structured_sources, []) AS old_sources, "
-                                f"     coalesce($properties.structured_sources, []) AS sources"
+                                f"     coalesce($properties.structured_sources, []) AS sources, "
+                                f"     r.fact AS prev_fact"
                                 f"{old_snapshot} "
                                 f"SET r += props "
                                 f"SET r.source_chunk_ids = old + "
                                 f"[c IN contrib WHERE NOT c IN old], "
                                 f"    r.structured_sources = old_sources + "
                                 f"[s IN sources WHERE NOT s IN old_sources]"
+                                f"{item_piece_count}"
                                 f"{item_snapshot}"
+                                f"{_DROP_STALE_FACT_EMBEDDING}"
+                            )
+                        elif rel.type == "MENTIONED_IN":
+                            q = (
+                                f"MATCH (a:`{safe_fb_src}` {{id: $start_id}}), "
+                                f"(b:`{safe_fb_tgt}` {{id: $end_id}}) "
+                                f"MERGE (a)-[r:MENTIONED_IN]->(b) "
+                                f"{_mention_union('$properties')}"
                             )
                         else:
                             q = (
@@ -994,8 +1476,14 @@ class GraphStore:
                             )
                         params = {"start_id": sid, "end_id": eid, "properties": props}
                         try:
-                            await self._conn.query(q, params)
-                            count += weight
+                            result = await self._conn.query(f"{q} RETURN count(r)", params)
+                            if _reported_count(result, 1):
+                                count += weight
+                            else:
+                                logger.warning(
+                                    f"Relationship {sid}-[{safe_fb_rel}]->{eid} not written: "
+                                    f"no such start or end node ({safe_fb_src}→{safe_fb_tgt})"
+                                )
                         except Exception as inner_exc:
                             logger.warning(
                                 f"Failed to upsert relationship "
@@ -1236,7 +1724,9 @@ class GraphStore:
         # 16.6 s on 4.x and timed out.
         order = "ORDER BY id " if max_hops == 1 else ""
         query = (
-            f"MATCH (c {{id: $chunk_id}})-[*1..{max_hops}]-(e:__Entity__) "
+            # Labelled, so the lookup uses the Chunk id index instead of a scan
+            # over every node.
+            f"MATCH (c:Chunk {{id: $chunk_id}})-[*1..{max_hops}]-(e:__Entity__) "
             f"RETURN DISTINCT e.id AS id, labels(e) AS labels, properties(e) AS props "
             f"{order}LIMIT 50"
         )
@@ -1256,13 +1746,29 @@ class GraphStore:
             logger.warning(f"Failed to get entities for chunk {chunk_id}: {exc}")
             return []
 
-    async def query_raw(self, cypher: str, params: dict[str, Any] | None = None) -> Any:
+    async def query_raw(
+        self,
+        cypher: str,
+        params: dict[str, Any] | None = None,
+        *,
+        read_only: bool = False,
+        timeout: int | None = None,
+    ) -> Any:
         """Execute a raw Cypher query.
 
         Escape hatch for advanced use cases. Prefer specific methods
         for standard operations.
+
+        Args:
+            cypher: The Cypher query string.
+            params: Optional query parameters.
+            read_only: Run with ``GRAPH.RO_QUERY`` so the database rejects
+                any write (use for model- or user-written queries).
+            timeout: Optional per-query timeout in milliseconds.
         """
-        return await self._conn.query(cypher, params)
+        if not read_only and timeout is None:
+            return await self._conn.query(cypher, params)
+        return await self._conn.query(cypher, params, timeout=timeout, read_only=read_only)
 
     # ── Statistics ────────────────────────────────────────────────
 
@@ -1352,8 +1858,9 @@ class GraphStore:
     # Cypher stays here per the repository pattern — facade calls these.
 
     async def get_document_record(self, document_id: str) -> DocumentRecord | None:
-        """Return persisted Document state (``path``, ``content_hash``, ``kind``)
-        as a typed ``DocumentRecord``, or ``None`` if no such Document.
+        """Return persisted Document state (``path``, ``content_hash``, ``kind``,
+        ``table``, ``loader``) as a typed ``DocumentRecord``, or ``None`` if no
+        such Document.
 
         Pre-1.1.0 Document nodes lack ``content_hash`` — the field will
         be ``None`` on those records and callers should treat that as
@@ -1361,7 +1868,8 @@ class GraphStore:
         """
         result = await self._conn.query(
             "MATCH (d:Document {id: $id}) RETURN d.path AS path, "
-            "d.content_hash AS content_hash, d.kind AS kind, d.table AS table LIMIT 1",
+            "d.content_hash AS content_hash, d.kind AS kind, d.table AS table, "
+            "d.loader AS loader LIMIT 1",
             {"id": document_id},
         )
         if not result.result_set:
@@ -1372,6 +1880,8 @@ class GraphStore:
             content_hash=row[1],
             kind=row[2] if len(row) > 2 else None,
             table=row[3] if len(row) > 3 else None,
+            # Written from the loader's metadata, which a custom loader fills.
+            loader=str(row[4]) if len(row) > 4 and row[4] is not None else None,
         )
 
     async def documents_of_table(self, signature: str) -> list[str]:
@@ -1706,13 +2216,28 @@ class GraphStore:
             batch = chunk_ids[start : start + self._BATCH_SIZE]
             result = await self._conn.query(
                 "UNWIND $cids AS cid "
-                "MATCH (e:__Entity__)-[:MENTIONED_IN]->(c:Chunk {id: cid}) "
-                "RETURN cid, e.id, labels(e), e.name, e.type, e.description, "
-                "e.source_chunk_ids",
+                "MATCH (e:__Entity__)-[m:MENTIONED_IN]->(c:Chunk {id: cid}) "
+                # What this chunk's own edge says — never the entity's
+                # description, which joins every chunk's (and a summary) and
+                # would put other documents' text on this chunk's new edge.
+                "RETURN cid, e.id, labels(e), e.name, e.type, "
+                f"m.description, e.source_chunk_ids, m.spans, {_held('m')}, "
+                f"m.{SAID_VERSION_KEY} IS NOT NULL OR c.record_key IS NOT NULL",
                 {"cids": batch},
             )
             for row in result.result_set or []:
-                cid, eid, labels, name, etype, description, source_chunk_ids = row
+                (
+                    cid,
+                    eid,
+                    labels,
+                    name,
+                    etype,
+                    description,
+                    source_chunk_ids,
+                    spans,
+                    descriptions,
+                    recorded,
+                ) = row
                 if not cid or not eid:
                     continue
                 # Tampered/partial graphs may hold a scalar where a list is
@@ -1731,7 +2256,12 @@ class GraphStore:
                         name=name if isinstance(name, str) else None,
                         type=etype if isinstance(etype, str) else None,
                         description=description if isinstance(description, str) else None,
+                        descriptions=self._members(description, descriptions),
+                        recorded=bool(recorded),
                         source_chunk_ids=[s for s in source_chunk_ids if isinstance(s, str)],
+                        spans=[int(x) for x in spans if isinstance(x, int)]
+                        if isinstance(spans, list)
+                        else [],
                     )
                 )
         return rows
@@ -1761,11 +2291,11 @@ class GraphStore:
                 "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
                 "WHERE any(c IN r.source_chunk_ids WHERE c IN $cids) "
                 "RETURN a.id, b.id, r.rel_type, r.description, r.fact, "
-                "r.src_name, r.tgt_name, r.source_chunk_ids",
+                f"r.src_name, r.tgt_name, r.source_chunk_ids, r.{DESCRIPTION_COUNT_KEY}",
                 {"cids": batch},
             )
             for row in result.result_set or []:
-                start_id, end_id, rel_type, description, fact, src_name, tgt_name, srcs = row
+                start_id, end_id, rel_type, description, fact, src_name, tgt_name, srcs, count = row
                 if not start_id or not end_id:
                     continue
                 # Same scalar-vs-list guard as the entity accessor: a
@@ -1782,6 +2312,11 @@ class GraphStore:
                             end_entity_id=end_id,
                             rel_type=rel_type if isinstance(rel_type, str) else None,
                             description=description if isinstance(description, str) else None,
+                            description_piece_count=(
+                                count
+                                if isinstance(count, int) and not isinstance(count, bool)
+                                else None
+                            ),
                             fact=fact if isinstance(fact, str) else None,
                             src_name=src_name if isinstance(src_name, str) else None,
                             tgt_name=tgt_name if isinstance(tgt_name, str) else None,
@@ -1811,7 +2346,11 @@ class GraphStore:
         (rollback is safe); a crash after this write but before the
         commit marker is also safe (the pending will be discarded along
         with its half-written cleanup state).
+
+        Also records what the old chunks' mention edges say
+        (:meth:`capture_cleanup_said`), while they still exist.
         """
+        await self.capture_cleanup_said(document_id, old_chunk_ids)
         await self._conn.query(
             "MATCH (d:Document {id: $id}) "
             "SET d.cleanup_candidates = $candidates, "
@@ -1849,7 +2388,9 @@ class GraphStore:
         """Remove cleanup-state properties — last step of the
         post-cutover cleanup. Idempotent."""
         await self._conn.query(
-            "MATCH (d:Document {id: $id}) REMOVE d.cleanup_candidates, d.cleanup_old_chunk_ids",
+            "MATCH (d:Document {id: $id}) "
+            "REMOVE d.cleanup_candidates, d.cleanup_old_chunk_ids, "
+            "d.cleanup_said_ids, d.cleanup_said",
             {"id": document_id},
         )
 
@@ -1872,7 +2413,12 @@ class GraphStore:
         check for ``== 1`` and refuse to proceed otherwise — a 0
         indicates the doc vanished between the existence check and the
         commit, and pressing on would silently delete nothing.
+
+        First records what the document's chunks' mention edges say
+        (:meth:`capture_cleanup_said`): before the marker, so a resumed delete
+        finds it; a crash between the two leaves the live document intact.
         """
+        await self.capture_cleanup_said(document_id, chunk_ids)
         result = await self._conn.query(
             "MATCH (d:Document {id: $id}) "
             "SET d.pending_delete = true, "
@@ -2636,30 +3182,14 @@ class GraphStore:
         return cls._sanitize_string(str(value))
 
     @staticmethod
-    def _merge_key_value(value: Any) -> Any:
-        """A MERGE key value, compared the way FalkorDB compares it.
-
-        Numbers are equal by value (``5`` and ``5.0`` are one key, as are
-        ``0`` and ``-0.0``), a boolean is never equal to a number, and a string
-        is never equal to either. Python's ``==`` and ``hash`` already treat
-        numbers that way, so tagging the kind keeps ``True`` apart from ``1``
-        and ``"5"`` apart from ``5`` without splitting ``5`` from ``5.0``.
-        """
-        if isinstance(value, bool):
-            return ("bool", value)
-        if isinstance(value, int | float):
-            return ("number", value)
-        if isinstance(value, str):
-            return ("string", value)
-        return ("other", json.dumps(value, sort_keys=True, default=str))
-
-    @staticmethod
     def _fold_properties(
         acc: dict[str, Any],
         props: dict[str, Any],
         *,
         union_provenance: bool,
         seen: set[Any] | None = None,
+        join_descriptions: bool = False,
+        union_spans: bool = False,
     ) -> tuple[dict[str, Any], set[Any] | None]:
         """Apply a later write of the same key on top of an earlier one.
 
@@ -2687,6 +3217,32 @@ class GraphStore:
         new_owners = props.get("structured_sources")
         if union_provenance and isinstance(owners, list) and isinstance(new_owners, list):
             merged["structured_sources"] = owners + [x for x in new_owners if x not in owners]
+        # A RELATES write that replaces the description replaces its piece
+        # count too, as the edge write does: the earlier write's count, kept,
+        # would split the later text at ``|``.
+        if union_provenance and "description" in props:
+            merged.pop(DESCRIPTION_COUNT_KEY, None)
+            if props.get(DESCRIPTION_COUNT_KEY) is not None:
+                merged[DESCRIPTION_COUNT_KEY] = props[DESCRIPTION_COUNT_KEY]
+        if join_descriptions:
+            members = description_pieces(acc)
+            members += [d for d in description_pieces(props) if d not in members]
+            if members:
+                set_description(merged, members)
+            else:
+                merged.pop("descriptions", None)
+        # A mention edge's flat ``[start, end, ...]`` spans: both writes' pairs,
+        # each once, as the edge write itself combines them.
+        if union_spans:
+            pairs: list[tuple[Any, Any]] = []
+            for side in (acc, props):
+                flat = side.get("spans")
+                if isinstance(flat, list):
+                    for pair in zip(flat[0::2], flat[1::2]):
+                        if pair not in pairs:
+                            pairs.append(pair)
+            if pairs:
+                merged["spans"] = [x for pair in pairs for x in pair]
         old = acc.get("source_chunk_ids")
         contrib = props.get("source_chunk_ids")
         if union_provenance and isinstance(old, list):

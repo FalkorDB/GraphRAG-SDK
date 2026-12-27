@@ -169,6 +169,13 @@ class TestCoerceAttributeValue:
             ("False", "BOOLEAN", (True, False)),
             ("maybe", "BOOLEAN", (False, None)),
             (1, "BOOLEAN", (True, True)),
+            (0, "BOOLEAN", (True, False)),
+            (1.0, "BOOLEAN", (True, True)),
+            (0.0, "BOOLEAN", (True, False)),
+            (2, "BOOLEAN", (False, None)),
+            (-1, "BOOLEAN", (False, None)),
+            (0.5, "BOOLEAN", (False, None)),
+            (float("nan"), "BOOLEAN", (False, None)),
             ("hello", "STRING", (True, "hello")),
             ("  ", "STRING", (False, None)),
             (42, "STRING", (True, "42")),
@@ -179,6 +186,65 @@ class TestCoerceAttributeValue:
     )
     def test_matrix(self, value, prop_type, expected):
         assert _coerce_attribute_value(value, prop_type) == expected
+
+
+class TestNonFiniteNumbersAreDropped:
+    """#421: an INTEGER of "infinity" or "1e999" raised OverflowError and failed
+    the ingest. #436: a FLOAT of "NaN" was stored as NaN."""
+
+    @pytest.mark.parametrize(
+        "value", ["infinity", "-inf", "1e999", float("inf"), "nan", float("nan")]
+    )
+    def test_integer(self, value):
+        assert _coerce_attribute_value(value, "INTEGER") == (False, None)
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (9007199254740993, 9007199254740993),
+            ("9007199254740993", 9007199254740993),
+            (" -9007199254740993 ", -9007199254740993),
+            (2**63 - 1, 2**63 - 1),
+            (str(-(2**63)), -(2**63)),
+            ("30.0", 30),
+            (30.7, 30),
+        ],
+    )
+    def test_integer_keeps_its_exact_value(self, value, expected):
+        assert _coerce_attribute_value(value, "INTEGER") == (True, expected)
+
+    @pytest.mark.parametrize("value", [2**63, str(-(2**63) - 1), 10**400, "1" * 5000, 1e30])
+    def test_integer_falkordb_cannot_store_is_dropped(self, value):
+        assert _coerce_attribute_value(value, "INTEGER") == (False, None)
+
+    @pytest.mark.parametrize(
+        "value", ["NaN", "nan", "inf", "-Infinity", "1e999", float("nan"), float("inf")]
+    )
+    def test_float(self, value):
+        assert _coerce_attribute_value(value, "FLOAT") == (False, None)
+
+    @pytest.mark.parametrize("prop_type", ["INTEGER", "FLOAT"])
+    def test_python_int_too_large_for_a_float(self, prop_type):
+        """float(10**400) raises OverflowError itself (no infinity is produced),
+        so this reaches the OverflowError handler directly."""
+        assert _coerce_attribute_value(10**400, prop_type) == (False, None)
+
+    def test_finite_numbers_still_coerce(self):
+        assert _coerce_attribute_value("1.5", "FLOAT") == (True, 1.5)
+        assert _coerce_attribute_value("1e3", "INTEGER") == (True, 1000)
+
+    def test_the_rest_of_the_entity_is_kept(self):
+        declared = {
+            "age": Attribute(name="age", type="INTEGER"),
+            "height": Attribute(name="height", type="FLOAT"),
+            "nickname": Attribute(name="nickname", type="STRING"),
+        }
+        raw = {"age": "infinity", "height": "NaN", "nickname": "Al"}
+        assert _coerce_attributes(raw, declared) == {
+            "age": None,
+            "height": None,
+            "nickname": "Al",
+        }
 
 
 class TestCoerceAttributes:
@@ -246,3 +312,20 @@ class TestPromptTemplate:
         # The example output ontology must mention attributes so the LLM
         # knows to include the field.
         assert '"attributes"' in prompt
+
+    def test_json_examples_are_valid_json_in_rendered_prompt(self):
+        import json
+
+        for example in (_DEFAULT_JSON_EXAMPLE, _JSON_EXAMPLE_WITH_ATTRS):
+            prompt = VERIFY_EXTRACT_RELS_PROMPT.format(
+                entity_types="Person",
+                relation_patterns="",
+                attribute_block="",
+                relationship_type_instruction="- type: ...\n",
+                entities_json="[]",
+                text="...",
+                json_example=example,
+            )
+            assert "{{" not in prompt
+            assert example in prompt
+            json.loads(example)

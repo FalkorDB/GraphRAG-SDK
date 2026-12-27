@@ -37,6 +37,7 @@ class TestNormalizeEntityName:
             ("Jardín Mecánico", "Jardin Mecanico"),
             ("Ayuntamiento de Calarosa.", "ayuntamiento de calarosa"),
             ("  Cape  Morrow   Light ", "Cape Morrow Light"),
+            ("ﾊﾞﾘ", "バリ"),
         ],
     )
     def test_variants_fold_together(self, a: str, b: str) -> None:
@@ -48,6 +49,15 @@ class TestNormalizeEntityName:
             "Elias Whitford"
         )
 
+    @pytest.mark.parametrize(
+        "a,b",
+        [("Model 1.5", "Model 15"), ("1.12.2020", "11.2.2020"), ("Python 3.10", "Python 31.0")],
+    )
+    def test_a_dot_between_digits_is_not_an_abbreviation_mark(self, a: str, b: str) -> None:
+        """A merged "Model 15" is an alias of "Model 1.5", not a spelling of it (#424)."""
+        assert normalize_entity_name(a) != normalize_entity_name(b)
+        assert normalize_entity_name("A.I. 2.0") == normalize_entity_name("AI 2.0")
+
     def test_an_all_article_name_does_not_normalize_to_empty(self) -> None:
         assert normalize_entity_name("The") != ""
 
@@ -57,6 +67,9 @@ class TestNormalizeEntityName:
             ("東京", "大阪"),
             ("القاهرة", "بغداد"),
             ("東京", "Tokyo"),
+            ("パリ", "バリ"),
+            ("कमल", "कमला"),
+            ("มานี", "มานิ"),
         ],
     )
     def test_non_latin_names_do_not_collapse_together(self, a: str, b: str) -> None:
@@ -308,17 +321,34 @@ class TestMergePreservesDescriptions:
             ],
             judge=AllSameJudge(),
         )
-        assert self._description_writes(sim) == ["a physicist"]
+        assert all(" | " not in (w or "") for w in self._description_writes(sim))
+        (survivor,) = sim.nodes.values()
+        assert survivor["props"]["description"] == "a physicist"
 
     async def test_existing_segments_are_not_repeated(self):
         """Dedup compares members, not whole strings.
 
-        Once a survivor holds ``["a lighthouse", "first lit in 1871"]``,
+        Once a survivor holds ``"a lighthouse | first lit in 1871"``,
         absorbing a node described as ``"first lit in 1871"`` used to append
         it again. Across incremental finalize cycles that compounds on hub
-        entities. The members are the survivor's stored ``descriptions``
-        list, the shape every merge writes.
+        entities. The members are the pieces of the survivor's one stored
+        ``description``, split at ``|`` (its count says it holds two), the
+        shape every merge writes.
         """
+        sim = await simulate(
+            [
+                ["e1", "Cape Morrow Light", "a lighthouse | first lit in 1871", "Location"],
+                ["e2", "cape morrow light", "first lit in 1871", "Location"],
+            ],
+            stored={"e1": {"props": {"description_piece_count": 2}}},
+            judge=AllSameJudge(),
+        )
+        assert sim.merged == 1
+        assert self._description_writes(sim) == []
+
+    async def test_an_earlier_versions_list_is_dropped_with_the_text_unchanged(self):
+        """A survivor an earlier version wrote keeps a ``descriptions`` list
+        beside the string; the merge rewrites the same text and drops it."""
         sim = await simulate(
             [
                 ["e1", "Cape Morrow Light", "a lighthouse | first lit in 1871", "Location"],
@@ -327,8 +357,8 @@ class TestMergePreservesDescriptions:
             stored={"e1": {"props": {"descriptions": ["a lighthouse", "first lit in 1871"]}}},
             judge=AllSameJudge(),
         )
-        assert sim.merged == 1
-        assert self._description_writes(sim) == []
+        assert self._description_writes(sim) == ["a lighthouse | first lit in 1871"]
+        assert "descriptions" not in sim.nodes["e1"]["props"]
 
     async def test_segments_accumulate_once_across_a_group(self):
         sim = await simulate(
@@ -370,6 +400,55 @@ class TestMergePreservesDescriptions:
         assert (
             "ELSE old_sources + [x IN coalesce(e.structured_sources, []) "
             "WHERE NOT x IN old_sources] END"
+        ) in q
+
+    @pytest.mark.parametrize("direction", ["in", "out"])
+    def test_relates_moves_combine_descriptions_and_fact_on_collapse(self, direction):
+        """When a dedup merge moves a RELATES edge onto the survivor and the
+        survivor already has an edge of the same rel_type to the same entity,
+        both descriptions are kept (joined and deduplicated, as on nodes), the
+        ``fact`` is rebuilt around them, and the embedding — of the fact — is
+        kept only while the fact is the duplicate's or the survivor's edge's,
+        so finalize() re-embeds a changed one. One piece on both is kept as
+        either edge stored it."""
+        from graphrag_sdk.core.descriptions import DESCRIPTION_COUNT_KEY
+        from graphrag_sdk.storage.merge_query import (
+            _whole_text,
+            combined_descriptions,
+            description_count_of,
+            description_members,
+            joined_description,
+        )
+
+        q = absorb_query([("RELATES", direction)], [], [])
+        assert f"{description_members('ex')} AS old_ds" in q
+        assert "ex IS NULL AS no_ex" in q
+        assert f"{_whole_text('ex')} AS old_whole" in q
+        assert "ex.fact AS old_fact, ex.embedding AS old_emb" in q
+        assert f"{combined_descriptions('old_ds', 'e', cap=False)} AS all_ds" in q
+        assert (
+            f"CASE WHEN size(all_ds) = 1 THEN coalesce({_whole_text('e')}, old_whole, "
+            f"{joined_description('all_ds')}) ELSE {joined_description('all_ds')} END AS all_text"
+        ) in q
+        assert "AS old_dhead" in q and "AS old_head" in q and "AS fact_head" in q
+        assert (
+            "CASE WHEN no_ex THEN e.fact "
+            "WHEN fact_head IS NULL THEN coalesce(e.fact, old_fact) "
+            "WHEN all_text IS NULL THEN fact_head "
+            "ELSE fact_head + ': ' + all_text END AS new_fact"
+        ) in q
+        assert "nr.description = CASE WHEN no_ex THEN e.description ELSE all_text END" in q
+        assert (
+            f"nr.{DESCRIPTION_COUNT_KEY} = CASE WHEN no_ex THEN e.{DESCRIPTION_COUNT_KEY} "
+            f"ELSE {description_count_of('all_ds')} END"
+        ) in q
+        assert "nr.descriptions = CASE WHEN no_ex THEN e.descriptions ELSE null END" in q
+        assert "nr.fact = new_fact" in q
+        assert (
+            "nr.embedding = CASE WHEN e.embedding IS NOT NULL "
+            "AND coalesce(new_fact, '') = coalesce(e.fact, '') THEN e.embedding "
+            "WHEN NOT no_ex AND old_emb IS NOT NULL "
+            "AND coalesce(new_fact, '') = coalesce(old_fact, '') THEN old_emb ELSE null END"
         ) in q
 
     def test_node_provenance_is_unioned_before_deletion(self):

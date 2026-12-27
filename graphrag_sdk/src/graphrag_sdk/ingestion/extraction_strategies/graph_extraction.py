@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
+import math
 from datetime import date, datetime
 from typing import Any
 
 from graphrag_sdk.core.context import Context
+from graphrag_sdk.core.descriptions import description_piece, set_description
+from graphrag_sdk.core.exceptions import ModelLoadError
 from graphrag_sdk.core.models import (
     _SDK_MANAGED_ATTRIBUTE_NAMES,
     Attribute,
@@ -26,6 +30,12 @@ from graphrag_sdk.core.models import (
     reject_reserved_labels,
 )
 from graphrag_sdk.core.providers import LLMInterface
+from graphrag_sdk.ingestion.evidence import (
+    evidence_text,
+    find_spans,
+    flat_spans,
+    is_whole_word,
+)
 from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
 from graphrag_sdk.ingestion.extraction_strategies.coref_resolvers import CorefResolver
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
@@ -35,6 +45,7 @@ from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
     GLiNERExtractor,
     LLMExtractor,
     _build_spans,
+    _json_text,
     _strip_markdown_fences,
     compute_entity_id,
     is_valid_entity_name,
@@ -182,18 +193,19 @@ VERIFY_EXTRACT_RELS_PROMPT = (
     "Return ONLY valid JSON, nothing else."
 )
 
+# Substituted as a ``.format()`` value, so braces are literal (not escaped).
 _DEFAULT_JSON_EXAMPLE = (
-    '{{"entities": [{{"name": "...", "type": "...", "description": "..."}}], '
-    '"relationships": [{{"source": "...", "target": "...", "type": "...", '
-    '"description": "...", "span_start": 0, "span_end": 50}}]}}'
+    '{"entities": [{"name": "...", "type": "...", "description": "..."}], '
+    '"relationships": [{"source": "...", "target": "...", "type": "...", '
+    '"description": "...", "span_start": 0, "span_end": 50}]}'
 )
 
 _JSON_EXAMPLE_WITH_ATTRS = (
-    '{{"entities": [{{"name": "...", "type": "...", "description": "...", '
-    '"attributes": {{}}}}], '
-    '"relationships": [{{"source": "...", "target": "...", "type": "...", '
+    '{"entities": [{"name": "...", "type": "...", "description": "...", '
+    '"attributes": {}}], '
+    '"relationships": [{"source": "...", "target": "...", "type": "...", '
     '"description": "...", "span_start": 0, "span_end": 50, '
-    '"attributes": {{}}}}]}}'
+    '"attributes": {}}]}'
 )
 
 
@@ -357,6 +369,48 @@ def _ontology_has_attributes(ontology: Ontology) -> bool:
     return has_entity_attrs or has_relation_attrs
 
 
+def _json_list(data: dict[str, Any], key: str) -> tuple[list[Any], bool]:
+    """``(items, malformed)`` for ``data[key]``.
+
+    ``data.get(key, [])`` only covers a missing key. A model that answers
+    ``"relationships": null`` made the loop raise ``TypeError`` and abort the
+    ingest (#422), and a string would be walked one character at a time.
+
+    A JSON array comes back as itself, and a missing key as ``[]`` (nothing
+    was claimed). Any other value is ``[]`` with ``malformed=True``, so the
+    caller can report the field as incomplete instead of as a valid empty
+    result: an empty array and a broken field must not look alike.
+    """
+    if key not in data:
+        return [], False
+    value = data[key]
+    if isinstance(value, list):
+        return value, False
+    return [], True
+
+
+#: What FalkorDB can store as an integer.
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+
+def _to_integer(value: Any) -> int:
+    """``value`` as an int, exact for ints and integer strings.
+
+    Only other values (``30.0``, ``"30.5"``) go through ``float``, which cannot
+    hold every integer above 2**53. Raises ``ValueError`` or ``OverflowError``
+    when there is no such integer, or FalkorDB could not store it.
+    """
+    try:
+        number = value if isinstance(value, int) else int(str(value))
+    except ValueError:
+        # int() of inf raises OverflowError, which used to fail the whole
+        # ingest (#421); NaN raises ValueError.
+        number = int(float(value))
+    if not _INT64_MIN <= number <= _INT64_MAX:
+        raise OverflowError("outside the signed 64-bit range")
+    return number
+
+
 def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
     """Coerce ``value`` to ``prop_type``. Returns ``(ok, coerced)``.
 
@@ -372,16 +426,24 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
         if pt == "INTEGER":
             if isinstance(value, bool):
                 return False, None
-            return True, int(float(value))
+            return True, _to_integer(value)
         if pt == "FLOAT":
             if isinstance(value, bool):
                 return False, None
-            return True, float(value)
+            number = float(value)
+            # "NaN" and "inf" parse as floats but are not values (#436).
+            if not math.isfinite(number):
+                return False, None
+            return True, number
         if pt == "BOOLEAN":
             if isinstance(value, bool):
                 return True, value
             if isinstance(value, (int, float)):
-                return True, bool(value)
+                # Only 0 and 1 mean false and true, as for the strings
+                # "0" and "1"; bool() would read 2 or -1 as true.
+                if value in (0, 1):
+                    return True, bool(value)
+                return False, None
             if isinstance(value, str):
                 v = value.strip().lower()
                 if v in {"true", "yes", "y", "1"}:
@@ -413,7 +475,7 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
             if isinstance(value, (list, tuple, set)):
                 return True, list(value)
             return True, [value]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, None
     return False, None
 
@@ -589,7 +651,8 @@ class GraphExtraction(ExtractionStrategy):
             declared, and that path *does* restrict the prompt and prune
             non-conforming edges. Pass ``[]`` to restore the old
             open-vocabulary behaviour where the model invents every label.
-        max_concurrency: Maximum parallel LLM calls.
+        max_concurrency: Maximum parallel LLM calls. ``None`` uses the
+            default; a value below 1 is rejected.
     """
 
     def __init__(
@@ -611,7 +674,17 @@ class GraphExtraction(ExtractionStrategy):
         self.relation_types = _clean_relation_labels(
             list(DEFAULT_RELATION_TYPES) if relation_types is None else list(relation_types)
         )
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         self._max_concurrency = max_concurrency
+
+    async def prepare(self) -> None:
+        # Loads a local NER model (GLiNER, spaCy) before the document is
+        # written; an LLMExtractor has nothing to load.
+        # A custom extractor that does not subclass EntityExtractor may lack it.
+        ready = getattr(self.entity_extractor, "ensure_ready", lambda: None)()
+        if inspect.isawaitable(ready):
+            await ready
 
     async def extract(
         self,
@@ -674,6 +747,8 @@ class GraphExtraction(ExtractionStrategy):
         relation_failed_chunk_uids: set[str] = set()
 
         # ── Optional: Coreference resolution per chunk ──
+        # The models read the resolved text, but the chunk node stores
+        # ``chunk.text``: spans written to the graph index that.
         chunk_texts: list[str] = []
         if self.coref_resolver is not None:
             for chunk in active_chunks:
@@ -720,12 +795,21 @@ class GraphExtraction(ExtractionStrategy):
                     failed_chunk_uids.add(chunk.uid)
                     chunk_entities.append([])
                 else:
-                    parsed = LLMExtractor._parse_response(
+                    parsed, ner_malformed = LLMExtractor._parse_ner(
                         item.response.content,
                         entity_types,
                         chunk.uid,
                         self.entity_extractor._threshold,
                     )
+                    if ner_malformed:
+                        # A broken ``entities`` field is not "no entities": report
+                        # the chunk so a caller does not certify the document.
+                        ctx.log(
+                            f"Step 1 NER returned a malformed entities field for "
+                            f"chunk {chunk.index}",
+                            logging.WARNING,
+                        )
+                        failed_chunk_uids.add(chunk.uid)
                     chunk_entities.append(parsed)
         else:
             # Local extractors (GLiNER, custom): use asyncio.gather
@@ -737,8 +821,28 @@ class GraphExtraction(ExtractionStrategy):
                         text, entity_types, chunk_uid
                     )
 
-            tasks = [_step1(text, chunk.uid) for text, chunk in zip(chunk_texts, active_chunks)]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
+            tasks = [
+                asyncio.ensure_future(_step1(text, chunk.uid))
+                for text, chunk in zip(chunk_texts, active_chunks)
+            ]
+            # A model that could not load (e.g. GLiNER without protobuf) fails
+            # every chunk the same way. Raise it as soon as one chunk reports
+            # it, cancelling the chunks still running, rather than warning per
+            # chunk and carrying on LLM-only; other errors stay per chunk.
+            try:
+                for done in asyncio.as_completed(tasks):
+                    try:
+                        await done
+                    except ModelLoadError:
+                        raise
+                    except Exception:
+                        pass  # handled per chunk below
+            except BaseException:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+            results = [t.exception() or t.result() for t in tasks]
             for i, result in enumerate(results):
                 if isinstance(result, Exception):
                     ctx.log(
@@ -810,14 +914,37 @@ class GraphExtraction(ExtractionStrategy):
                     # chunk that already failed step 1 is not double-counted.
                     if chunk.uid not in failed_chunk_uids:
                         relation_failed_chunk_uids.add(chunk.uid)
-                    # Fall back to step 1 entities only
+                    # Fall back to step 1 entities only. One without a
+                    # description gets the sentence around its spans on its
+                    # mention edge.
+                    self._record_mentions(
+                        chunk_entities[chunk_idx],
+                        chunk.text,
+                        chunk.uid,
+                        read_text=chunk_texts[chunk_idx],
+                    )
                     all_entities.extend(chunk_entities[chunk_idx])
                     continue
 
                 assert item.response is not None
-                verified_ents, rels = self._parse_step2_response(
+                verified_ents, rels, step2_malformed = self._parse_step2(
                     item.response.content, entity_types, chunk.uid, ontology
                 )
+                if step2_malformed:
+                    # The valid field's records are kept below. The broken one
+                    # is reported, not read as a valid empty array. A chunk
+                    # that already failed step 1 is not double-counted.
+                    ctx.log(
+                        f"Step 2 verify+rels returned a malformed field for chunk {chunk.index}",
+                        logging.WARNING,
+                    )
+                    if chunk.uid not in failed_chunk_uids:
+                        relation_failed_chunk_uids.add(chunk.uid)
+                if chunk_texts[chunk_idx] != chunk.text:
+                    # The model's evidence offsets index the resolved text it
+                    # read, not the stored chunk, and cannot be moved onto it.
+                    for rel in rels:
+                        rel.spans = {}  # type: ignore[attr-defined]
                 if verified_ents:
                     # Carry over spans/confidence from step 1 entities
                     step1_ents = chunk_entities[chunk_idx]
@@ -827,10 +954,13 @@ class GraphExtraction(ExtractionStrategy):
                         chunk_texts[chunk_idx],
                         chunk.uid,
                     )
-                    all_entities.extend(verified_ents)
                 else:
                     # LLM returned no entities — use step 1 entities
-                    all_entities.extend(chunk_entities[chunk_idx])
+                    verified_ents = chunk_entities[chunk_idx]
+                self._record_mentions(
+                    verified_ents, chunk.text, chunk.uid, read_text=chunk_texts[chunk_idx]
+                )
+                all_entities.extend(verified_ents)
                 all_relations.extend(rels)
 
         # ── Aggregate across chunks ──
@@ -841,8 +971,19 @@ class GraphExtraction(ExtractionStrategy):
         all_mentions: list[EntityMention] = []
         for ent in merged_entities:
             ent_id = compute_entity_id(ent.name, ent.type)
+            ent_spans = getattr(ent, "spans", None) or {}
+            chunk_descriptions = getattr(ent, "chunk_descriptions", None) or {}
             for chunk_id in ent.source_chunk_ids:
-                all_mentions.append(EntityMention(chunk_id=chunk_id, entity_id=ent_id))
+                all_mentions.append(
+                    EntityMention(
+                        chunk_id=chunk_id,
+                        entity_id=ent_id,
+                        spans=flat_spans(
+                            (o["start"], o["end"]) for o in ent_spans.get(chunk_id, [])
+                        ),
+                        descriptions=list(chunk_descriptions.get(chunk_id, [])),
+                    )
+                )
 
         # ── Build entity type map for relationship endpoint resolution ──
         entity_type_map: dict[str, str] = {}
@@ -893,6 +1034,49 @@ class GraphExtraction(ExtractionStrategy):
         return graph_data
 
     @staticmethod
+    def _record_mentions(
+        entities: list[ExtractedEntity],
+        chunk_text: str,
+        chunk_id: str,
+        *,
+        read_text: str | None = None,
+    ) -> None:
+        """Record, per chunk, where it names each entity and what it says the
+        entity is, for that entity's mention edge.
+
+        The spans are every place the chunk names the entity (the step-1 spans
+        when its name is not found verbatim). What the chunk says it is: the
+        model's description, or the sentence around its spans when the model
+        gave none. The mention edge keeps both, so the entity's description can
+        be rebuilt from its edges after a merge or a delete.
+
+        ``chunk_text`` is the text the chunk node stores, and the spans index
+        it. ``read_text`` is the text the models read when coreference
+        resolution rewrote it ("He" -> "Alice Smith" moves every later
+        offset): the step-1 spans index that text, so they are kept only when
+        it is the stored text, and the sentence around a mention is cut from
+        it, where the pronouns are already resolved.
+        """
+        read = chunk_text if read_text is None else read_text
+        same_text = read == chunk_text
+        for ent in entities:
+            # A model's own offsets can land inside a word ("US" in
+            # "business"); only whole words stand in for a name not found.
+            step1 = [
+                (o["start"], o["end"])
+                for o in (getattr(ent, "spans", None) or {}).get(chunk_id, [])
+                if is_whole_word(read, o["start"], o["end"])
+            ]
+            spans = find_spans(chunk_text, ent.name) or (step1 if same_text else [])
+            read_spans = spans if same_text else (find_spans(read, ent.name) or step1)
+            ent.spans = {chunk_id: [{"start": s, "end": e} for s, e in spans]}  # type: ignore[attr-defined]
+            # One piece: a "|" in it (a table row's evidence) must not split
+            # it once it is joined with what other chunks said.
+            text = description_piece(ent.description.strip() or evidence_text(read, read_spans))
+            ent.chunk_descriptions = {chunk_id: [text]} if text else {}  # type: ignore[attr-defined]
+            ent.description = text
+
+    @staticmethod
     def _merge_step1_metadata(
         verified: list[ExtractedEntity],
         step1: list[ExtractedEntity],
@@ -903,7 +1087,12 @@ class GraphExtraction(ExtractionStrategy):
 
         Matches by normalized name. Step 1 spans (from GLiNER2) are used
         directly. For entities the LLM discovered (not in step 1), spans
-        are computed via ``str.find()`` on the chunk text.
+        are where the chunk text names them as a whole name
+        (:func:`find_spans`).
+
+        ``chunk_text`` is the text the models read (coreference-resolved when
+        a resolver is set), so these spans index it; ``_record_mentions``
+        decides which of them may index the stored chunk.
         """
         # Build lookup: normalized name → step 1 entity
         s1_lookup: dict[str, ExtractedEntity] = {}
@@ -923,11 +1112,11 @@ class GraphExtraction(ExtractionStrategy):
                 if s1_conf is not None:
                     ent.confidence = s1_conf  # type: ignore[attr-defined]
             else:
-                # Entity is new from step 2 — compute spans via case-insensitive search
-                idx = chunk_text.lower().find(ent.name.lower())
-                if idx >= 0:
+                # Entity is new from step 2 — where the text names it
+                found = find_spans(chunk_text, ent.name)
+                if found:
                     ent.spans = {  # type: ignore[attr-defined]
-                        source_chunk_id: [{"start": idx, "end": idx + len(ent.name)}]
+                        source_chunk_id: [{"start": s, "end": e} for s, e in found]
                     }
 
     # ── Step 2 Response Parsing ──────────────────────────────────
@@ -940,6 +1129,27 @@ class GraphExtraction(ExtractionStrategy):
         ontology: Ontology | None = None,
     ) -> tuple[list[ExtractedEntity], list[ExtractedRelation]]:
         """Parse the step 2 LLM response (verified entities + relationships).
+
+        See :meth:`_parse_step2` for the same parse with a malformed-field flag.
+        """
+        entities, relations, _ = GraphExtraction._parse_step2(
+            content, entity_types, source_chunk_id, ontology
+        )
+        return entities, relations
+
+    @staticmethod
+    def _parse_step2(
+        content: str,
+        entity_types: list[str],
+        source_chunk_id: str,
+        ontology: Ontology | None = None,
+    ) -> tuple[list[ExtractedEntity], list[ExtractedRelation], bool]:
+        """Parse the step 2 LLM response (verified entities + relationships).
+
+        The third element is ``True`` when ``entities`` or ``relationships``
+        is present but not a JSON array (``null``, a number, a string). The
+        valid field's records are still returned, so the caller can keep
+        them and report the chunk's step 2 as incomplete.
 
         When ``ontology`` declares attributes for an entity / relation type, every
         prose-extractable declared attribute (see :func:`_prose_extractable`)
@@ -954,10 +1164,10 @@ class GraphExtraction(ExtractionStrategy):
             data = json.loads(text)
         except json.JSONDecodeError:
             logger.warning("Step 2 returned invalid JSON for chunk %s", source_chunk_id)
-            return [], []
+            return [], [], False
 
         if not isinstance(data, dict):
-            return [], []
+            return [], [], False
 
         ent_props_by_label: dict[str, dict[str, Attribute]] = {}
         rel_props_by_label: dict[str, dict[str, Attribute]] = {}
@@ -975,17 +1185,18 @@ class GraphExtraction(ExtractionStrategy):
 
         # Parse entities
         entities: list[ExtractedEntity] = []
-        for item in data.get("entities", []):
+        entity_items, entities_malformed = _json_list(data, "entities")
+        for item in entity_items:
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name", "")).strip()
+            name = _json_text(item, "name")
             if not is_valid_entity_name(name, entity_types):
                 continue
-            raw_type = str(item.get("type", "")).strip()
+            raw_type = _json_text(item, "type")
             if "/" in raw_type or "(" in raw_type or ")" in raw_type:
                 continue
             etype = label_for_type(raw_type, entity_types)
-            description = str(item.get("description", "")).strip()
+            description = _json_text(item, "description")
 
             declared = ent_props_by_label.get(etype, {})
             attributes: dict[str, Any] = {}
@@ -1006,12 +1217,13 @@ class GraphExtraction(ExtractionStrategy):
 
         # Parse relationships
         relations: list[ExtractedRelation] = []
-        for item in data.get("relationships", []):
+        relation_items, relations_malformed = _json_list(data, "relationships")
+        for item in relation_items:
             if not isinstance(item, dict):
                 continue
-            source = str(item.get("source", "")).strip()
-            target = str(item.get("target", "")).strip()
-            rel_type = str(item.get("type", "")).strip()
+            source = _json_text(item, "source")
+            target = _json_text(item, "target")
+            rel_type = _json_text(item, "type")
             if not source or not target or not rel_type:
                 continue
             if not is_valid_entity_name(source, entity_types) or not is_valid_entity_name(
@@ -1019,7 +1231,7 @@ class GraphExtraction(ExtractionStrategy):
             ):
                 continue
 
-            description = str(item.get("description", "")).strip()
+            description = _json_text(item, "description")
 
             extra: dict[str, Any] = {}
             spans = _build_spans(item, source_chunk_id, "span_start", "span_end")
@@ -1045,7 +1257,7 @@ class GraphExtraction(ExtractionStrategy):
                 )
             )
 
-        return entities, relations
+        return entities, relations, entities_malformed or relations_malformed
 
     # ── Aggregation ──────────────────────────────────────────────
 
@@ -1053,7 +1265,8 @@ class GraphExtraction(ExtractionStrategy):
     def _aggregate_entities(
         entities: list[ExtractedEntity],
     ) -> list[ExtractedEntity]:
-        """Deduplicate entities by (normalized name, type), keeping longer descriptions.
+        """Deduplicate entities by (normalized name, type), keeping what each
+        chunk said (``chunk_descriptions``) and the longer description.
 
         Merges ``spans`` dicts across chunks so the final entity carries
         character offsets from every chunk it appeared in.
@@ -1073,6 +1286,17 @@ class GraphExtraction(ExtractionStrategy):
                 for cid in ent.source_chunk_ids:
                     if cid not in existing.source_chunk_ids:
                         existing.source_chunk_ids.append(cid)
+                # Per chunk, every distinct description: the same entity named
+                # twice in one chunk keeps what both said.
+                chunk_descriptions = getattr(ent, "chunk_descriptions", None) or {}
+                if chunk_descriptions:
+                    held = getattr(existing, "chunk_descriptions", None) or {}
+                    for chunk_id, texts in chunk_descriptions.items():
+                        have = held.setdefault(chunk_id, [])
+                        for text in texts:
+                            if text not in have:
+                                have.append(text)
+                    existing.chunk_descriptions = held  # type: ignore[attr-defined]
                 # Merge spans: {chunk_id: [{start, end}, ...]}
                 ent_spans = getattr(ent, "spans", None) or {}
                 if ent_spans:
@@ -1080,10 +1304,12 @@ class GraphExtraction(ExtractionStrategy):
                     for chunk_id, offsets in ent_spans.items():
                         existing_spans.setdefault(chunk_id, []).extend(offsets)
                     existing.spans = existing_spans  # type: ignore[attr-defined]
-                # Merge attributes: last-write-wins per key, matching FalkorDB's
-                # ``SET n += props`` semantics at the storage layer.
+                # Missing or invalid values in one chunk must not erase a
+                # value extracted from another chunk.
                 if ent.attributes:
-                    existing.attributes.update(ent.attributes)
+                    existing.attributes.update(
+                        {key: value for key, value in ent.attributes.items() if value is not None}
+                    )
             else:
                 seen[key] = ExtractedEntity(
                     name=ent.name,
@@ -1093,6 +1319,11 @@ class GraphExtraction(ExtractionStrategy):
                     attributes=dict(ent.attributes),
                     **_optional_extras(ent),
                 )
+                chunk_descriptions = getattr(ent, "chunk_descriptions", None)
+                if chunk_descriptions:
+                    seen[key].chunk_descriptions = {  # type: ignore[attr-defined]
+                        chunk_id: list(texts) for chunk_id, texts in chunk_descriptions.items()
+                    }
         return list(seen.values())
 
     @staticmethod
@@ -1125,7 +1356,9 @@ class GraphExtraction(ExtractionStrategy):
                         existing_spans.setdefault(chunk_id, []).extend(offsets)
                     existing.spans = existing_spans  # type: ignore[attr-defined]
                 if rel.attributes:
-                    existing.attributes.update(rel.attributes)
+                    existing.attributes.update(
+                        {key: value for key, value in rel.attributes.items() if value is not None}
+                    )
             else:
                 seen[key] = ExtractedRelation(
                     source=rel.source,
@@ -1149,23 +1382,34 @@ class GraphExtraction(ExtractionStrategy):
             node_id = compute_entity_id(ent.name, ent.type)
             if not node_id:
                 continue
+            # What each chunk that named it said, in chunk order; the store
+            # joins them onto what the node already holds and bounds the total.
+            chunk_descriptions = getattr(ent, "chunk_descriptions", None) or {}
+            members: list[str] = []
+            for chunk_id in ent.source_chunk_ids:
+                for text in chunk_descriptions.get(chunk_id, []):
+                    if text not in members:
+                        members.append(text)
+            if not members and ent.description:
+                members = [ent.description]
             props: dict[str, Any] = {
                 "name": ent.name,
                 "type": ent.type,
-                "description": ent.description,
                 "source_chunk_ids": ent.source_chunk_ids,
             }
-            # Include spans if present (GLiNER2 provides character offsets)
-            spans = getattr(ent, "spans", None)
-            if spans:
-                props["spans"] = spans
-            # Merge ontology-declared attributes. The ontology layer does NOT
-            # validate against SDK-reserved keys (name, type, description,
-            # source_chunk_ids, spans, id) — declaring an Attribute with one
-            # of those names will shadow the system value. This is documented
-            # as user-responsibility; the trade-off is the smaller API surface.
+            # Spans live on the MENTIONED_IN edges (one per chunk), not here.
+            # Merge ontology-declared attributes, but don't let an absent or
+            # invalid value shadow a system property such as description.
             if ent.attributes:
-                props.update(ent.attributes)
+                props.update(
+                    {key: value for key, value in ent.attributes.items() if value is not None}
+                )
+            # Every piece in the one string, a piece never holding "|", with
+            # its count; set after the attributes, so one named "description"
+            # cannot replace what the chunks said (their edges record it). It
+            # stands in only where the chunks said nothing.
+            if not set_description(props, members or [props.get("description")]):
+                props["description"] = ""
             nodes.append(
                 GraphNode(
                     id=node_id,
@@ -1202,7 +1446,9 @@ class GraphExtraction(ExtractionStrategy):
             if spans:
                 props["spans"] = spans
             if rel.attributes:
-                props.update(rel.attributes)
+                props.update(
+                    {key: value for key, value in rel.attributes.items() if value is not None}
+                )
             relationships.append(
                 GraphRelationship(
                     start_node_id=compute_entity_id(rel.source, src_type),
