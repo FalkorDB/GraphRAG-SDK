@@ -13,6 +13,11 @@ from typing import Any
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.descriptions import set_description
+from graphrag_sdk.core.mention_attributes import (
+    MENTION_ATTRS_KEY,
+    encode_mention_attributes,
+    merge_attribute_maps,
+)
 from graphrag_sdk.core.models import (
     DocumentInfo,
     EntityMention,
@@ -26,10 +31,11 @@ from graphrag_sdk.core.models import (
 def merge_mentions(mentions: list[EntityMention]) -> list[EntityMention]:
     """One mention per (entity, chunk). Two that land on one — two names with
     one entity id, or a remap onto a survivor — become one holding both
-    mentions' spans and descriptions, each once, in order: its MENTIONED_IN
-    edge is the only record of them."""
+    mentions' spans, descriptions and attributes, each once, in order: its
+    MENTIONED_IN edge is the only record of them."""
     spans: dict[tuple[str, str], list[tuple[int, int]]] = {}
     said: dict[tuple[str, str], list[str]] = {}
+    attrs: dict[tuple[str, str], dict[str, list[Any]]] = {}
     for m in mentions:
         key = (m.entity_id, m.chunk_id)
         pairs = spans.setdefault(key, [])
@@ -40,12 +46,15 @@ def merge_mentions(mentions: list[EntityMention]) -> list[EntityMention]:
         for d in m.descriptions:
             if d not in held:
                 held.append(d)
+        if m.attributes:
+            attrs[key] = merge_attribute_maps(attrs.get(key), m.attributes)
     return [
         EntityMention(
             entity_id=entity_id,
             chunk_id=chunk_id,
             spans=[x for pair in pairs for x in pair],
             descriptions=said[(entity_id, chunk_id)],
+            attributes=attrs.get((entity_id, chunk_id), {}),
         )
         for (entity_id, chunk_id), pairs in spans.items()
     ]
@@ -217,6 +226,10 @@ class LexicalGraphWriter:
                 # it made " ¦ ", as a node reads a custom extractor's text
                 # that has no count), so the edge's pieces match the node's.
                 set_description(props, m.descriptions)
+            if m.attributes:
+                encoded_attrs = encode_mention_attributes(m.attributes)
+                if encoded_attrs:
+                    props[MENTION_ATTRS_KEY] = encoded_attrs
             mention_rels.append(
                 GraphRelationship(
                     start_node_id=m.entity_id,

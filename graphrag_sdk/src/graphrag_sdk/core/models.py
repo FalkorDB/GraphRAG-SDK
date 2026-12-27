@@ -251,13 +251,16 @@ class ChunkEntityRow(DataModel):
 
     ``label`` is the entity's concrete label (the non-``__Entity__`` one);
     ``None`` if the node somehow carries no usable label (tampered graph).
-    ``description``, ``descriptions`` and ``spans`` are what this chunk's own
-    ``MENTIONED_IN`` edge holds — its description as stored, the same split
-    into its pieces, and where the chunk names the entity: ``None``, ``[]``
-    and ``[]`` for an edge written by an earlier version. ``recorded`` is
-    whether that edge records everything its chunk put on the entity's
+    ``description``, ``descriptions``, ``spans`` and ``attributes`` are what
+    this chunk's own ``MENTIONED_IN`` edge holds — its description as stored,
+    the same split into its pieces, where the chunk names the entity, and the
+    prose-extracted entity attributes the chunk supplied: ``None``, ``[]``,
+    ``[]`` and ``{}`` for an edge written by an earlier version. ``recorded``
+    is whether that edge records everything its chunk put on the entity's
     description: written by this version (it has ``said_version``), or a
     table row's, which puts nothing there; false for an earlier version's.
+    ``attributes_recorded`` is the same guarantee for prose-extracted
+    attributes (``attrs_version``).
     """
 
     chunk_id: str
@@ -267,9 +270,11 @@ class ChunkEntityRow(DataModel):
     type: str | None = None
     description: str | None = None
     descriptions: list[str] = Field(default_factory=list)
+    attributes: dict[str, list[Any]] = Field(default_factory=dict)
     source_chunk_ids: list[str] = Field(default_factory=list)
     spans: list[int] = Field(default_factory=list)
     recorded: bool = True
+    attributes_recorded: bool = True
 
 
 class ChunkRelationshipRow(DataModel):
@@ -917,17 +922,19 @@ class EntityMention(DataModel):
     ``spans`` are where the chunk names the entity, flat
     (``[start, end, start, end, ...]``); ``descriptions`` are what that chunk
     says the entity is — one, or more when the chunk describes it twice or two
-    mentions land on it (a merge, a remap). Both are written on the
-    ``MENTIONED_IN`` edge, the descriptions as on a node (pieces of one
-    ``description`` string joined with " | "; each item is one piece, a "|"
-    inside it written as " ¦ "), so they go when the chunk goes, and
-    what a deleted document said can be taken off the entity's description.
+    mentions land on it (a merge, a remap); ``attributes`` maps each
+    prose-extracted attribute name to the values this chunk stated for it. All
+    are written on the ``MENTIONED_IN`` edge (descriptions as pieces of one
+    ``description`` string joined with " | ", attributes as canonical JSON
+    ``[name, value]`` strings), so they go when the chunk goes, and what a
+    deleted or updated document said can be removed or restored on the entity.
     """
 
     chunk_id: str
     entity_id: str
     spans: list[int] = Field(default_factory=list)
     descriptions: list[str] = Field(default_factory=list)
+    attributes: dict[str, list[Any]] = Field(default_factory=dict)
 
 
 class ExtractionOutput(DataModel):

@@ -15,6 +15,11 @@ from typing import Any
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.descriptions import description_piece, set_description
 from graphrag_sdk.core.exceptions import ModelLoadError
+from graphrag_sdk.core.mention_attributes import (
+    clean_attribute_value,
+    is_trackable_attribute,
+    merge_attribute_maps,
+)
 from graphrag_sdk.core.models import (
     _SDK_MANAGED_ATTRIBUTE_NAMES,
     Attribute,
@@ -931,6 +936,7 @@ class GraphExtraction(ExtractionStrategy):
             ent_id = compute_entity_id(ent.name, ent.type)
             ent_spans = getattr(ent, "spans", None) or {}
             chunk_descriptions = getattr(ent, "chunk_descriptions", None) or {}
+            chunk_attributes = getattr(ent, "chunk_attributes", None) or {}
             for chunk_id in ent.source_chunk_ids:
                 all_mentions.append(
                     EntityMention(
@@ -940,6 +946,9 @@ class GraphExtraction(ExtractionStrategy):
                             (o["start"], o["end"]) for o in ent_spans.get(chunk_id, [])
                         ),
                         descriptions=list(chunk_descriptions.get(chunk_id, [])),
+                        attributes={
+                            k: list(vs) for k, vs in (chunk_attributes.get(chunk_id) or {}).items()
+                        },
                     )
                 )
 
@@ -1033,6 +1042,15 @@ class GraphExtraction(ExtractionStrategy):
             text = description_piece(ent.description.strip() or evidence_text(read, read_spans))
             ent.chunk_descriptions = {chunk_id: [text]} if text else {}  # type: ignore[attr-defined]
             ent.description = text
+            chunk_attrs: dict[str, list[Any]] = {}
+            if ent.attributes:
+                for attr_name, raw_val in ent.attributes.items():
+                    if raw_val is None or not is_trackable_attribute(attr_name):
+                        continue
+                    cleaned = clean_attribute_value(raw_val)
+                    if cleaned is not None:
+                        chunk_attrs.setdefault(attr_name, []).append(cleaned)
+            ent.chunk_attributes = {chunk_id: chunk_attrs} if chunk_attrs else {}  # type: ignore[attr-defined]
 
     @staticmethod
     def _merge_step1_metadata(
@@ -1232,6 +1250,15 @@ class GraphExtraction(ExtractionStrategy):
                             if text not in have:
                                 have.append(text)
                     existing.chunk_descriptions = held  # type: ignore[attr-defined]
+                # Per chunk, every distinct extracted attribute value.
+                chunk_attributes = getattr(ent, "chunk_attributes", None) or {}
+                if chunk_attributes:
+                    held_attrs = getattr(existing, "chunk_attributes", None) or {}
+                    for chunk_id, attr_map in chunk_attributes.items():
+                        held_attrs[chunk_id] = merge_attribute_maps(
+                            held_attrs.get(chunk_id), attr_map
+                        )
+                    existing.chunk_attributes = held_attrs  # type: ignore[attr-defined]
                 # Merge spans: {chunk_id: [{start, end}, ...]}
                 ent_spans = getattr(ent, "spans", None) or {}
                 if ent_spans:
@@ -1258,6 +1285,12 @@ class GraphExtraction(ExtractionStrategy):
                 if chunk_descriptions:
                     seen[key].chunk_descriptions = {  # type: ignore[attr-defined]
                         chunk_id: list(texts) for chunk_id, texts in chunk_descriptions.items()
+                    }
+                chunk_attributes = getattr(ent, "chunk_attributes", None)
+                if chunk_attributes:
+                    seen[key].chunk_attributes = {  # type: ignore[attr-defined]
+                        chunk_id: merge_attribute_maps(attr_map)
+                        for chunk_id, attr_map in chunk_attributes.items()
                     }
         return list(seen.values())
 

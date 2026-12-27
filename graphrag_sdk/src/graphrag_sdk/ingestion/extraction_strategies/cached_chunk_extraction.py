@@ -211,7 +211,9 @@ class CachedChunkExtraction(ExtractionStrategy):
             if not label_by_ent.get(row.entity_id):
                 label_by_ent[row.entity_id] = row.label
 
-        good = set(old_ids) - {row.chunk_id for row in ent_rows if not row.recorded}
+        good = set(old_ids) - {
+            row.chunk_id for row in ent_rows if not (row.recorded and row.attributes_recorded)
+        }
         while good:
             node_ids = {e for c in good for e in ents_by_chunk.get(c, ())}
             bad: set[str] = set()
@@ -280,13 +282,14 @@ class CachedChunkExtraction(ExtractionStrategy):
             said = row.descriptions or description_pieces({"description": row.description})
             for new_uid in new_uids:
                 # The unchanged chunk keeps what its old mention edge held:
-                # the same text, so the same spans and the same descriptions.
+                # the same text, so the same spans, descriptions, and attributes.
                 mentions.append(
                     EntityMention(
                         chunk_id=new_uid,
                         entity_id=row.entity_id,
                         spans=list(row.spans),
                         descriptions=list(said),
+                        attributes={k: list(vs) for k, vs in row.attributes.items()},
                     )
                 )
             srcs = ent_sources.setdefault(row.entity_id, [])

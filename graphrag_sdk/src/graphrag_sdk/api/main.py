@@ -37,6 +37,10 @@ from graphrag_sdk.core.exceptions import (
     LatencyBudgetExceededError,
     LoaderError,
 )
+from graphrag_sdk.core.mention_attributes import (
+    encode_mention_attributes,
+    is_trackable_attribute,
+)
 from graphrag_sdk.core.models import (
     ApplyChangesResult,
     Attribute,
@@ -1837,6 +1841,7 @@ class GraphRAG:
                 # must not split it on the node or its edge.
                 said = description_piece(ent.get("description"))
                 props: dict[str, Any] = {"name": ent_name}
+                recorded_attrs: dict[str, list[Any]] = {}
                 for attr in entity.properties:
                     # The SDK's own description bookkeeping is never an
                     # attribute value (read as evidence, it would reach the
@@ -1849,6 +1854,8 @@ class GraphRAG:
                     ok, coerced = _coerce_attribute_value(raw, attr.type)
                     if ok:
                         props[attr.name] = coerced
+                        if not attr.structured and is_trackable_attribute(attr.name):
+                            recorded_attrs[attr.name] = [coerced]
                 # After the attributes: one named "description" must not
                 # replace what the edge below records the chunk said. It
                 # stands in only where the model wrote no description, and
@@ -1857,27 +1864,43 @@ class GraphRAG:
                     said = description_piece(props.get("description"))
                 props["description"] = said
                 new_nodes.append(GraphNode(id=ent_id, label=label, properties=props))
-                # What this chunk said goes on its mention edge too, as an
-                # extraction's does, so deleting the document takes it off.
+                # What this chunk said (and any prose attributes it filled)
+                # goes on its mention edge too, as an extraction's does, so
+                # deleting the document takes them off.
+                mention_props: dict[str, Any] = {}
+                if said:
+                    mention_props["description"] = said
+                if recorded_attrs:
+                    encoded_attrs = encode_mention_attributes(recorded_attrs)
+                    if encoded_attrs:
+                        mention_props["attributes"] = encoded_attrs
                 new_mentions.append(
                     GraphRelationship(
                         start_node_id=ent_id,
                         end_node_id=ctx.chunk_id,
                         type="MENTIONED_IN",
-                        properties={"description": said} if said else {},
+                        properties=mention_props,
                     )
                 )
                 filled += 1
             if new_nodes:
-                # The edge is the record a delete takes the text off by, so
-                # the node gets its description only once its edge is written;
-                # a chunk whose edge was not written is not marked done.
+                # The edge is the record a delete takes the text and prose
+                # attributes off by, so the node gets them only once its edge
+                # is written; a chunk whose edge was not written is not marked
+                # done.
+                tracked_keys = {
+                    attr.name
+                    for attr in entity.properties
+                    if not attr.structured and is_trackable_attribute(attr.name)
+                }
                 await self._graph_store.upsert_nodes(
                     [
                         n.model_copy(
                             update={
                                 "properties": {
-                                    k: v for k, v in n.properties.items() if k != "description"
+                                    k: v
+                                    for k, v in n.properties.items()
+                                    if k != "description" and k not in tracked_keys
                                 }
                             }
                         )
@@ -1895,12 +1918,17 @@ class GraphRAG:
                         update={
                             "properties": {
                                 "name": n.properties["name"],
-                                "description": n.properties["description"],
+                                **{
+                                    k: v
+                                    for k, v in n.properties.items()
+                                    if (k == "description" and v) or k in tracked_keys
+                                },
                             }
                         }
                     )
                     for n in new_nodes
                     if n.properties.get("description")
+                    or any(k in n.properties for k in tracked_keys)
                 ]
                 if described:
                     wrote = await self._graph_store.upsert_nodes(described)
@@ -4097,7 +4125,10 @@ class GraphRAG:
           5. ``rebuild_entity_descriptions`` — take what the removed chunks
              said off the surviving entities' descriptions (recorded with
              the cleanup state, before the chunks went).
-          6. ``clear_cleanup_state`` — remove the recovery-state
+          6. ``rebuild_entity_attributes`` — remove or restore prose-extracted
+             attributes whose value came from the removed chunks (recorded with
+             the cleanup state, before the chunks went).
+          7. ``clear_cleanup_state`` — remove the recovery-state
              properties so future Phase-0 calls don't reprocess.
 
         Returns ``(stale_relates_deleted, orphan_entities_deleted)``.
@@ -4141,11 +4172,20 @@ class GraphRAG:
         described = await self._graph_store.rebuild_entity_descriptions(
             list(dict.fromkeys([*candidate_ids, *said])), said
         )
+        attrs = await self._graph_store.get_cleanup_attrs(document_id)
+        rebuilt_attrs = await self._graph_store.rebuild_entity_attributes(
+            list(dict.fromkeys([*candidate_ids, *attrs])), attrs
+        )
         await self._graph_store.clear_cleanup_state(document_id)
         if described:
             ctx.log(
                 f"post-cutover cleanup: {document_id} — took the removed chunks' "
                 f"text off {described} entity descriptions"
+            )
+        if rebuilt_attrs:
+            ctx.log(
+                f"post-cutover cleanup: {document_id} — cleaned up removed chunks' "
+                f"prose attributes on {rebuilt_attrs} entities"
             )
         if stale_deleted or trimmed or orphans_deleted or retracted:
             ctx.log(

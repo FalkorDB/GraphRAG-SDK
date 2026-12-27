@@ -40,6 +40,10 @@ from graphrag_sdk.core.descriptions import (
     PIPE_STAND_IN,
 )
 from graphrag_sdk.core.exceptions import GraphRAGError
+from graphrag_sdk.core.mention_attributes import (
+    ATTRS_VERSION_KEY,
+    MENTION_ATTRS_KEY,
+)
 from graphrag_sdk.storage.system_store import PLAN, PROCESSING_LABEL, deleted_record_clause
 from graphrag_sdk.utils.cypher import sanitize_cypher_label
 
@@ -481,12 +485,14 @@ def combined_descriptions(old: str, new: str, *, cap: bool = True) -> str:
 
 def mention_update(edge: str, new: str) -> str:
     """The SET items that combine what mention edge ``edge`` holds with what
-    ``new`` (an edge or a map) brings: the spans, each pair once, and the
+    ``new`` (an edge or a map) brings: the spans, each pair once, the
     description pieces, each once and each whole, stored as on a node (one
-    string; an earlier version's ``descriptions`` list is dropped). Needs
-    ``old_spans`` (``edge``'s spans) and ``all_ds``
-    (:func:`combined_descriptions`) in scope."""
+    string; an earlier version's ``descriptions`` list is dropped), and the
+    encoded prose attributes, each pair once. Needs ``old_spans``
+    (``edge``'s spans), ``old_attrs`` (``edge``'s encoded attributes) and
+    ``all_ds`` (:func:`combined_descriptions`) in scope."""
     spans = f"coalesce({new}.spans, [])"
+    attrs = f"coalesce({new}.{MENTION_ATTRS_KEY}, [])"
     return (
         f"{edge}.spans = CASE WHEN size(old_spans) + size({spans}) = 0 "
         "THEN null ELSE old_spans + reduce(acc = [], "
@@ -498,7 +504,9 @@ def mention_update(edge: str, new: str) -> str:
         f"THEN acc ELSE acc + [{new}.spans[i], {new}.spans[i + 1]] END) END, "
         f"{edge}.description = {joined_description('all_ds')}, "
         f"{edge}.{DESCRIPTION_COUNT_KEY} = {description_count_of('all_ds')}, "
-        f"{edge}.descriptions = null"
+        f"{edge}.descriptions = null, "
+        f"{edge}.{MENTION_ATTRS_KEY} = CASE WHEN size(old_attrs) + size({attrs}) = 0 "
+        f"THEN null ELSE old_attrs + [x IN {attrs} WHERE NOT x IN old_attrs] END"
     )
 
 
@@ -635,14 +643,18 @@ def _move_block(rel_type: str, direction: str, carried: str = _CARRIED) -> str:
             f"OPTIONAL MATCH {existing} "
             f"WITH {carried}, e, b, coalesce(ex.spans, []) AS old_spans, "
             f"{description_members('ex')} AS old_ds, ex IS NULL AS no_ex, "
-            f"ex.{SAID_VERSION_KEY} AS old_v "
-            f"WITH {carried}, e, b, old_spans, no_ex, old_v, "
+            f"ex.{SAID_VERSION_KEY} AS old_v, "
+            f"coalesce(ex.{MENTION_ATTRS_KEY}, []) AS old_attrs, "
+            f"ex.{ATTRS_VERSION_KEY} AS old_av "
+            f"WITH {carried}, e, b, old_spans, no_ex, old_v, old_attrs, old_av, "
             f"{combined_descriptions('old_ds', 'e', cap=False)} AS all_ds "
         )
         update = (
             f"SET nr += properties(e) SET {mention_update('nr', 'e')}, "
             f"nr.{SAID_VERSION_KEY} = CASE WHEN no_ex THEN e.{SAID_VERSION_KEY} "
-            f"WHEN old_v IS NULL OR e.{SAID_VERSION_KEY} IS NULL THEN null ELSE old_v END"
+            f"WHEN old_v IS NULL OR e.{SAID_VERSION_KEY} IS NULL THEN null ELSE old_v END, "
+            f"nr.{ATTRS_VERSION_KEY} = CASE WHEN no_ex THEN e.{ATTRS_VERSION_KEY} "
+            f"WHEN old_av IS NULL OR e.{ATTRS_VERSION_KEY} IS NULL THEN null ELSE old_av END"
         )
     else:
         read_old, update = "", "SET nr += properties(e)"

@@ -823,8 +823,23 @@ class TestGraphStoreCacheAccessors:
                         [3, 8],
                         ["Engineer", "Founder | Acme"],
                         False,
+                        ['["badge_number",43149]'],
+                        False,
                     ],
-                    ["c1", None, ["Person"], "NoId", "Person", None, [], [], None, True],  # skipped
+                    [
+                        "c1",
+                        None,
+                        ["Person"],
+                        "NoId",
+                        "Person",
+                        None,
+                        [],
+                        [],
+                        None,
+                        True,
+                        None,
+                        True,
+                    ],  # skipped
                 ]
             )
         )
@@ -838,9 +853,12 @@ class TestGraphStoreCacheAccessors:
         # An earlier version's list: each item one piece, its "|" made " ¦ ".
         assert row.description == "Engineer | Founder | Acme" and row.spans == [3, 8]
         assert row.descriptions == ["Engineer", "Founder \u00a6 Acme"]
+        assert row.attributes == {"badge_number": [43149]}
         # An earlier version wrote this edge: it never recorded what the chunk said.
         assert row.recorded is False
+        assert row.attributes_recorded is False
         assert "said_version" in mock_connection.query.call_args[0][0]
+        assert "attrs_version" in mock_connection.query.call_args[0][0]
         cypher = mock_connection.query.call_args[0][0]
         assert "m.description" in cypher and "e.description" not in cypher
 
@@ -855,7 +873,20 @@ class TestGraphStoreCacheAccessors:
         mock_connection.query = AsyncMock(
             return_value=MagicMock(
                 result_set=[
-                    ["c1", "e1", ["__Entity__"], "X", "Widget", None, None, None, None, True]
+                    [
+                        "c1",
+                        "e1",
+                        ["__Entity__"],
+                        "X",
+                        "Widget",
+                        None,
+                        None,
+                        None,
+                        None,
+                        True,
+                        None,
+                        True,
+                    ]
                 ]
             )
         )
@@ -912,7 +943,9 @@ class TestGraphStoreCacheAccessors:
 
         mock_connection.query = AsyncMock(
             return_value=MagicMock(
-                result_set=[["c1", "e1", "Person", "Alice", "Person", None, "abc", "xy", "z", True]]
+                result_set=[
+                    ["c1", "e1", "Person", "Alice", "Person", None, "abc", "xy", "z", True, "bad", True]
+                ]
             )
         )
         rows = await graph_store.get_entities_mentioned_in_chunks(["c1"])
@@ -920,6 +953,7 @@ class TestGraphStoreCacheAccessors:
         assert rows[0].label is None  # scalar labels → no concrete label
         assert rows[0].source_chunk_ids == []  # "abc" must not become ['a','b','c']
         assert rows[0].spans == []
+        assert rows[0].attributes == {}
 
     async def test_relationship_scalar_provenance_skipped(self, graph_store, mock_connection):
         from unittest.mock import MagicMock

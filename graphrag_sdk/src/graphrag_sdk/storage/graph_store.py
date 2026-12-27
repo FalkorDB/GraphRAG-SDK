@@ -26,6 +26,17 @@ from graphrag_sdk.core.descriptions import (
     split_description,
 )
 from graphrag_sdk.core.exceptions import DatabaseError
+from graphrag_sdk.core.mention_attributes import (
+    ATTRS_VERSION,
+    ATTRS_VERSION_KEY,
+    DECIMAL_TOLERANCE,
+    MENTION_ATTRS_KEY,
+    attribute_values_match,
+    decode_mention_attributes,
+    fold_encoded_attributes,
+    has_float,
+    is_trackable_attribute,
+)
 from graphrag_sdk.core.models import (
     RESERVED_NODE_LABELS,
     ChunkEntityRow,
@@ -134,15 +145,17 @@ def _held(var: str) -> str:
 
 def _mention_union(props: str) -> str:
     """What a mention-edge write does after its MERGE of ``r``: mark an edge
-    it creates as this version's (``SAID_VERSION_KEY``; one that existed
-    keeps what it had), set the write's ``props``, then combine its spans and
-    descriptions with what the edge held, as a merge does
-    (``merge_query.mention_update``)."""
+    it creates as this version's (``SAID_VERSION_KEY`` and ``ATTRS_VERSION_KEY``;
+    one that existed keeps what it had), set the write's ``props``, then combine
+    its spans, descriptions and attributes with what the edge held, as a merge
+    does (``merge_query.mention_update``)."""
     return (
-        f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION} "
+        f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION}, "
+        f"r.{ATTRS_VERSION_KEY} = {ATTRS_VERSION} "
         f"WITH r, {props} AS props, coalesce(r.spans, []) AS old_spans, "
+        f"coalesce(r.{MENTION_ATTRS_KEY}, []) AS old_attrs, "
         f"{description_members('r')} AS old_ds "
-        "WITH r, props, old_spans, "
+        "WITH r, props, old_spans, old_attrs, "
         f"{combined_descriptions('old_ds', 'props')} AS all_ds "
         f"SET r += props SET {mention_update('r', 'props')}"
     )
@@ -1057,6 +1070,252 @@ class GraphStore:
                         out.setdefault(eid, set()).add(piece)
         return out
 
+    async def capture_cleanup_attrs(self, document_id: str, chunk_ids: list[str]) -> None:
+        """Record on the Document what prose attributes its ``chunk_ids``'
+        mention edges supplied, before those chunks are deleted:
+        ``cleanup_attr_ids[i]`` is the entity and ``cleanup_attrs[i]`` one
+        canonical JSON ``[name, value]`` entry. Stored with the rest of the
+        cleanup state so a resumed cleanup still has it."""
+        ids: list[str] = []
+        attrs: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for start in range(0, len(chunk_ids), self._BATCH_SIZE):
+            rows = (
+                await self._conn.query(
+                    "UNWIND $cids AS cid "
+                    "MATCH (:Chunk {id: cid})<-[m:MENTIONED_IN]-(e:__Entity__) "
+                    f"WHERE m.{MENTION_ATTRS_KEY} IS NOT NULL "
+                    f"RETURN e.id, m.{MENTION_ATTRS_KEY}",
+                    {"cids": chunk_ids[start : start + self._BATCH_SIZE]},
+                )
+            ).result_set or []
+            for eid, raw_attrs in rows:
+                if not isinstance(eid, str) or not isinstance(raw_attrs, list):
+                    continue
+                for entry in raw_attrs:
+                    if isinstance(entry, str) and (eid, entry) not in seen:
+                        seen.add((eid, entry))
+                        ids.append(eid)
+                        attrs.append(entry)
+        await self._conn.query(
+            "MATCH (d:Document {id: $id}) SET d.cleanup_attr_ids = $ids, d.cleanup_attrs = $attrs",
+            {"id": document_id, "ids": ids, "attrs": attrs},
+        )
+
+    async def get_cleanup_attrs(self, document_id: str) -> dict[str, dict[str, list[Any]]]:
+        """What :meth:`capture_cleanup_attrs` recorded, grouped by entity id and attribute name."""
+        rows = (
+            await self._conn.query(
+                "MATCH (d:Document {id: $id}) RETURN d.cleanup_attr_ids, d.cleanup_attrs LIMIT 1",
+                {"id": document_id},
+            )
+        ).result_set or []
+        raw_by_entity: dict[str, list[str]] = {}
+        if rows:
+            ids, attrs = rows[0]
+            for eid, entry in zip(ids or [], attrs or []):
+                if isinstance(eid, str) and isinstance(entry, str):
+                    raw_by_entity.setdefault(eid, []).append(entry)
+        out: dict[str, dict[str, list[Any]]] = {}
+        for eid, entries in raw_by_entity.items():
+            decoded = decode_mention_attributes(entries)
+            if decoded:
+                out[eid] = decoded
+        return out
+
+    async def rebuild_entity_attributes(
+        self, ids: list[str], gone_attrs: dict[str, dict[str, list[Any]]]
+    ) -> int:
+        """After a delete or update cut some chunks away: remove or restore
+        prose-extracted attributes on entities in ``ids`` whose current value
+        came from those removed chunks (``gone_attrs``, from
+        :meth:`capture_cleanup_attrs`).
+
+        - If the entity's current value for an attribute does not match any
+          value the removed chunks stated, it is left untouched.
+        - If any remaining prose mention edge was written by an earlier version
+          (``attrs_version IS NULL`` and not a table row), the attribute is left
+          untouched rather than risking removing data whose provenance was not
+          recorded.
+        - If a remaining mention edge still states the current value, it stays.
+        - If remaining mention edges state other value(s) for the attribute,
+          the first one in chunk-id order is restored.
+        - Otherwise the attribute is removed from the entity.
+
+        Uses optimistic concurrency per entity and retries up to
+        ``_DESCRIPTION_READS`` times if another writer modifies the entity
+        between read and write. Returns how many entities were updated.
+        """
+        ids = list(dict.fromkeys(eid for eid in ids if gone_attrs.get(eid)))
+        written = 0
+        for start in range(0, len(ids), self._BATCH_SIZE):
+            batch = ids[start : start + self._BATCH_SIZE]
+            for attempt in range(_DESCRIPTION_READS):
+                if attempt:
+                    await asyncio.sleep(_DESCRIPTION_READ_WAIT_S * attempt)
+                batch, n = await self._take_attrs_off(batch, gone_attrs)
+                written += n
+                if not batch:
+                    break
+            else:
+                logger.warning(
+                    "%d entity attribute set(s) kept changing while a removed "
+                    "document's values were cleaned up; stale values may remain on: %s",
+                    len(batch),
+                    batch[:10],
+                )
+        return written
+
+    async def _take_attrs_off(
+        self, ids: list[str], gone_attrs: dict[str, dict[str, list[Any]]]
+    ) -> tuple[list[str], int]:
+        """One read-and-write pass of :meth:`rebuild_entity_attributes`."""
+        rows = (
+            await self._conn.query(
+                "UNWIND $ids AS eid MATCH (e:__Entity__ {id: eid}) "
+                "CALL { WITH e OPTIONAL MATCH (e)-[u:MENTIONED_IN]->(c:Chunk) "
+                f"RETURN collect(CASE WHEN u IS NOT NULL AND u.{ATTRS_VERSION_KEY} IS NULL "
+                "AND c.record_key IS NULL THEN 1 END)[..1] AS unrecorded } "
+                "RETURN e.id, properties(e), size(unrecorded) > 0",
+                {"ids": ids},
+            )
+        ).result_set or []
+        changed: list[str] = []
+        written = 0
+        for eid, props, unrecorded in rows:
+            if unrecorded or not isinstance(props, dict):
+                continue
+            entity_gone = gone_attrs.get(eid, {})
+            matching: list[tuple[str, Any]] = []
+            for prop_name, gone_vals in entity_gone.items():
+                if not is_trackable_attribute(prop_name):
+                    continue
+                cur = props.get(prop_name)
+                if cur is None:
+                    continue
+                if any(attribute_values_match(cur, gv) for gv in gone_vals):
+                    matching.append((prop_name, cur))
+            if not matching:
+                continue
+            remaining = await self._remaining_attrs(eid)
+            to_set: dict[str, Any] = {}
+            to_remove: list[str] = []
+            expected: dict[str, Any] = {}
+            for prop_name, cur in matching:
+                rem_vals = remaining.get(prop_name, [])
+                if any(attribute_values_match(cur, rv) for rv in rem_vals):
+                    continue
+                expected[prop_name] = cur
+                if rem_vals:
+                    to_set[prop_name] = rem_vals[0]
+                else:
+                    to_remove.append(prop_name)
+            if not expected:
+                continue
+            if await self._write_entity_attributes(eid, expected, to_set, to_remove):
+                written += 1
+            else:
+                changed.append(eid)
+        return changed, written
+
+    async def _remaining_attrs(self, eid: str) -> dict[str, list[Any]]:
+        """Prose attributes stated by ``eid``'s remaining mention edges, ordered by chunk id."""
+        rows = (
+            await self._conn.query(
+                "MATCH (e:__Entity__ {id: $id})-[m:MENTIONED_IN]->(c:Chunk) "
+                f"WHERE m.{MENTION_ATTRS_KEY} IS NOT NULL "
+                f"RETURN m.{MENTION_ATTRS_KEY} ORDER BY c.id",
+                {"id": eid},
+            )
+        ).result_set or []
+        combined: list[str] = []
+        seen: set[str] = set()
+        for (raw_attrs,) in rows:
+            if not isinstance(raw_attrs, list):
+                continue
+            for entry in raw_attrs:
+                if isinstance(entry, str) and entry not in seen:
+                    seen.add(entry)
+                    combined.append(entry)
+        return decode_mention_attributes(combined)
+
+    @staticmethod
+    def _attr_unchanged_clause(prop_expr: str, param_name: str, value: Any) -> str:
+        """Cypher predicate checking ``prop_expr`` still equals ``value``.
+
+        Handles FalkorDB's 15-digit float rounding without evaluating unsafe
+        arithmetic on non-numeric values (FalkorDB 4.x evaluates all CASE branches).
+        """
+        if isinstance(value, bool):
+            return f"{prop_expr} = ${param_name}"
+        if isinstance(value, float):
+            num = (
+                f"(CASE WHEN typeOf({prop_expr}) IN ['Float', 'Integer'] "
+                f"THEN {prop_expr} ELSE null END)"
+            )
+            return (
+                f"coalesce(abs({num} - ${param_name}) <= {DECIMAL_TOLERANCE} "
+                f"* abs(${param_name}), false)"
+            )
+        if isinstance(value, list) and has_float(value):
+            checks = []
+            for idx, item in enumerate(value):
+                item_expr = (
+                    f"CASE WHEN typeOf({prop_expr}) = 'List' AND size({prop_expr}) > {idx} "
+                    f"THEN {prop_expr}[{idx}] ELSE null END"
+                )
+                if isinstance(item, float) and not isinstance(item, bool):
+                    num = (
+                        f"(CASE WHEN typeOf({item_expr}) IN ['Float', 'Integer'] "
+                        f"THEN {item_expr} ELSE null END)"
+                    )
+                    checks.append(
+                        f"coalesce(abs({num} - ${param_name}[{idx}]) <= {DECIMAL_TOLERANCE} "
+                        f"* abs(${param_name}[{idx}]), false)"
+                    )
+                else:
+                    checks.append(f"{item_expr} = ${param_name}[{idx}]")
+            list_len = f"CASE WHEN typeOf({prop_expr}) = 'List' THEN size({prop_expr}) ELSE -1 END"
+            return f"{list_len} = {len(value)} AND " + " AND ".join(checks)
+        return f"{prop_expr} = ${param_name}"
+
+    async def _write_entity_attributes(
+        self,
+        eid: str,
+        expected: dict[str, Any],
+        to_set: dict[str, Any],
+        to_remove: list[str],
+    ) -> int:
+        """Apply attribute removals/restorations only if every touched property is unchanged."""
+        params: dict[str, Any] = {"id": eid}
+        where_parts: list[str] = []
+        set_parts: list[str] = []
+        remove_parts: list[str] = []
+        for idx, (prop_name, old_val) in enumerate(expected.items()):
+            safe_prop = sanitize_cypher_label(prop_name)
+            old_param = f"old_{idx}"
+            params[old_param] = old_val
+            where_parts.append(self._attr_unchanged_clause(f"e.`{safe_prop}`", old_param, old_val))
+        for idx, (prop_name, new_val) in enumerate(to_set.items()):
+            safe_prop = sanitize_cypher_label(prop_name)
+            new_param = f"new_{idx}"
+            params[new_param] = new_val
+            set_parts.append(f"e.`{safe_prop}` = ${new_param}")
+        for prop_name in to_remove:
+            safe_prop = sanitize_cypher_label(prop_name)
+            remove_parts.append(f"e.`{safe_prop}`")
+        clauses = []
+        if set_parts:
+            clauses.append("SET " + ", ".join(set_parts))
+        if remove_parts:
+            clauses.append("REMOVE " + ", ".join(remove_parts))
+        r = await self._conn.query(
+            f"MATCH (e:__Entity__ {{id: $id}}) WHERE {' AND '.join(where_parts)} "
+            f"{' '.join(clauses)} RETURN count(e)",
+            params,
+        )
+        return r.result_set[0][0] if r.result_set else 0
+
     async def rebuild_entity_descriptions(self, ids: list[str], said: dict[str, set[str]]) -> int:
         """After a delete or an update cut some chunks away: take what those
         chunks said (``said``, from :meth:`capture_cleanup_said`) off the
@@ -1308,6 +1567,7 @@ class GraphStore:
                         seen=seen,
                         join_descriptions=rel_type == "MENTIONED_IN",
                         union_spans=rel_type == "MENTIONED_IN",
+                        union_attributes=rel_type == "MENTIONED_IN",
                     )
                     folded[key] = (first, props, weight + 1, seen)
                 else:
@@ -2184,7 +2444,9 @@ class GraphStore:
                 # would put other documents' text on this chunk's new edge.
                 "RETURN cid, e.id, labels(e), e.name, e.type, "
                 f"m.description, e.source_chunk_ids, m.spans, {_held('m')}, "
-                f"m.{SAID_VERSION_KEY} IS NOT NULL OR c.record_key IS NOT NULL",
+                f"m.{SAID_VERSION_KEY} IS NOT NULL OR c.record_key IS NOT NULL, "
+                f"m.{MENTION_ATTRS_KEY}, "
+                f"m.{ATTRS_VERSION_KEY} IS NOT NULL OR c.record_key IS NOT NULL",
                 {"cids": batch},
             )
             for row in result.result_set or []:
@@ -2199,6 +2461,8 @@ class GraphStore:
                     spans,
                     descriptions,
                     recorded,
+                    raw_attrs,
+                    attrs_recorded,
                 ) = row
                 if not cid or not eid:
                     continue
@@ -2219,7 +2483,9 @@ class GraphStore:
                         type=etype if isinstance(etype, str) else None,
                         description=description if isinstance(description, str) else None,
                         descriptions=self._members(description, descriptions),
+                        attributes=decode_mention_attributes(raw_attrs),
                         recorded=bool(recorded),
+                        attributes_recorded=bool(attrs_recorded),
                         source_chunk_ids=[s for s in source_chunk_ids if isinstance(s, str)],
                         spans=[int(x) for x in spans if isinstance(x, int)]
                         if isinstance(spans, list)
@@ -2313,6 +2579,7 @@ class GraphStore:
         (:meth:`capture_cleanup_said`), while they still exist.
         """
         await self.capture_cleanup_said(document_id, old_chunk_ids)
+        await self.capture_cleanup_attrs(document_id, old_chunk_ids)
         await self._conn.query(
             "MATCH (d:Document {id: $id}) "
             "SET d.cleanup_candidates = $candidates, "
@@ -2352,7 +2619,8 @@ class GraphStore:
         await self._conn.query(
             "MATCH (d:Document {id: $id}) "
             "REMOVE d.cleanup_candidates, d.cleanup_old_chunk_ids, "
-            "d.cleanup_said_ids, d.cleanup_said",
+            "d.cleanup_said_ids, d.cleanup_said, "
+            "d.cleanup_attr_ids, d.cleanup_attrs",
             {"id": document_id},
         )
 
@@ -2376,11 +2644,14 @@ class GraphStore:
         indicates the doc vanished between the existence check and the
         commit, and pressing on would silently delete nothing.
 
-        First records what the document's chunks' mention edges say
-        (:meth:`capture_cleanup_said`): before the marker, so a resumed delete
-        finds it; a crash between the two leaves the live document intact.
+        First records what the document's chunks' mention edges say and
+        what prose attributes they supplied
+        (:meth:`capture_cleanup_said`, :meth:`capture_cleanup_attrs`): before
+        the marker, so a resumed delete finds them; a crash between the writes
+        leaves the live document intact.
         """
         await self.capture_cleanup_said(document_id, chunk_ids)
+        await self.capture_cleanup_attrs(document_id, chunk_ids)
         result = await self._conn.query(
             "MATCH (d:Document {id: $id}) "
             "SET d.pending_delete = true, "
@@ -3152,6 +3423,7 @@ class GraphStore:
         seen: set[Any] | None = None,
         join_descriptions: bool = False,
         union_spans: bool = False,
+        union_attributes: bool = False,
     ) -> tuple[dict[str, Any], set[Any] | None]:
         """Apply a later write of the same key on top of an earlier one.
 
@@ -3205,6 +3477,12 @@ class GraphStore:
                             pairs.append(pair)
             if pairs:
                 merged["spans"] = [x for pair in pairs for x in pair]
+        if union_attributes:
+            folded_attrs = fold_encoded_attributes(
+                acc.get(MENTION_ATTRS_KEY), props.get(MENTION_ATTRS_KEY)
+            )
+            if folded_attrs:
+                merged[MENTION_ATTRS_KEY] = folded_attrs
         old = acc.get("source_chunk_ids")
         contrib = props.get("source_chunk_ids")
         if union_provenance and isinstance(old, list):
