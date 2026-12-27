@@ -49,6 +49,23 @@ class TestFixedSizeChunking:
         with_overlap = await FixedSizeChunking(chunk_size=20, chunk_overlap=10).chunk(text, ctx)
         assert len(with_overlap.chunks) > len(no_overlap.chunks)
 
+    @pytest.mark.parametrize(
+        ("length", "expected"),
+        [
+            (901, [(0, 901)]),
+            (1000, [(0, 1000)]),
+            (1001, [(0, 1000), (900, 1001)]),
+            (1801, [(0, 1000), (900, 1801)]),
+            (1900, [(0, 1000), (900, 1900)]),
+        ],
+    )
+    async def test_no_trailing_chunk_of_only_overlap(self, ctx, length, expected):
+        """The window that reaches the end of the text is the last one."""
+        chunker = FixedSizeChunking(chunk_size=1000, chunk_overlap=100)
+        result = await chunker.chunk("a" * length, ctx)
+        spans = [(c.metadata["start_char"], c.metadata["end_char"]) for c in result.chunks]
+        assert spans == expected
+
     async def test_text_shorter_than_chunk_size(self, ctx):
         chunker = FixedSizeChunking(chunk_size=1000, chunk_overlap=100)
         text = "Short text."
