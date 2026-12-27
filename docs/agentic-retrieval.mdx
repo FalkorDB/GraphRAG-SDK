@@ -84,12 +84,18 @@ result = await toolkit.ingest(
     plan=[{"match": "*.md", "chunker": "structural"}, {"match": "*", "chunker": "fixed"}],
 )
 for doc in result.documents:
-    print(doc.path, doc.status, (doc.plan or {}).get("chunker"))  # ingested / reextracted / updated / unchanged / failed
+    print(doc.path, doc.status, (doc.plan or {}).get("chunker"))  # ingested / reextracted / updated / unchanged / incomplete / failed
 print(result.pruned)                                   # what the ontology misses
 await toolkit.finalize()
 ```
 
 Unchanged files are skipped (`status: "unchanged"`); pass `reextract=true` to extract them again. A file already in the graph whose content changed is replaced in place through `update()` (`status: "updated"`), not added beside its old chunks. Across every session of a toolkit, ingests run together, but an update or re-extraction runs alone: it waits for the ingests already running, and ingests that come after it wait for it, as its orphan cleanup could otherwise delete an entity an ingest or another update has written but not linked yet. Text works the same way: an unchanged text comes back with `status: "unchanged"`, and `ingest(text=..., document_id=..., reextract=true)` extracts it again; a `document_id` starting with `file:`, or of another document read from a file, is refused for text, with or without `reextract` (use `ingest(files=[...], reextract=true)`), so text cannot overwrite or extend a file's document. A stored document counts as read from a file when it carries a file loader's metadata (`loader`), stores a path other than its id, is a table, or its id names a file under `files_root`; so a file the operator ingested with `rag.ingest("notes/a.md")` (id `notes/a.md`) is refused too. Under `finalize_policy="on_write"`, a finalize that fails after the documents were written keeps their result and says so in the `hint`; the next `ingest` call, from any session, retries it even if it changes nothing, and `toolkit.finalize()` retries it directly (otherwise it is a no-op under `on_write`). A file name with `*`, `?` or `[` in it is read as that file when it exists. Listing stops after walking 100,000 entries under `files_root`; point it at the folder that holds the documents. The filesystem root, the home folder and folders that contain it are refused as `files_root`. The planner behind `plan` is `RuleBasedIngestionPlanner`, also usable directly with `rag.ingest(paths, planner=...)` (see [Ingestion](/ingestion#agentic-strategy-selection-auto%3Dtrue)).
+
+A document stored with missing writes has `status: "incomplete"` rather than `ingested`. The `incomplete` field reports `extraction_failed`, `relations_failed` (excluding chunks already counted under `extraction_failed`), `chunks_skipped` (the extraction latency budget ran out), `not_embedded`, and the pipeline's list of shortfalls (`reported`). The call still succeeds because the other writes were made. For `not_embedded`, an in-place ingest retains a previously stored vector; retrying a stored file or using `reextract` replaces its chunks and vectors.
+
+The counts don't diagnose the cause. An entity step can fail locally or at the model provider, and an embedding shortfall can come from the provider or from a database write. Check the server log. If a batch embedding fails and a per-chunk retry fails for another reason, that reason is logged only at `DEBUG` (`--log-level DEBUG`).
+
+An incomplete write does not record a content hash for that input. After addressing the cause, retry text with the same input and retry only the files marked `incomplete` in a batch; `reextract` isn't required. If the extraction latency budget ran out, allow more time before retrying. A retry replays the input it is given; if another client may have written the same document since, check it first.
 
 ## Evidence and citations
 

@@ -10,9 +10,10 @@
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 
 #: Longest text cut for one mention, in characters.
 MAX_EVIDENCE_CHARS = 400
@@ -185,6 +186,24 @@ def is_whole_word(text: str, start: int, end: int) -> bool:
     return not (end < len(text) and _one_word(text[end], text[end - 1]))
 
 
+def _folded_spans(text: str, name: str) -> Iterator[tuple[int, int]]:
+    """Every (possibly overlapping) occurrence of ``name`` in ``text`` when both
+    are case folded, as spans of the original ``text``."""
+    needle = name.casefold()
+    # Folding can change a length ("ß" -> "ss"), so an index into the folded
+    # text is mapped back through the folded offset where each character ends.
+    # A match that starts or ends inside one character's folding is no match.
+    ends = list(itertools.accumulate(len(c.casefold()) for c in text))
+    folded = "".join(c.casefold() for c in text)
+    at = {0: 0} | {end: i + 1 for i, end in enumerate(ends)}
+    pos = folded.find(needle)
+    while pos != -1:
+        start, end = at.get(pos), at.get(pos + len(needle))
+        if start is not None and end is not None:
+            yield start, end
+        pos = folded.find(needle, pos + 1)
+
+
 def find_spans(text: str, name: str) -> list[tuple[int, int]]:
     """Every occurrence of ``name`` in ``text`` as a whole word
     (:func:`is_whole_word`), whatever its case, none overlapping another.
@@ -198,12 +217,7 @@ def find_spans(text: str, name: str) -> list[tuple[int, int]]:
     name = name.strip()
     if not name:
         return []
-    folded = name.casefold()
-    found = [
-        m.span(1)
-        for m in re.finditer(f"(?=({re.escape(name)}))", text, re.IGNORECASE)
-        if text[m.start(1) : m.end(1)].casefold() == folded and is_whole_word(text, *m.span(1))
-    ]
+    found = [(s, e) for s, e in _folded_spans(text, name) if is_whole_word(text, s, e)]
     if any(c.isupper() for c in name):
         cased = [(s, e) for s, e in found if not text[s:e].islower()]
         found = cased if cased or name.isupper() else found
