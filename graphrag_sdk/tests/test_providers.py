@@ -389,6 +389,28 @@ class TestAbatchInvoke:
         assert all(r.ok for r in results)
         assert peak_concurrent <= 2
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [0, -1])
+    async def test_rejects_non_positive_max_concurrency(self, bad):
+        calls = 0
+
+        class CountingLLM(LLMInterface):
+            def __init__(self) -> None:
+                super().__init__(model_name="counting", max_concurrency=3)
+
+            def invoke(self, prompt: str, **kwargs: Any) -> LLMResponse:
+                return LLMResponse(content="ok")
+
+            async def ainvoke(self, prompt, *, max_retries=3, **kwargs):
+                nonlocal calls
+                calls += 1
+                return LLMResponse(content="ok")
+
+        llm = CountingLLM()
+        with pytest.raises(ValueError, match="max_concurrency"):
+            await llm.abatch_invoke(["a", "b", "c"], max_concurrency=bad)
+        assert calls == 0
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Helpers for built-in provider tests
