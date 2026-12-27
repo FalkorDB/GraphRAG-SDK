@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import dataclasses
 import hashlib
 import inspect
@@ -13,7 +15,7 @@ import logging
 import os
 import re
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from typing import Any, Literal, NoReturn, cast, overload
 from uuid import uuid4
 
@@ -285,6 +287,25 @@ class _DeferredHandoff(Exception):
     """A batch source that must go through ``update()`` once its siblings are written."""
 
 
+_HANDOFFS_DEFERRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "graphrag_handoffs_deferred", default=False
+)
+
+
+@contextlib.contextmanager
+def _deferring_handoffs() -> Iterator[None]:
+    """Within this block, an ``ingest()`` that would run orphan cleanup (see
+    :meth:`GraphRAG._ingest_needs_exclusive`) raises :class:`_DeferredHandoff`
+    before writing anything. For a caller holding a lock that other writers
+    share, such as the toolkit's: it then calls again holding the lock alone.
+    """
+    token = _HANDOFFS_DEFERRED.set(True)
+    try:
+        yield
+    finally:
+        _HANDOFFS_DEFERRED.reset(token)
+
+
 class GraphRAG:
     """The main user-facing class for GraphRAG operations.
 
@@ -439,6 +460,9 @@ class GraphRAG:
         # Serialises ingest()'s hand-offs to update(); see _replace_lock().
         self._replace_write_lock: asyncio.Lock | None = None
         self._replace_write_loop: asyncio.AbstractEventLoop | None = None
+        # One lock per document id being ingested; see _document_lock().
+        self._document_locks: dict[str, list[Any]] = {}
+        self._document_locks_loop: asyncio.AbstractEventLoop | None = None
         # The task running _initialize_ontology(); see _ensure_ontology_initialized().
         self._ontology_init_task: asyncio.Task[Any] | None = None
 
@@ -606,6 +630,34 @@ class GraphRAG:
             self._replace_write_lock = asyncio.Lock()
             self._replace_write_loop = loop
         return self._replace_write_lock
+
+    @contextlib.asynccontextmanager
+    async def _document_lock(self, document_id: str) -> AsyncIterator[None]:
+        """Held by an ingest of ``document_id``, so a second one waits for it.
+
+        A Document's ``content_hash`` is written last, so one still being
+        ingested looks like one an earlier run left incomplete, which
+        ``ingest()`` replaces through ``update()``: a second ingest of the same
+        id would replace the first mid-write. Ingests of different ids do not
+        wait for each other. Within this process only; bound to the running
+        loop, like :meth:`_replace_lock`.
+        """
+        loop = asyncio.get_running_loop()
+        if self._document_locks_loop is not loop:
+            self._document_locks = {}
+            self._document_locks_loop = loop
+        locks = self._document_locks
+        entry = locks.get(document_id)
+        if entry is None:
+            entry = locks[document_id] = [asyncio.Lock(), 0]  # [lock, holders + waiters]
+        entry[1] += 1
+        try:
+            async with entry[0]:
+                yield
+        finally:
+            entry[1] -= 1
+            if entry[1] == 0 and locks.get(document_id) is entry:
+                del locks[document_id]
 
     async def _initialize_ontology(self) -> None:
         """The body of :meth:`_ensure_ontology_initialized`; the caller holds the lock."""
@@ -3522,8 +3574,45 @@ class GraphRAG:
                 :class:`_DeferredHandoff` instead of handing a hashless
                 Document to ``update()`` or running Phase 0's recovery
                 (see :meth:`_ingest_needs_exclusive`); the batch does those
-                last.
+                last. Also set inside :func:`_deferring_handoffs`.
         """
+        # Two ingests of one id run one after the other (see _document_lock).
+        resolved_id = document_id or self._resolve_document_id(
+            source if text is None else None, text, None
+        )
+        async with self._document_lock(resolved_id):
+            return await self._ingest_single_locked(
+                source,
+                text=text,
+                document_id=resolved_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                auto=auto,
+                planner=planner,
+                ctx=ctx,
+                _skip_post=_skip_post,
+                _defer_handoff=_defer_handoff or _HANDOFFS_DEFERRED.get(),
+            )
+
+    async def _ingest_single_locked(
+        self,
+        source: str,
+        *,
+        text: str | None = None,
+        document_id: str | None = None,
+        loader: LoaderStrategy | None = None,
+        chunker: ChunkingStrategy | None = None,
+        extractor: ExtractionStrategy | None = None,
+        resolver: ResolutionStrategy | None = None,
+        auto: bool = False,
+        planner: IngestionPlanner | None = None,
+        ctx: Context | None = None,
+        _skip_post: bool = False,
+        _defer_handoff: bool = False,
+    ) -> IngestionResult:
+        """:meth:`_ingest_single`'s body, holding the document's lock."""
         if ctx is None:
             ctx = Context()
 

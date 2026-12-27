@@ -1488,29 +1488,29 @@ class GraphRAGToolkit:
                     )
                 status = "reextracted" if result.replaced_existing else "ingested"
             else:
-                from graphrag_sdk.api.main import GraphRAG  # local import: avoid cycle
+                # local import: avoid cycle
+                from graphrag_sdk.api.main import _DeferredHandoff, _deferring_handoffs
 
                 # ingest() hands a Document without a content_hash to update()
                 # and first finishes the cleanup of a crashed update or
-                # delete. Either deletes entities no Document mentions, so
-                # such an ingest holds the lock alone, like an update. Asked
-                # under the shared hold, where no update can run, so the
-                # answer holds when ingest() reads the record again unless
-                # another session ingests this same id meanwhile.
-                doc_id = GraphRAG._resolve_document_id(None, inp.text, inp.document_id)
+                # delete. Either deletes entities no Document mentions, so it
+                # must hold the lock alone, like an update. Under the shared
+                # hold, ingest() raises instead, before writing anything, and
+                # the call is made again holding the lock alone. It decides
+                # after any other ingest of this id has finished, so the
+                # answer cannot go stale before it acts on it.
                 lock = self._ingest_lock()
-                ingested = None
-                async with lock.shared():
-                    if not await self._rag._ingest_needs_exclusive(doc_id):
-                        ingested = await self._rag.ingest(
-                            text=inp.text, document_id=inp.document_id, ctx=ctx
-                        )
-                if ingested is None:
+                try:
+                    async with lock.shared():
+                        with _deferring_handoffs():
+                            result = await self._rag.ingest(
+                                text=inp.text, document_id=inp.document_id, ctx=ctx
+                            )
+                except _DeferredHandoff:
                     async with lock.exclusive():
-                        ingested = await self._rag.ingest(
+                        result = await self._rag.ingest(
                             text=inp.text, document_id=inp.document_id, ctx=ctx
                         )
-                result = ingested
                 unchanged = (result.metadata or {}).get("skipped_unchanged")
                 status = "unchanged" if unchanged else "ingested"
             incomplete = _incomplete(result)

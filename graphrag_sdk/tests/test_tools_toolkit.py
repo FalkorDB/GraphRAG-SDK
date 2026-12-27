@@ -63,9 +63,6 @@ class FakeRAG:
     async def get_ontology(self):
         raise RuntimeError("no ontology in this fake")
 
-    async def _ingest_needs_exclusive(self, document_id: str) -> bool:
-        return False  # no stored document, so nothing to replace or recover
-
     async def ingest(self, **kwargs: Any) -> IngestionResult:
         self.ingested.append(kwargs)
         return IngestionResult(

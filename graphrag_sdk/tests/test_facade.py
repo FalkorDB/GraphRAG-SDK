@@ -1593,6 +1593,15 @@ class TestIngestNeedsExclusive:
         self._store(graphrag, leftover)
         assert await graphrag._ingest_needs_exclusive("d") is False
 
+    async def test_a_caller_deferring_handoffs_is_told_before_phase0(self, graphrag):
+        from graphrag_sdk.api.main import _DeferredHandoff, _deferring_handoffs
+
+        graphrag._ingest_needs_exclusive = AsyncMock(return_value=True)
+        graphrag._phase0_recover_prior_operations = AsyncMock()
+        with _deferring_handoffs(), pytest.raises(_DeferredHandoff):
+            await graphrag._ingest_single("d", text="t", document_id="d")
+        graphrag._phase0_recover_prior_operations.assert_not_awaited()
+
     async def test_a_batch_defers_such_a_source_before_phase0(self, graphrag):
         from graphrag_sdk.api.main import _DeferredHandoff
 
@@ -1601,6 +1610,42 @@ class TestIngestNeedsExclusive:
         with pytest.raises(_DeferredHandoff):
             await graphrag._ingest_single("d", text="t", document_id="d", _defer_handoff=True)
         graphrag._phase0_recover_prior_operations.assert_not_awaited()
+
+
+class TestDocumentLock:
+    """Ingests of one document id run one after the other; other ids do not wait."""
+
+    async def test_one_id_waits_and_another_does_not(self, graphrag):
+        import asyncio
+
+        order: list[str] = []
+        release = asyncio.Event()
+
+        async def hold(document_id: str, tag: str, wait: bool) -> None:
+            async with graphrag._document_lock(document_id):
+                order.append(f"{tag} in")
+                if wait:
+                    await release.wait()
+                order.append(f"{tag} out")
+
+        first = asyncio.create_task(hold("d", "a", True))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(hold("d", "b", False))
+        other = asyncio.create_task(hold("e", "c", False))
+        await asyncio.sleep(0.01)
+        assert order == ["a in", "c in", "c out"]
+        release.set()
+        await asyncio.gather(first, second, other)
+        assert order[3:] == ["a out", "b in", "b out"]
+        assert graphrag._document_locks == {}
+
+    async def test_a_failed_ingest_lets_the_next_one_in(self, graphrag):
+        with pytest.raises(RuntimeError):
+            async with graphrag._document_lock("d"):
+                raise RuntimeError("boom")
+        async with graphrag._document_lock("d"):
+            pass
+        assert graphrag._document_locks == {}
 
 
 class TestGraphRAGBatchIngestPartialFailure:

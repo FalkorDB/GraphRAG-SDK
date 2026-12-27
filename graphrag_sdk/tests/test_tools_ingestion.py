@@ -640,12 +640,18 @@ class FakeRAG:
             metadata=meta,
         )
 
-    async def _ingest_needs_exclusive(self, document_id: str) -> bool:
-        record = self.records.get(document_id)
-        return record is not None and not record.content_hash
+    def _defer_if_replacing(self, document_id: str | None) -> None:
+        """Like GraphRAG.ingest(): a stored Document without a content_hash
+        goes to update(), which a caller deferring hand-offs is told first."""
+        from graphrag_sdk.api.main import _HANDOFFS_DEFERRED, _DeferredHandoff
+
+        record = self.records.get(document_id or "")
+        if record is not None and not record.content_hash and _HANDOFFS_DEFERRED.get():
+            raise _DeferredHandoff
 
     async def ingest(self, source=None, *, text=None, document_id=None, planner=None, **kw):
         if text is not None:
+            self._defer_if_replacing(document_id)
             self.calls.append(("ingest_text", (text, document_id)))
             res = self._result(document_id or "doc", None)
             res.metadata["pruned"] = self.pruned.get("text", {})
@@ -2081,6 +2087,8 @@ class _Held(FakeRAG):
             self.active -= 1
 
     async def ingest(self, source=None, *, document_id=None, **kw):
+        if kw.get("text") is not None:
+            self._defer_if_replacing(document_id)  # before it writes anything
         await self._hold(document_id)
         return await super().ingest(source, document_id=document_id, **kw)
 

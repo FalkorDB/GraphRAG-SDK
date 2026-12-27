@@ -305,16 +305,21 @@ def _names_rag(factory):
     return rag, GraphExtraction(llm, entity_extractor=_Names()), resolver
 
 
-def _hold_after_writing(rag, name: str, release) -> None:
-    """Hold an ingest that has just written the entity ``name``, before it
-    links it to its Document, until ``release`` is set or two seconds pass."""
+def _hold_after_writing(rag, name: str, release, held=None) -> None:
+    """Hold the first write of the entity ``name``, before its ingest links it
+    to its Document, until ``release`` is set or two seconds pass. ``held``,
+    if given, is set when the hold begins."""
     import asyncio
 
     real_upsert = rag._graph_store.upsert_nodes
+    first = [True]
 
     async def upsert_nodes(nodes):
         written = await real_upsert(nodes)
-        if any(n.properties.get("name") == name for n in nodes):
+        if first[0] and any(n.properties.get("name") == name for n in nodes):
+            first[0] = False
+            if held is not None:
+                held.set()
             try:
                 await asyncio.wait_for(release.wait(), timeout=2)
             except asyncio.TimeoutError:
@@ -575,6 +580,44 @@ class TestIncrementalUpdateInvariants:
         assert not any(isinstance(r, Exception) for r in results), results
         assert getattr(results[0], "replaced_existing", False)
         assert await _entity_count(rag, "Zedrick") == 1, "a's cleanup deleted b's entity"
+
+    async def test_a_second_ingest_of_a_document_waits_for_the_first(
+        self, real_falkordb_rag_factory
+    ):
+        """Two ingest() calls of one document at once. Its content_hash is
+        written last, so mid-write it looks like a document an earlier run
+        left incomplete, which ingest() replaces through update(). The second
+        call must wait for the first instead of replacing it as it writes."""
+        import asyncio
+
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
+        held, second_done = asyncio.Event(), asyncio.Event()
+        _hold_after_writing(rag, "Zedrick", second_done, held)
+
+        async def ingest():
+            return await rag.ingest(
+                text="Zedrick met Marlowe.",
+                document_id="doc",
+                extractor=extractor,
+                resolver=resolver,
+            )
+
+        async def second():
+            try:
+                return await ingest()
+            finally:
+                second_done.set()
+
+        first = asyncio.create_task(ingest())
+        await asyncio.wait_for(held.wait(), timeout=10)
+        results = await asyncio.gather(first, second())
+
+        assert not results[0].metadata.get("incomplete_writes"), results[0].metadata
+        assert not getattr(results[1], "replaced_existing", False), "it replaced the first"
+        assert results[1].metadata.get("skipped_unchanged")
+        record = await rag._graph_store.get_document_record("doc")
+        assert record is not None and record.content_hash
+        assert await _entity_count(rag, "Zedrick") == 1
 
     async def test_batch_recovery_waits_for_siblings_before_orphan_cleanup(
         self, real_falkordb_rag_factory, tmp_path
