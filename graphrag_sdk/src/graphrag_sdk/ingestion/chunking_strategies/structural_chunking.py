@@ -59,7 +59,20 @@ class StructuralChunking(ChunkingStrategy):
                     "fallback chunker directly."
                 )
             self.fallback_chunker = fallback_chunker
-            self.max_tokens = getattr(fallback_chunker, "max_tokens", None) or 384
+            cap = getattr(fallback_chunker, "max_tokens", None)
+            if cap is None:
+                cap = 384
+            elif not isinstance(cap, int) or isinstance(cap, bool):
+                raise TypeError(
+                    "StructuralChunking: the fallback chunker's 'max_tokens' must be an "
+                    f"int, got {type(cap).__name__}."
+                )
+            elif cap < 1:
+                raise ValueError(
+                    f"StructuralChunking: the fallback chunker's 'max_tokens' must be >= 1, "
+                    f"got {cap}."
+                )
+            self.max_tokens = cap
             encoding = getattr(fallback_chunker, "encoding_name", None)
             self.encoding_name = (
                 encoding if encoding in tiktoken.list_encoding_names() else "cl100k_base"

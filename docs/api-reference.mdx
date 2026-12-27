@@ -945,7 +945,7 @@ class ChunkingStrategy(ABC):
 - `SentenceTokenCapChunking(max_tokens=384, overlap_sentences=2, encoding_name="cl100k_base", max_overlap_fraction=None)` (`max_overlap_fraction` caps how much of a chunk the next one may repeat) (the `ingest()` default)
 - `FixedSizeChunking(chunk_size=1000, chunk_overlap=100)` (characters)
 - `ContextualChunking(llm, base_chunker=None, max_tokens=384, overlap_sentences=2, encoding_name="cl100k_base", max_document_tokens=16_000)`
-- `StructuralChunking(fallback_chunker=None, max_tokens=384, encoding_name="cl100k_base", overlap_sentences=2)` (`graphrag_sdk.ingestion.chunking_strategies.structural_chunking`)
+- `StructuralChunking(fallback_chunker=None, max_tokens=384, encoding_name="cl100k_base", overlap_sentences=2)` (`graphrag_sdk.ingestion.chunking_strategies.structural_chunking`). With a `fallback_chunker`, structural chunks use the fallback's `max_tokens` and `encoding_name` when it has them, else 384 and `cl100k_base`
 - `CallableChunking(fn, *, strategy_name="custom")`
 
 Pass `SentenceTokenCapChunking(max_tokens=512)` to keep a larger chunk size. Smaller chunks mean more extraction calls; see [Configuration](/configuration#chunking).
