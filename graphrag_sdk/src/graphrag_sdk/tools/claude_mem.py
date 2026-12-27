@@ -727,9 +727,7 @@ def extract_timeline_ids(
 
     def add_id(raw_id: Any, *, numeric_only: bool = False) -> None:
         sid = (
-            _normalize_positive_numeric_id(raw_id)
-            if numeric_only
-            else _normalize_record_id(raw_id)
+            _normalize_positive_numeric_id(raw_id) if numeric_only else _normalize_record_id(raw_id)
         )
         if sid is not None and sid not in seen:
             seen.add(sid)
@@ -761,9 +759,7 @@ def extract_timeline_ids(
                 if str(entry.get("type", "")).lower() in {"prompt", "user_prompt"}:
                     continue
                 raw_entry_id = (
-                    entry.get("id")
-                    if entry.get("id") is not None
-                    else entry.get("observation_id")
+                    entry.get("id") if entry.get("id") is not None else entry.get("observation_id")
                 )
                 add_id(raw_entry_id)
             elif project is None and isinstance(entry, int | str):
@@ -1851,6 +1847,12 @@ class ClaudeMemClient:
     ) -> ClaudeMemRecallResult:
         """Execute 3-step progressive disclosure: search -> timeline -> batch observations."""
         resolved_project = self._require_project(project)
+        norm_obs_type = _normalize_filter(obs_type)
+        allowed_obs_types: set[str] | None = (
+            {t.strip().lower() for t in norm_obs_type.split(",") if t.strip()}
+            if norm_obs_type
+            else None
+        )
         if use_semantic and len(query.strip()) >= 20:
             search_res = self.semantic_context_sync(
                 query,
@@ -1878,6 +1880,12 @@ class ClaudeMemClient:
             )
 
         obs_search_items = [item for item in search_res.items if item.record_kind == "observation"]
+        if allowed_obs_types is not None:
+            obs_search_items = [
+                item
+                for item in obs_search_items
+                if item.obs_type.strip().lower() in allowed_obs_types
+            ]
         non_obs_search_items = [
             item for item in search_res.items if item.record_kind != "observation"
         ]
@@ -1908,7 +1916,7 @@ class ClaudeMemClient:
                     depth_before=depth_before,
                     depth_after=depth_after,
                 )
-            elif query.strip():
+            elif query.strip() and allowed_obs_types is None:
                 tl = self.timeline_sync(
                     query=query.strip(),
                     project=resolved_project,
@@ -1938,7 +1946,14 @@ class ClaudeMemClient:
                 self._get_observations_batch_result_sync(bounded_ids, project=resolved_project)
             )
             if batch_ok:
-                observations = batch_obs
+                if allowed_obs_types is not None:
+                    observations = [
+                        obs
+                        for obs in batch_obs
+                        if obs.obs_type.strip().lower() in allowed_obs_types
+                    ]
+                else:
+                    observations = batch_obs
             else:
                 any_offline = any_offline or batch_offline
                 errors.append(f"batch: {batch_err or 'failed'}")
@@ -1946,7 +1961,7 @@ class ClaudeMemClient:
         if not observations and obs_search_items:
             observations = obs_search_items[:max_items]
 
-        if non_obs_search_items and len(observations) < max_items:
+        if non_obs_search_items and allowed_obs_types is None and len(observations) < max_items:
             remaining = max_items - len(observations)
             observations = [*observations, *non_obs_search_items[:remaining]]
 
@@ -1970,10 +1985,15 @@ class ClaudeMemClient:
         *,
         title: str = "",
         project: str | None = None,
-        obs_type: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> ClaudeMemSaveResult:
-        """Save an observation via ``POST /api/memory/save`` (opt-in only, redacted)."""
+        """Save an observation via ``POST /api/memory/save`` (opt-in only, redacted).
+
+        Note: On ``claude-mem@17.18.1``, ``POST /api/memory/save`` accepts only
+        ``text``, ``title``, ``project``, ``metadata``, and ``cwd``, and always
+        stores saved memories with ``type='discovery'``. Pass custom tags via
+        ``metadata``.
+        """
         if not self.config.allow_save:
             raw_proj = project if project is not None else (self.config.project or "")
             return ClaudeMemSaveResult(
@@ -2015,14 +2035,6 @@ class ClaudeMemClient:
                     )
                 meta_budget -= len(title)
                 redacted_title = redact_text(title)
-            clean_obs_type = ""
-            if obs_type:
-                if len(obs_type) > meta_budget:
-                    raise _ScrubCapExceededError(
-                        f"obs_type length {len(obs_type)} exceeds metadata scan cap."
-                    )
-                meta_budget -= len(obs_type)
-                clean_obs_type = redact_text(obs_type).strip()
             redacted_meta = (
                 redact_payload(dict(metadata), max_total_chars=meta_budget)
                 if metadata is not None
@@ -2037,9 +2049,6 @@ class ClaudeMemClient:
                 reason=str(exc),
                 error=str(exc),
             )
-
-        if clean_obs_type and "obs_type" not in redacted_meta:
-            redacted_meta["obs_type"] = clean_obs_type
 
         body: dict[str, Any] = {
             "text": redacted_text,
@@ -2206,16 +2215,18 @@ class ClaudeMemClient:
         *,
         title: str = "",
         project: str | None = None,
-        obs_type: str | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> ClaudeMemSaveResult:
-        """Async ``POST /api/memory/save`` (opt-in only, redacted)."""
+        """Async ``POST /api/memory/save`` (opt-in only, redacted).
+
+        Saved memories are indexed as ``type='discovery'`` on ``claude-mem@17.18.1``;
+        pass custom tags via ``metadata``.
+        """
         return await asyncio.to_thread(
             self.save_memory_sync,
             text,
             title=title,
             project=project,
-            obs_type=obs_type,
             metadata=metadata,
         )
 
@@ -2277,15 +2288,17 @@ class ClaudeMemMemory:
         *,
         title: str = "",
         project: str | None = None,
-        obs_type: str = "discovery",
         metadata: Mapping[str, Any] | None = None,
     ) -> ClaudeMemSaveResult:
-        """Persist a redacted observation when ``allow_save=True``."""
+        """Persist a redacted observation when ``allow_save=True``.
+
+        On ``claude-mem@17.18.1``, ``POST /api/memory/save`` stores all saved
+        memories with ``type='discovery'``; pass custom tags via ``metadata``.
+        """
         return self.client.save_memory_sync(
             text,
             title=title,
             project=project,
-            obs_type=obs_type,
             metadata=metadata,
         )
 
@@ -2295,16 +2308,18 @@ class ClaudeMemMemory:
         *,
         title: str = "",
         project: str | None = None,
-        obs_type: str = "discovery",
         metadata: Mapping[str, Any] | None = None,
     ) -> ClaudeMemSaveResult:
-        """Async persist of a redacted observation when ``allow_save=True``."""
+        """Async persist of a redacted observation when ``allow_save=True``.
+
+        On ``claude-mem@17.18.1``, ``POST /api/memory/save`` stores all saved
+        memories with ``type='discovery'``; pass custom tags via ``metadata``.
+        """
         return await asyncio.to_thread(
             self.remember_sync,
             text,
             title=title,
             project=project,
-            obs_type=obs_type,
             metadata=metadata,
         )
 

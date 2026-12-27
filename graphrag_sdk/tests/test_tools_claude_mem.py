@@ -922,7 +922,7 @@ async def test_chunked_incomplete_read_query_timeline_and_memory_remember() -> N
         assert remembered.id == "obs-901"
         save_body = state.requests[-1]["body"]
         assert "type" not in save_body
-        assert save_body["metadata"]["obs_type"] == "discovery"
+        assert "metadata" not in save_body
         assert "obs-901" in remembered.to_llm_text(max_chars=200)
     finally:
         server.shutdown()
@@ -961,7 +961,7 @@ async def test_r2_hardening_regressions() -> None:
                         "Inline prose mentioning #105 should be ignored.\n"
                         "> - #888 quoted prompt block ignored\n"
                         "```\n- #777 fenced block ignored\n```\n"
-                        "- #101 Fix PR #105 in module\n"
+                        "- #101 [decision] Follow up on PR #425\n"
                         "| #102 | Table item #205 |\n"
                         "Observation #103\n"
                         "- #123456789012345678901 too many digits\n"
@@ -1211,6 +1211,110 @@ async def test_recall_preserves_record_kind_and_reports_partial_failures() -> No
         degraded_ctx = await mem.recall_context("mixed", max_chars=500)
         assert "Obs 10" in degraded_ctx
         assert "degraded:" in degraded_ctx
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_recall_obs_type_filters_batch_and_skips_empty_timeline_fallback() -> None:
+    server, base_url, state = _start_mock_worker()
+    try:
+        client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
+
+        # 1. Filtered search finds 1 decision; timeline returns mixed-type neighbors.
+        #    recall_sync(obs_type="decision") must NEVER return discovery/bugfix rows.
+        state.routes["/api/search"] = (
+            200,
+            {
+                "observations": [
+                    {
+                        "id": 10,
+                        "type": "decision",
+                        "title": "Use FalkorDB",
+                        "text": "Index choice",
+                        "project": "graphrag-proj",
+                    }
+                ]
+            },
+        )
+        state.routes["/api/timeline"] = (
+            200,
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "- #10 [decision] Use FalkorDB (PR #425)\n"
+                            "- #11 [discovery] Paris note\n"
+                            "- #12 [bugfix] Unrelated fix\n"
+                            "- #13 [decision] Second decision\n"
+                        ),
+                    }
+                ]
+            },
+        )
+        state.routes["/api/observations/batch"] = (
+            200,
+            [
+                {
+                    "id": 10,
+                    "type": "decision",
+                    "title": "Use FalkorDB",
+                    "text": "Index choice",
+                    "project": "graphrag-proj",
+                },
+                {
+                    "id": 11,
+                    "type": "discovery",
+                    "title": "Paris note",
+                    "text": "Discovery row",
+                    "project": "graphrag-proj",
+                },
+                {
+                    "id": 12,
+                    "type": "bugfix",
+                    "title": "Unrelated fix",
+                    "text": "Bugfix row",
+                    "project": "graphrag-proj",
+                },
+                {
+                    "id": 13,
+                    "type": "decision",
+                    "title": "Second decision",
+                    "text": "Another decision",
+                    "project": "graphrag-proj",
+                },
+            ],
+        )
+
+        dec_res = client.recall_sync("Paris", obs_type="decision", limit=8)
+        assert dec_res.ok is True
+        assert [o.id for o in dec_res.observations] == ["10", "13"]
+        assert all(o.obs_type == "decision" for o in dec_res.observations)
+
+        # Comma-separated / sequence obs_type keeps all requested types and drops others
+        multi_res = client.recall_sync("Paris", obs_type=["decision", "bugfix"], limit=8)
+        assert multi_res.ok is True
+        assert [o.id for o in multi_res.observations] == ["10", "12", "13"]
+        assert all(o.obs_type in {"decision", "bugfix"} for o in multi_res.observations)
+
+        # 2. Filtered search returns empty -> MUST skip timeline(query=...) fallback
+        #    so discovery rows from unfiltered timeline query never leak through.
+        state.requests.clear()
+        state.routes["/api/search"] = (200, {"observations": []})
+        state.routes["/api/timeline"] = (
+            200,
+            {
+                "observations": [
+                    {"id": 11, "type": "discovery", "project": "graphrag-proj"},
+                ]
+            },
+        )
+        empty_filtered = client.recall_sync("Paris", obs_type="decision", limit=8)
+        assert empty_filtered.ok is True
+        assert empty_filtered.observations == []
+        assert not any(r["path"] == "/api/timeline" for r in state.requests)
+        assert not any(r["path"] == "/api/observations/batch" for r in state.requests)
     finally:
         server.shutdown()
         server.server_close()
