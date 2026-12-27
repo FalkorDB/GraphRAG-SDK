@@ -53,8 +53,10 @@ Extracts text from PDF files. Requires `pip install graphrag-sdk[pdf]` (pypdf), 
 ```python
 from graphrag_sdk.ingestion.loaders.pdf_loader import PdfLoader
 
-loader = PdfLoader()
+loader = PdfLoader()  # max_pages=10_000, max_chars=50_000_000
 ```
+
+A PDF of more than `max_pages` pages is refused with `LoaderError` before any page is read. Every character of text a page yields counts toward `max_chars`, and reading stops with `LoaderError` at the page that passes it, so the text of a small file that expands to far more (many pages drawing one shared content stream) cannot pile up. This bounds the text kept, not the memory to extract one page: a page's text is read whole before it is counted. `None` lifts either limit.
 
 ### Built-in: MarkdownLoader
 
@@ -232,7 +234,7 @@ chunker = StructuralChunking(
 ```
 
 **Design Features:**
-- **Strict Fallback Configuration:** If you supply a custom `fallback_chunker` (to handle elements that individually exceed `max_tokens`), you **cannot** pass `max_tokens`, `overlap_sentences` or `encoding_name` to `StructuralChunking`: any of them raises `TypeError`. Those must be configured directly on your custom fallback chunker instance. This prevents configuration parameters from being silently dropped.
+- **Strict Fallback Configuration:** If you supply a custom `fallback_chunker` (to handle elements that individually exceed `max_tokens`), you **cannot** pass `max_tokens`, `overlap_sentences` or `encoding_name` to `StructuralChunking`: any of them raises `TypeError`. Those must be configured directly on your custom fallback chunker instance. This prevents configuration parameters from being silently dropped. The structural chunks then follow the fallback's own `max_tokens` and `encoding_name` when it has them (a fallback with `max_tokens=1000` allows structural chunks above 384 tokens); otherwise they use 384 and `cl100k_base`. A fallback `max_tokens` that is not a positive int raises at construction.
 - **Deep-Tree Resilience:** While loaders like `MarkdownLoader` produce flat element lists, the internal `_flatten` algorithm uses a recursive DFS approach. This guarantees future compatibility with highly nested DOM structures (like HTML or DOCX parsers) while preserving full hierarchical breadcrumbs.
 - **Graceful Raw Text Fallback:** Designed to compose safely with *any* loader. If the preceding loader does not extract structural AST elements (e.g., `PdfLoader` or `TextLoader` which output `elements=None`), the chunker gracefully bypasses its structural logic and delegates the entire raw text to the fallback chunker, without crashing or dropping content.
 
@@ -462,7 +464,7 @@ await rag.ingest("doc.txt", extractor=MyExtraction())
 
 ### Built-in: CachedChunkExtraction
 
-A decorator around another `ExtractionStrategy`, behind `update(..., cache_unchanged_chunks=True)`. Chunks whose text is byte-identical to an existing chunk of the same document are rebuilt from the live graph instead of being sent to the LLM; only new or changed chunks are extracted. It fails open: a chunk the cache cannot rebuild is extracted normally. You rarely construct it yourself:
+A decorator around another `ExtractionStrategy`, behind `update(..., cache_unchanged_chunks=True)`. Chunks whose text is byte-identical to an existing chunk of the same document are rebuilt from the live graph instead of being sent to the LLM; only new or changed chunks are extracted. It fails open: a chunk the cache cannot rebuild is extracted normally, and so is text that more than one stored chunk of the document holds, since their extractions can differ. You rarely construct it yourself:
 
 ```python
 from graphrag_sdk import CachedChunkExtraction

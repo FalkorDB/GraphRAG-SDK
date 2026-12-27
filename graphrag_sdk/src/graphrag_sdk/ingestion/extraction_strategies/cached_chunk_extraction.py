@@ -48,6 +48,8 @@ Semantics to be aware of (documented on ``GraphRAG.update()``):
 - If the ontology, prompts, or model changed since ingest, unchanged chunks
   keep their previously extracted data. Disable the cache to re-extract
   under the new configuration.
+- Text that appears in more than one stored chunk of the document is
+  extracted again on every update.
 """
 
 from __future__ import annotations
@@ -121,12 +123,20 @@ class CachedChunkExtraction(ExtractionStrategy):
         inner: ExtractionStrategy,
         graph_store: GraphStore,
         document_id: str,
+        reuse_stored_chunks: bool = True,
     ) -> None:
         if not document_id or not document_id.strip():
             raise ValueError("'document_id' must be a non-empty string")
         self._inner = inner
         self._graph_store = graph_store
         self._document_id = document_id
+        # False when the live document carries no content_hash: its last run
+        # was incomplete (a failed or skipped chunk, or a short write), so its
+        # stored chunks cannot be trusted as a finished extraction. A chunk
+        # whose extraction failed looks exactly like one that succeeded with
+        # no entities, and reusing it would report no failure and let the
+        # cutover stamp the hash over the missing facts.
+        self._reuse_stored_chunks = reuse_stored_chunks
         # Filled during extract() so the caller can report cache stats.
         self.cached_chunk_count = 0
         self.extracted_chunk_count = 0
@@ -143,6 +153,8 @@ class CachedChunkExtraction(ExtractionStrategy):
     async def _old_chunks_by_hash(self, exclude: set[str]) -> tuple[dict[str, str], set[str]]:
         """Return (sha256(chunk text) -> old chunk id, all old chunk ids).
 
+        A text held by more than one old chunk gets no entry in the mapping.
+
         Ids in ``exclude`` — the uids of the chunks currently being written —
         are dropped. ``update()`` writes under a pending document id, so the
         read and write sets are disjoint there, but that is a property of the
@@ -156,12 +168,20 @@ class CachedChunkExtraction(ExtractionStrategy):
         """
         by_hash: dict[str, str] = {}
         all_ids: set[str] = set()
+        repeated: set[str] = set()
         for cid, text in await self._graph_store.get_document_chunk_texts(self._document_id):
             if cid in exclude:
                 continue
             all_ids.add(cid)
-            # First occurrence wins; duplicates map to the same content anyway.
-            by_hash.setdefault(_sha256(text), cid)
+            sha = _sha256(text)
+            if sha in by_hash:
+                repeated.add(sha)
+            by_hash[sha] = cid
+        # Identical text does not mean identical extraction (two LLM calls can
+        # return different entities), and reusing one chunk's data would let
+        # the cutover delete what only the other one supported.
+        for sha in repeated:
+            del by_hash[sha]
         return by_hash, all_ids
 
     @staticmethod
@@ -469,6 +489,15 @@ class CachedChunkExtraction(ExtractionStrategy):
     async def extract(self, chunks: TextChunks, ontology: Ontology, ctx: Context) -> GraphData:
         """Split chunks into cached vs. new, rebuild the former from the
         graph, extract the latter with the inner strategy, and merge."""
+        if not self._reuse_stored_chunks:
+            self.cached_chunk_count = 0
+            self.extracted_chunk_count = len(chunks.chunks)
+            if ctx:
+                ctx.log(
+                    "update cache: the stored document has no content_hash, so its last "
+                    f"run was incomplete; extracting all {len(chunks.chunks)} chunk(s)"
+                )
+            return await self._inner.extract(chunks, ontology, ctx)
         try:
             old_by_hash, all_old_ids = await self._old_chunks_by_hash(
                 {c.uid for c in chunks.chunks}

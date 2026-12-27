@@ -337,7 +337,8 @@ def _encoding():
 
 
 def _count_tokens(text: str) -> int:
-    return len(_encoding().encode(text))
+    # Entity text is document text: a literal <|endoftext|> counts as text.
+    return len(_encoding().encode(text, disallowed_special=()))
 
 
 # Asking about several pairs in one call is ~14x cheaper, but the single-pair
@@ -529,6 +530,7 @@ class LLMVerifiedResolution(ResolutionStrategy):
             See RESULTS.md P3.52.
         max_llm_concurrency: Override the LLM provider's concurrency limit
             for the verification batch (default: None → provider default).
+            A value below 1 is rejected.
         force_summary_threshold: Number of descriptions that triggers LLM
             summarisation in Phase 1 (default: 3).
         cross_label_min_descriptions: Evidence floor for the Phase 1
@@ -656,6 +658,8 @@ class LLMVerifiedResolution(ResolutionStrategy):
                 hard_threshold,
                 unified_threshold,
             )
+        if max_llm_concurrency is not None and max_llm_concurrency < 1:
+            raise ValueError("max_llm_concurrency must be >= 1")
         self.llm = llm
         self.embedder = embedder
         self.hard_threshold = hard_threshold

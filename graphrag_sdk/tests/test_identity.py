@@ -13,7 +13,7 @@ import logging
 import pytest
 
 from graphrag_sdk import Column, Entity, ExactMatchResolution, Ontology, TableMapping
-from graphrag_sdk.storage.deduplicator import _survivor_rank
+from graphrag_sdk.storage.deduplicator import EntityDeduplicator, _survivor_rank
 from graphrag_sdk.storage.identity import canonical_key, find_near_misses, why_same
 
 from .dedup_sim import AllDifferentJudge
@@ -52,6 +52,11 @@ class TestTheRules:
             ("Maya Ellison", "M. Ellison"),
             ("Tomas Reyes", "T. Reyes"),
             ("J. R. R. Tolkien", "John Ronald Reuel Tolkien"),
+            ("M. J. Ellison", "Maya Ellison"),
+            ("M. Jane Ellison", "Maya Jane Ellison"),
+            # One middle name the full form leaves out is still a short form.
+            ("M. Jane Ellison", "Maya Ellison"),
+            ("F. Scott Fitzgerald", "Francis Fitzgerald"),
             ("Northwind Energy", "Northwind Energy AS"),
             ("Kestrel Grid", "Kestrel Grid Ltd."),
             ("Globex Ltd", "Globex Limited"),
@@ -76,10 +81,76 @@ class TestTheRules:
             ("Priya Raman", "Priya Ramesh"),
             ("Bank of Norway", "Bank of Sweden"),
             ("Maya Ellison", "Ellison"),
+            ("Model 1.5", "Model 15"),
+            ("1.12.2020", "11.2.2020"),
+            # "1" is a prefix of "10" and "11", but a digit is no one's initial.
+            ("11 January 2013", "1 January 2013"),
+            ("10 September 1950", "1 November 1950"),
+            # A short form drops given names or cuts them to initials; it does
+            # not gain more than one word the long form lacks.
+            ("C. K. Schoonmaker Stone House", "Custom House"),
         ],
     )
     def test_pairs_that_must_not_be(self, a, b):
         assert why_same(a, b) is None, f"{a!r} ~ {b!r} was wrongly surfaced"
+        assert why_same(b, a) is None, "the rule must not depend on argument order"
+
+    @pytest.mark.parametrize(
+        ("a", "b"),
+        [("J Records", "Jive Records"), ("I-League", "Indonesia Super League")],
+    )
+    def test_no_initial_under_a_label_that_names_no_person(self, a, b):
+        """The name alone looks like "J Smith" / "John Smith"; the label says
+        it is a record label or a football league, where a letter is no one's
+        initial."""
+        assert why_same(a, b, label="Organization") is None
+        assert why_same(a, b, label="Person")
+
+    @pytest.mark.parametrize("label", ["Person", "Employee", "Author", "Unknown", None])
+    def test_the_initial_rule_keeps_every_label_that_may_hold_people(self, label):
+        """Not Person only: the SDK cannot know that a custom label holds no
+        people, and the HR table this feature exists for may well say
+        "Employee"."""
+        reason = why_same("Maya Ellison", "M. Ellison", label=label)
+        assert reason == "the same surname, with one given name written as an initial"
+
+    def test_the_labels_without_people_are_the_default_types_but_person(self):
+        """A new default type must be decided on here, not missed."""
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
+            DEFAULT_ENTITY_TYPES,
+        )
+        from graphrag_sdk.storage.identity import _NEVER_A_PERSON
+
+        assert _NEVER_A_PERSON == {t.casefold() for t in DEFAULT_ENTITY_TYPES} - {"person"}
+
+    def test_the_report_passes_each_entity_label_to_the_rule(self, monkeypatch):
+        """The result alone cannot show it: blocking already keeps the
+        Organization and Date pairs apart, and the Person pair is reported with
+        or without a label. So a spy checks that the label reaches the rule."""
+        from graphrag_sdk.storage import identity
+
+        original = identity.why_same
+        calls: list[tuple[set[str], str | None]] = []
+
+        def spy(name_a, name_b, *, label=None):
+            calls.append(({name_a, name_b}, label))
+            return original(name_a, name_b, label=label)
+
+        monkeypatch.setattr(identity, "why_same", spy)
+        found = find_near_misses(
+            [
+                {"id": "a", "name": "J Records", "label": "Organization", "is_stub": None},
+                {"id": "b", "name": "Jive Records", "label": "Organization", "is_stub": None},
+                {"id": "c", "name": "1 November 1950", "label": "Date", "is_stub": None},
+                {"id": "d", "name": "10 November 1950", "label": "Date", "is_stub": None},
+                {"id": "e", "name": "Maya Ellison", "label": "Person", "is_stub": None},
+                {"id": "f", "name": "M. Ellison", "label": "Person", "is_stub": None},
+            ]
+        )
+        assert [(m.label, {m.name_a, m.name_b}) for m in found] == [
+            ("Person", {"Maya Ellison", "M. Ellison"})
+        ]
+        assert calls == [({"Maya Ellison", "M. Ellison"}, "Person")]
 
     def test_an_exact_match_is_not_a_near_miss(self):
         """Exact matching already merged it; reporting it again is noise."""
@@ -111,6 +182,114 @@ class TestTheRules:
                 {"id": "b", "name": "Acme Corporation", "label": "Product", "is_stub": None},
             ]
         )
+
+    def test_involving_applies_limit_after_filtering_old_pairs(self):
+        """50 old Organization pairs must not crowd out a new Person near-miss (#460)."""
+        entities: list[dict] = []
+        for i in range(55):
+            entities.append(
+                {
+                    "id": f"org_a_{i}",
+                    "name": f"Northwind {i} Energy",
+                    "label": "Organization",
+                    "is_stub": None,
+                }
+            )
+            entities.append(
+                {
+                    "id": f"org_b_{i}",
+                    "name": f"Northwind {i} Energy Ltd",
+                    "label": "Organization",
+                    "is_stub": None,
+                }
+            )
+        entities.append({"id": "old_m", "name": "M. Ellison", "label": "Person", "is_stub": None})
+        entities.append(
+            {"id": "new_maya", "name": "Maya Ellison", "label": "Person", "is_stub": False}
+        )
+
+        found = find_near_misses(entities, involving={"new_maya"})
+        assert len(found) == 1
+        assert {found[0].id_a, found[0].id_b} == {"old_m", "new_maya"}
+        assert found[0].label == "Person"
+
+        assert find_near_misses(entities, involving=set()) == []
+
+    def test_involving_skips_unrelated_old_blocks_before_pair_generation(self):
+        """``_candidate_pairs`` skips old-only blocks and emits only pairs touching ``required``."""
+        from graphrag_sdk.storage.identity import _candidate_pairs
+
+        # 4,000 old entities sharing one blocking key under the same label as a pending entity
+        # would generate ~8M old-vs-old pairs if filtered only after candidate generation.
+        entities = [
+            {"id": f"old_smith_{i}", "name": "John Smith", "label": "Person", "is_stub": None}
+            for i in range(4_000)
+        ]
+        entities.extend(
+            [
+                {"id": "old_m", "name": "M. Ellison", "label": "Person", "is_stub": None},
+                {"id": "new_maya", "name": "Maya Ellison", "label": "Person", "is_stub": False},
+                {"id": "new_maya_2", "name": "Ellison, Maya", "label": "Person", "is_stub": None},
+            ]
+        )
+
+        pairs = list(_candidate_pairs("Person", entities, required={"new_maya"}))
+        pair_ids = {frozenset((left["id"], right["id"])) for left, right in pairs}
+        assert len(pairs) == 2
+        assert pair_ids == {
+            frozenset(("old_m", "new_maya")),
+            frozenset(("new_maya", "new_maya_2")),
+        }
+
+        found = find_near_misses(entities, involving={"new_maya"})
+        assert len(found) == 2
+        assert {frozenset((m.id_a, m.id_b)) for m in found} == pair_ids
+
+    async def test_incremental_report_near_misses_does_not_drop_new_pair_behind_old_cap(self):
+        """Incremental ``_report_near_misses`` caps relevant pairs, not discarded ones (#460)."""
+        survivors: dict[str, dict] = {}
+        for i in range(55):
+            survivors[f"org_a_{i}"] = {
+                "id": f"org_a_{i}",
+                "name": f"Northwind {i} Energy",
+                "label": "Organization",
+                "is_stub": None,
+            }
+            survivors[f"org_b_{i}"] = {
+                "id": f"org_b_{i}",
+                "name": f"Northwind {i} Energy Ltd",
+                "label": "Organization",
+                "is_stub": None,
+            }
+        survivors["old_m"] = {
+            "id": "old_m",
+            "name": "M. Ellison",
+            "label": "Person",
+            "is_stub": None,
+        }
+        survivors["new_maya"] = {
+            "id": "new_maya",
+            "name": "Maya Ellison",
+            "label": "Person",
+            "is_stub": False,
+        }
+
+        dedup = EntityDeduplicator(graph_store=None, embedder=None)  # type: ignore[arg-type]
+        dedup._dedup_all = False
+        dedup._pending_ids = ["new_maya"]
+        dedup._run_entity_ids = ["new_maya"]
+        dedup._near_ids = list(survivors.keys())
+
+        async def _fake_fetch(_ids, _batch_size):
+            return survivors
+
+        dedup._fetch_entities_by_ids = _fake_fetch  # type: ignore[method-assign]
+
+        await dedup._report_near_misses(batch_size=100)
+
+        assert len(dedup.near_misses) == 1
+        assert {dedup.near_misses[0].id_a, dedup.near_misses[0].id_b} == {"old_m", "new_maya"}
+        assert dedup.near_misses[0].label == "Person"
 
 
 class TestTheScanIsBlockedNotQuadratic:
@@ -146,14 +325,17 @@ class TestTheScanIsBlockedNotQuadratic:
             for i, name in enumerate(sorted(names))
         ]
 
-    def test_blocking_finds_every_pair_the_pairwise_scan_found(self):
+    @pytest.mark.parametrize("label", ["Thing", "Organization"])
+    def test_blocking_finds_every_pair_the_pairwise_scan_found(self, label):
+        """Under a label that may hold people and under one that does not,
+        where the initial rule and its blocking key are both off."""
         import itertools
 
-        entities = self._entities()
+        entities = [{**e, "label": label} for e in self._entities()]
         expected = {
             frozenset((a["id"], b["id"]))
             for a, b in itertools.combinations(entities, 2)
-            if why_same(a["name"], b["name"]) is not None
+            if why_same(a["name"], b["name"], label=label) is not None
         }
         assert len(expected) > 100, "the set must exercise the rules, not skip them"
         by_name = {e["name"]: e["id"] for e in entities}
@@ -277,6 +459,13 @@ _ONE_THING = [
     ("C#", "C Sharp"),
     ("C++", "C plus plus"),
     ("Smith + Wesson", "Smith & Wesson"),
+    # Initialisms still lose their dots next to a number, and a number keeps its
+    # dots however the surrounding name is spelled.
+    ("A.I. 2.0", "AI 2.0"),
+    ("U.S. Route 66", "US Route 66"),
+    ("Model 1.5", "MODEL 1.5"),
+    ("Model 1.5.", "Model 1.5"),
+    ("Release 1.12.2020", "release  1.12.2020"),
 ]
 
 # Pairs that are two things. A merge deletes a node and cannot be undone, so
@@ -308,6 +497,17 @@ _TWO_THINGS = [
     # treats the accented letter as a separator and gives both the key "m ller".
     ("Müller", "Möller"),
     ("Jörg Schmidt", "Jürg Schmidt"),
+    # A dot between digits is a decimal point or a date separator, not an
+    # abbreviation mark. Removing it gave a version and a different number,
+    # or two different dates, one key and merged them (#424).
+    ("Model 1.5", "Model 15"),
+    ("1.12.2020", "11.2.2020"),
+    ("Release 1.12.2020", "Release 11.2.2020"),
+    ("Python 3.10", "Python 3.1"),
+    ("Python 3.10", "Python 31.0"),
+    ("Version 1.5", "Version 1 5"),
+    ("Model 1.5", "Model 1-5"),
+    ("192.168.0.1", "19.216.80.1"),
 ]
 
 # A parent and its subsidiary, separated only by a word that also marks a legal

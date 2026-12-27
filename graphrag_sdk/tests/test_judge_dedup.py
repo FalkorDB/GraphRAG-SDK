@@ -483,6 +483,14 @@ def test_the_judge_sends_its_concurrency_to_the_llm():
         assert llm.kw["max_concurrency"] == conc
 
 
+@pytest.mark.parametrize("bad", [0, -1, False])
+def test_the_judge_rejects_a_concurrency_below_one(bad):
+    """Rejected at construction: a late error is only logged by dedup, which
+    then merges nothing."""
+    with pytest.raises(ValueError, match="max_concurrency must be >= 1"):
+        LLMJudge(NameOracleLLM(rounds=[[IBM]]), max_concurrency=bad)
+
+
 def test_an_answer_that_is_not_a_clean_partition_is_not_a_verdict():
     for answer in ("SET 1 GROUP: 1, 2, 7", "SET 2 NONE"):
         sim = _sim(judge=NameOracleLLM(rounds=[answer]))
@@ -967,6 +975,28 @@ def test_each_entity_shows_its_own_types_attributes_under_a_schema_header():
     ], "only the types in the prompt, each with its own attributes"
     (bare,), _ = pack_prompts(judge_sets([[0, 1]], ents, AttributeSchema()))
     assert "TYPES AND THEIR ATTRIBUTES" not in bare
+
+
+def test_pack_prompts_counts_special_token_text_as_text():
+    """Entity and schema text holding a literal tiktoken marker must not make
+    packing raise."""
+    schema = AttributeSchema.from_ontology(
+        Ontology(
+            entities=[
+                Entity(
+                    label="Person",
+                    description="<|endoftext|>",
+                    properties=[Attribute(name="<|endofprompt|>", type="STRING")],
+                )
+            ]
+        )
+    )
+    ents = [
+        {"name": "<|endoftext|>", "labels": ["Person"], "description": "<|fim_prefix|>"},
+        {"name": "<|endoftext|> Inc", "labels": ["Person"], "description": "d"},
+    ]
+    (prompt,), orders = pack_prompts(judge_sets([[0, 1]], ents, schema))
+    assert orders == [[0]] and "1. <|endoftext|> [Person]" in prompt
 
 
 def test_a_node_under_two_types_has_the_attributes_of_both():

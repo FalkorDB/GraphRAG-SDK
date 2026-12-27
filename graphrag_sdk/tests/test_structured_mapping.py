@@ -13,6 +13,7 @@ write path consumes, and it is where a link's own faults surface.
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from fractions import Fraction
 
@@ -64,6 +65,28 @@ class TestColumn:
         """A blank cell is missing data. Coercing it to 0 invents a fact."""
         assert Column("age", "INTEGER").cast("") is None
         assert Column("age", "INTEGER").cast(None) is None
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (date(2024, 1, 5), "2024-01-05"),
+            (datetime(2024, 1, 5, 13, 45, 7), "2024-01-05"),
+            (datetime(2024, 1, 5, 13, 45, 7, tzinfo=timezone.utc), "2024-01-05"),
+            (
+                datetime(2024, 1, 6, 1, 0, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+                "2024-01-06",
+            ),
+            ("2024-01-05T13:45:07", "2024-01-05"),
+        ],
+    )
+    def test_date_column_stores_the_day_whatever_carried_it(self, raw, expected):
+        """A DATE is a day: a datetime must not keep its time of day.
+
+        The text branch already drops the time; a typed datetime (a parsed JSON
+        export, a DataFrame cell) has to land on the same string, or the same
+        day compares and sorts differently depending on how the source typed it.
+        """
+        assert Column("c", "DATE").cast(raw) == expected
 
 
 class TestNodeMapping:
@@ -370,6 +393,21 @@ class TestCastingRefusesValuesThatPoisonQueries:
     @pytest.mark.parametrize(("raw", "expected"), [(3.0, 3), (Decimal("12"), 12), (True, 1)])
     def test_a_whole_number_in_any_numeric_type_is_an_integer(self, raw, expected):
         assert Column("headcount", "INTEGER").cast(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw", ["9223372036854775808", "-9223372036854775809", "99999999999999999999", 2**64]
+    )
+    def test_an_integer_outside_int64_is_rejected(self, raw):
+        """#428: FalkorDB stores signed 64-bit integers, so a bigger one failed at
+        the write, after the document and chunks were already stored."""
+        with pytest.raises(
+            MappingError, match="'headcount' declares INTEGER .*64-bit.*declare the column STRING"
+        ):
+            Column("headcount", "INTEGER").cast(raw)
+
+    @pytest.mark.parametrize("raw", ["9223372036854775807", "-9223372036854775808", -(2**63)])
+    def test_the_int64_bounds_are_integers(self, raw):
+        assert Column("headcount", "INTEGER").cast(raw) == int(raw)
 
     def test_a_quoted_list_element_may_contain_a_comma(self):
         """Splitting on commas turns one value into several, silently."""

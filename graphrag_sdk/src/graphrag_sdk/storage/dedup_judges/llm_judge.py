@@ -154,7 +154,7 @@ class LLMJudge(DedupJudge):
         llm: judge model. gpt-4.1-class models measured 9 wrong merges where
             gpt-4o-mini made 51 on the same input; use the strongest you can.
         max_concurrency: judge prompts in flight. ``None`` uses the LLM's own
-            ``max_concurrency``.
+            ``max_concurrency``; a value below 1 is rejected.
         min_output_tokens: the least output room a judge answer gets: an
             output limit set lower on ``llm`` is raised to this for judge
             calls. ``None`` keeps the LLM's own limit — for a server whose
@@ -168,6 +168,8 @@ class LLMJudge(DedupJudge):
         max_concurrency: int | None = None,
         min_output_tokens: int | None = JUDGE_MIN_OUTPUT_TOKENS,
     ) -> None:
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         self._llm = llm
         self._conc = max_concurrency
         self._floor = min_output_tokens
@@ -319,9 +321,11 @@ def pack_prompts(
 
     def cost(s: int) -> tuple[int, dict[str, JudgeType]]:
         new = {t.label: t for t in sets[s].types if t.label not in cur_types}
-        tokens = len(enc.encode(f"--- Set 99 ---\n{shown[s]}\n\n"))
+        # disallowed_special=(): entity and schema text may hold a literal
+        # <|endoftext|>, which tiktoken would otherwise refuse to count.
+        tokens = len(enc.encode(f"--- Set 99 ---\n{shown[s]}\n\n", disallowed_special=()))
         if new:
-            tokens += len(enc.encode(types_header(new.values())))
+            tokens += len(enc.encode(types_header(new.values()), disallowed_special=()))
         return tokens, new
 
     def flush() -> None:

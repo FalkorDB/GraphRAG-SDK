@@ -124,7 +124,7 @@ def _default_loader_for(source: str) -> LoaderStrategy:
     lower = source.lower()
     if lower.endswith(".pdf"):
         return PdfLoader()
-    if lower.endswith(".md"):
+    if lower.endswith((".md", ".markdown")):
         return MarkdownLoader()
     return TextLoader()
 
@@ -943,19 +943,23 @@ async def discover_grounded(
     # fetch is the obvious case), so it runs in a worker thread to avoid
     # stalling the event loop while parallel trim calls / NER finishes.
     async def _build_entity(type_name: str) -> Entity | None:
-        base = await asyncio.to_thread(catalog.lookup, type_name)
-        if base is None:
-            logger.debug(
-                "grounded discovery: type %r detected but not in catalog (skipping)",
-                type_name,
-            )
-            return None
-        if llm is None or not base.properties:
-            return base
-        sample_chunks = chunks_by_type.get(type_name, [])[:_TRIM_CHUNKS_PER_TYPE]
-        if not sample_chunks:
-            return base
+        # The lookup is outbound work too, so one slot of the shared
+        # semaphore covers it and the trim that follows: concurrency= caps
+        # the requests in flight. Acquired once around both, a one-slot
+        # semaphore cannot deadlock on the nested trim.
         async with sem:
+            base = await asyncio.to_thread(catalog.lookup, type_name)
+            if base is None:
+                logger.debug(
+                    "grounded discovery: type %r detected but not in catalog (skipping)",
+                    type_name,
+                )
+                return None
+            if llm is None or not base.properties:
+                return base
+            sample_chunks = chunks_by_type.get(type_name, [])[:_TRIM_CHUNKS_PER_TYPE]
+            if not sample_chunks:
+                return base
             trimmed = await _trim_type_properties(
                 llm, type_name, base.properties, sample_chunks, max_retries
             )
@@ -979,8 +983,16 @@ async def discover_grounded(
     # ``existing.merge(discovered)`` below.
     existing_labels = {e.label for e in existing.entities} if existing is not None else set()
     relation_scope = detected_types | existing_labels
-    # Same blocking-I/O concern as ``catalog.lookup`` above.
-    all_relations = await asyncio.to_thread(catalog.relations_among, relation_scope)
+    # The filter below keeps only relations touching a newly detected type,
+    # so with none detected the lookup cannot contribute anything. Skipping
+    # it keeps an empty corpus from failing on a cold or unreachable
+    # catalog (DBpediaCatalog's Schema.org fallback fetch is the obvious
+    # case) instead of returning the empty ontology the corpus implies.
+    if detected_types:
+        # Same blocking-I/O concern as ``catalog.lookup`` above.
+        all_relations = await asyncio.to_thread(catalog.relations_among, relation_scope)
+    else:
+        all_relations = []
     relations = [
         r
         for r in all_relations

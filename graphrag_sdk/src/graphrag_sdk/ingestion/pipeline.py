@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.exceptions import IngestionError
+from graphrag_sdk.core.exceptions import ExtractionError, IngestionError
 from graphrag_sdk.core.models import (
     DocumentInfo,
     DocumentOutput,
@@ -220,6 +220,7 @@ class IngestionPipeline(LexicalGraphWriter):
         ontology: Ontology | None = None,
         *,
         schema: Ontology | None = None,  # DEPRECATED: use ``ontology=`` instead
+        require_complete_extraction: bool = False,
     ) -> None:
         # Back-compat: legacy ``schema=`` kwarg forwards to ``ontology=``.
         if schema is not None:
@@ -246,6 +247,9 @@ class IngestionPipeline(LexicalGraphWriter):
         self.graph_store = graph_store
         self.vector_store = vector_store
         self.ontology = ontology or Ontology()
+        # Raise instead of writing a partial extraction. For callers that
+        # replace existing data with what this run writes (``update()``).
+        self.require_complete_extraction = require_complete_extraction
 
     async def run(
         self,
@@ -410,6 +414,16 @@ class IngestionPipeline(LexicalGraphWriter):
             # Step 4: Extract entities & relationships
             ctx.log("Step 4/9: Extracting entities & relationships")
             graph_data = await self.extractor.extract(chunks, self.ontology, ctx)
+            if self.require_complete_extraction and (
+                graph_data.failed_chunks
+                or graph_data.relation_failed_chunks
+                or graph_data.chunks_skipped
+            ):
+                raise ExtractionError(
+                    f"extraction incomplete: {len(graph_data.failed_chunks)} chunk(s) failed, "
+                    f"relations failed for {len(graph_data.relation_failed_chunks)}, "
+                    f"{graph_data.chunks_skipped} skipped"
+                )
 
             # Step 4b: Quality filter — remove empty-ID and invalid nodes
             graph_data = self._filter_quality(graph_data)
@@ -486,18 +500,18 @@ class IngestionPipeline(LexicalGraphWriter):
                 ctx.log("Step 8/9: Writing mentions (uncapped)")
                 return await self._write_mentions(graph_data, ctx)
 
-            async def _step_index_chunks() -> str | None:
+            async def _step_index_chunks() -> Any:
                 ctx.log("Step 9/9: Embedding & indexing chunks")
-                indexed = await self.vector_store.index_chunks(chunks)
-                if _reported_short(indexed, len(chunks.chunks)):
-                    return f"chunks indexed {indexed}/{len(chunks.chunks)}"
-                return None
+                return await self.vector_store.index_chunks(chunks)
 
-            (mentions_written, mentions_shortfall), index_shortfall = await asyncio.gather(
+            (mentions_written, mentions_shortfall), indexed = await asyncio.gather(
                 _step_mentions(),
                 _step_index_chunks(),
             )
-            incomplete_writes.extend(s for s in (mentions_shortfall, index_shortfall) if s)
+            if mentions_shortfall:
+                incomplete_writes.append(mentions_shortfall)
+            if _reported_short(indexed, len(chunks.chunks)):
+                incomplete_writes.append(f"chunks embedded {indexed}/{len(chunks.chunks)}")
 
             # Step 9b: only now record the content hash. Writing it in step 3
             # meant a failure in extraction or the graph write left a
@@ -527,6 +541,16 @@ class IngestionPipeline(LexicalGraphWriter):
                     "extraction_failed": graph_data.extraction_failed,
                 },
             }
+            # ``chunks_indexed`` counts the chunks written to the graph; this
+            # says how many of them this run embedded and stored, so a caller
+            # need not parse ``incomplete_writes``. A chunk left out had its
+            # embedding call or its vector write fail. An ingest rewriting a
+            # chunk in place keeps the vector an earlier ingest stored for it;
+            # ``GraphRAG.update()`` writes new chunks under its pending id and
+            # deletes the old ones, vectors included. Absent when the store
+            # reported no count (no embedder configured: nothing was attempted).
+            if isinstance(indexed, int) and not isinstance(indexed, bool):
+                result_metadata["chunks_embedded"] = indexed
             # The extractor reports per-chunk failures instead of raising, so
             # a partial extraction must withhold the hash the same way a
             # partial write does — otherwise the next ingest would skip a
@@ -555,7 +579,14 @@ class IngestionPipeline(LexicalGraphWriter):
             else:
                 await self._mark_content_hash(document.document_info.uid, content_hash)
 
-            total_rels = len(resolved.relationships) + mentions_written
+            # Count what the store reported writing, not what it was handed: a
+            # store that drops an edge returns a short count, and the run already
+            # records that shortfall in ``incomplete_writes``. A store that
+            # reports nothing (None, a mock) is taken at its word, as
+            # ``_reported_short`` does.
+            total_rels = (
+                rels_written if isinstance(rels_written, int) else len(resolved.relationships)
+            ) + mentions_written
             result = IngestionResult(
                 document_info=document.document_info,
                 nodes_created=len(resolved.nodes),

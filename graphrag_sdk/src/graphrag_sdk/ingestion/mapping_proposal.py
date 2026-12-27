@@ -33,7 +33,14 @@ from pydantic import BaseModel, Field
 
 from graphrag_sdk.core.models import Ontology
 from graphrag_sdk.core.providers.base import LLMInterface
-from graphrag_sdk.core.tables import RESERVED_PROPERTY_NAMES, Link, unclaimed_property_name
+from graphrag_sdk.core.tables import (
+    _INT64_MAX,
+    _INT64_MIN,
+    RESERVED_PROPERTY_NAMES,
+    Link,
+    _normalise_number,
+    unclaimed_property_name,
+)
 from graphrag_sdk.ingestion.loaders.record_loader import RecordBatch, cell_text
 from graphrag_sdk.ingestion.mapping import (
     Column,
@@ -72,9 +79,50 @@ class ColumnProfile:
         return self.total > 0 and self.filled == self.total and self.distinct == self.total
 
 
-# A leading zero followed by a digit: "02134", "00501". A number never keeps
-# one, so the value is a code, and reading it as a number would drop the zero.
-_ZERO_PADDED = re.compile(r"^\s*[-+]?0\d")
+# Text that parses as a number once its spaces are stripped, but is a code:
+# - a leading zero followed by a digit: "02134", "00501";
+# - an underscore, which Python allows between digits: "2024_01" is 202401;
+# - spaces between digits that do not group thousands: "+44 20 7946 0958".
+# A number never keeps any of them, so reading the value as one would lose them.
+_CODE = re.compile(r"^\s*[-+]?0\d|_|\d[ \u00a0]+\d")
+# "1 234 567", "1 234,5" and "1 234e3", as many European exports write a number.
+_SPACED_THOUSANDS = re.compile(
+    r"^\s*[-+]?(?!0)\d{1,3}([ \u00a0]\d{3})+([.,]\d+)?([eE][-+]?\d+)?\s*$"
+)
+# A code of digits alone. Since Python 3.11 "20240101_123456" also parses as a
+# date with a time, and a DATE would keep only its day. Matched on stripped text:
+# a trailing \s* would overlap with the spaces inside and backtrack quadratically.
+_DIGIT_CODE = re.compile(r"^[-+]?\d[\d_ \u00a0]*([.,]\d+)?$")
+
+
+def _is_code(value: str) -> bool:
+    """True when reading ``value`` as a number would lose part of it."""
+    return bool(_CODE.search(value)) and not _SPACED_THOUSANDS.match(value)
+
+
+# An integer spelling: digits with optional sign and grouping separators, matched
+# against stripped text (linear time: one character class). A decimal point or an
+# exponent spells a float, which is approximate by nature, so ``5.972e24`` stays
+# FLOAT; anything else is text, and profiling skips the parse instead of raising
+# on every text cell.
+_INTEGER_LOOKING = re.compile(r"[-+]?[\d,_ \u00a0]+")
+
+
+def _is_oversized_integer(value: object) -> bool:
+    """A value written as an integer that FalkorDB cannot store (outside int64).
+
+    Only integer spellings count: ``9223372036854775808`` and
+    ``18,446,744,073,709,551,616`` do, while ``1e19`` and ``5.972e24`` are
+    floats and do not.
+    """
+    text = str(value).strip()
+    if not _INTEGER_LOOKING.fullmatch(text) or not any(c.isdigit() for c in text):
+        return False
+    try:
+        number = int(_normalise_number(text, integral=True))
+    except ValueError:
+        return False
+    return not _INT64_MIN <= number <= _INT64_MAX
 
 
 def _types_holding(values: list[str]) -> frozenset[str]:
@@ -89,10 +137,18 @@ def _types_holding(values: list[str]) -> frozenset[str]:
     if not filled:
         return frozenset(holding)
     # Zip codes, phone numbers and padded account codes parse as numbers and
-    # lose their leading zeros on the way. That is a code, not a quantity.
-    padded = any(_ZERO_PADDED.match(str(value)) for value in filled)
+    # lose their leading zeros or spaces on the way. That is a code, not a quantity.
+    codes = [str(value) for value in filled if _is_code(str(value))]
+    lossy = {"INTEGER", "FLOAT"} if codes else set()
+    if any(_DIGIT_CODE.match(code.strip()) for code in codes):
+        lossy.add("DATE")
+    # An integer past the int64 range is not an INTEGER FalkorDB can store,
+    # and as a FLOAT it would round, so two distinct ids could load as one
+    # value. Such a column stays STRING, which keeps every digit.
+    if any(_is_oversized_integer(value) for value in filled):
+        lossy |= {"INTEGER", "FLOAT"}
     for candidate in _TYPE_ORDER:
-        if candidate == "STRING" or (padded and candidate in ("INTEGER", "FLOAT")):
+        if candidate == "STRING" or candidate in lossy:
             continue
         probe = Column("probe", candidate)
         try:

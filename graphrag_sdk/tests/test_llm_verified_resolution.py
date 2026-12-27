@@ -7,6 +7,7 @@ import math
 import re
 
 import pytest
+import tiktoken
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.models import (
@@ -23,6 +24,7 @@ from graphrag_sdk.ingestion.resolution_strategies.base import (
 from graphrag_sdk.ingestion.resolution_strategies.llm_verified_resolution import (
     _RULES,
     LLMVerifiedResolution,
+    _count_tokens,
     _is_acronym,
     _name_tokens,
     _pair_distance,
@@ -133,6 +135,11 @@ class TestLLMVerifiedResolutionInit:
     def test_equal_thresholds_raises(self):
         with pytest.raises(ValueError):
             LLMVerifiedResolution(hard_threshold=0.85, soft_threshold=0.85)
+
+    @pytest.mark.parametrize("bad", [0, -1, False])
+    def test_rejects_max_llm_concurrency_below_one(self, bad):
+        with pytest.raises(ValueError, match="max_llm_concurrency must be >= 1"):
+            LLMVerifiedResolution(max_llm_concurrency=bad)
 
     def test_valid_defaults_accepted(self):
         r = LLMVerifiedResolution()
@@ -747,6 +754,14 @@ class TestPacking:
         blocks = ["word " * 5000, "word " * 5000]
         windows = self._resolver(10)._pack(blocks)
         assert windows == [(0, 1), (1, 2)]
+
+    def test_special_token_text_is_counted_as_text(self):
+        """Pair blocks count literal tiktoken markers as ordinary text."""
+        block = "1. <|endoftext|> vs <|fim_prefix|> | rule: 3"
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert _count_tokens(block) == len(enc.encode_ordinary(block))
+        blocks = [block] * 3
+        assert self._resolver(20000)._pack(blocks) == [(0, 3)]
 
     def test_tiny_budget_gives_one_pair_per_call(self):
         """The documented way to trade cost for the highest-precision mode."""

@@ -188,6 +188,252 @@ class TestGroundAnswer:
         g = ground_answer("See [1].\n```\nx = y[9]", ledger(1))
         assert g.answer == "See [1].\n```\nx = y[9]" and g.invalid == []
 
+    def test_longer_fence_is_not_closed_by_a_shorter_run(self):
+        # The inner ``` lines belong to the four-backtick block, so the [1]
+        # between them is code, not a citation.
+        answer = "Example:\n````\n```\n[1]\n```\n````"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.reason == "no_citations"
+        assert g.cited == [] and g.invalid == [] and g.answer == answer
+
+    def test_longer_fence_keeps_an_out_of_range_marker_in_code(self):
+        answer = "Example:\n````\n```\nx = y[9]\n```\n````\nDone [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == [] and g.answer == answer
+
+    def test_longer_tilde_fence_is_not_closed_by_a_shorter_run(self):
+        answer = "Example:\n~~~~\n~~~\n[1]\n~~~\n~~~~"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_fence_closes_on_a_run_at_least_as_long(self):
+        # A closing run longer than the opening one still closes the block, so
+        # the marker after it is prose.
+        g = ground_answer("```\ncode [9]\n````\nthen [8] and [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == [8]
+        assert g.answer == "```\ncode [9]\n````\nthen and [1]."
+
+    def test_fence_closes_on_an_equal_run_and_the_marker_after_it_counts(self):
+        g = ground_answer("```\ncode [9]\n```\nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "```\ncode [9]\n```\nthen [1]."
+
+    def test_unclosed_longer_fence_runs_to_the_end(self):
+        g = ground_answer("````\n```\n[1]\n```", ledger(1))
+        assert not g.grounded and g.cited == []
+
+    def test_claims_inside_a_longer_fence_are_not_checked(self):
+        answer = "Total is 5 [1].\n````\n```\nGlobex owes 99 dollars.\n```\n````"
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.uncited == []
+
+    def test_a_run_inside_a_line_does_not_close_a_fence(self):
+        # Only a line holding just the run closes the block, so the [1] after
+        # "foo ````x" is still code.
+        answer = "````\n```\nfoo ````x\n[1]\n````"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_a_tilde_run_inside_a_line_does_not_close_a_fence(self):
+        answer = "~~~\nfoo ~~~x\n[1]\n~~~"
+        g = ground_answer(answer, ledger(1))
+        assert not g.grounded and g.cited == [] and g.answer == answer
+
+    def test_closing_fence_may_be_indented_and_followed_by_blanks(self):
+        g = ground_answer("```\ncode [9]\n  ```  \nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_closing_fence_with_crlf_line_ends(self):
+        g = ground_answer("```\r\ncode [9]\r\n```\r\nthen [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "Use ````x```\nReal [1].",
+            "Text ~~~text~~~ [1].",
+        ],
+    )
+    def test_mid_line_fence_runs_do_not_hide_citations(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_fenced_code_in_a_blockquote_closes_before_following_citation(self, fence):
+        answer = f"> {fence}\n> code [9]\n> {fence}\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_blockquote_closing_fence_may_omit_the_space_after_the_marker(self, fence):
+        answer = f"> {fence}\n> code [9]\n>{fence}\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_unclosed_fence_in_a_blockquote_ends_with_the_blockquote(self, fence):
+        answer = f"> {fence}\n> code [9]\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_fenced_code_in_a_list_item_hides_its_markers(self, fence):
+        answer = f"- {fence}\n  code [1]\n  {fence}\nReal [2]."
+        g = ground_answer(answer, ledger(2))
+        assert g.grounded and g.cited == [2] and g.invalid == []
+
+    def test_unclosed_fence_in_a_list_item_ends_with_the_item(self):
+        # " [1]" is indented less than the item's content, so it is prose.
+        g = ground_answer("- ~~~\n [1]\n ~~~", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    @pytest.mark.parametrize("indent", ["   ", "    ", "      "])
+    def test_fence_on_a_line_after_a_list_marker_hides_its_markers(self, indent):
+        answer = f"1. Step\n{indent}```\n{indent}code [9]\n{indent}```\n2. Next [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "1. Top\n   - sub\n\n    ```\n    code [9]\n    ```\n\nReal [1].",
+            "1. Install\nthen run:\n    ```\n    code [9]\n    ```\n\nReal [1].",
+        ],
+    )
+    def test_fence_in_an_outer_or_continued_list_item_hides_its_markers(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            "1. ```sh\n   install\n   ```\n\n    ```sh\n    code [9]\n    ```\n\nReal [1].",
+            "- Setup\n# Example\n  ~~~\ncode [9]\n  ~~~\n\nReal [1].",
+        ],
+    )
+    def test_list_context_follows_items_opened_by_a_fence_and_ends_at_a_heading(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_indented_fence_in_a_list_item_ends_with_the_item(self):
+        g = ground_answer("- Setup\n\t~~~\n\tcode [9]\n\nReal [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_before_a_list_fence_does_not_raise_the_item_indent(self):
+        # The item's content starts at column 2; the rest of the tab indents
+        # the fence, so a body indented two columns is still in the fence.
+        g = ground_answer("- Setup\n\t~~~\n  code [9]\n  ~~~\nReal [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_only_line_is_blank(self):
+        # The blank line ends the list item, so "    ~~~" continues the
+        # paragraph "Text" rather than opening a fence in the item.
+        g = ground_answer("- item\n\t\t\nText\n    ~~~\n  Real [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_fence_in_a_list_item_inside_a_blockquote_hides_its_markers(self):
+        answer = "> - item\n>     `````\n>   code [9]\n>   `````\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    @pytest.mark.parametrize("rule", ["- - -", "* * *"])
+    def test_thematic_break_is_not_a_list_item(self, rule):
+        answer = f"{rule}\n  ~~~\ncode [9]\n  ~~~\n\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "code [9]" in g.answer
+
+    def test_tab_indented_fence_right_after_a_paragraph_hides_its_markers(self):
+        answer = "Example:\n\t```python\n\tx = a[9]\n\t```\nReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == answer
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            # The item's indent counts from after the ">", wherever it sits.
+            "Intro.\n > 1. ```python\n>    x = a[9]\n>    ```\n\nReal [1].",
+            # A tab-indented fence also interrupts a paragraph in a list item.
+            "100. Example:\n\t```python\n\tx = a[9]\n\t```\n\nReal [1].",
+            # Only a list starting at 1 interrupts a paragraph, so the fence
+            # is at the top level.
+            "Notes\n2. Run the command:\n   ```python\nx = a[9]\n   ```\nReal [1].",
+        ],
+    )
+    def test_fence_after_list_and_quote_markers_hides_its_markers(self, answer):
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert "a[9]" in g.answer
+
+    def test_blank_quoted_lines_after_deep_nesting_are_scanned_in_linear_time(self):
+        answer = "> " + "- " * 12_500 + "x\n" + ">\n" * 12_499 + "[1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert g.grounded and g.cited == [1]
+
+    def test_deeply_nested_blockquote_markers_are_scanned_in_linear_time(self):
+        answer = "> " * 20_000 + "text [1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert g.grounded and g.cited == [1]
+
+    @pytest.mark.parametrize("fence", ["```", "~~~"])
+    def test_closing_fence_with_cr_only_line_ends(self, fence):
+        answer = f"{fence}\rcode [9]\r{fence}{fence[0]}\rReal [1]."
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_closing_fence_with_text_after_it_does_not_close(self):
+        g = ground_answer("```\ncode [9]\n``` then [1].", ledger(1))
+        assert not g.grounded and g.cited == []
+
+    def test_triple_backticks_on_one_line_are_an_inline_span(self):
+        # No fence opens, so the span is code and the marker after it counts.
+        g = ground_answer("Use ```x[9]``` here [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "Use ```x[9]``` here [1]."
+
+    def test_inline_span_closes_on_a_run_of_its_own_length(self):
+        # The single backticks inside the triple-backtick span are content, so
+        # the [1] between them is code; the one after the span counts.
+        g = ground_answer("Use ```x` [1] `y``` here [2].", ledger(2))
+        assert g.cited == [2] and g.invalid == []
+        assert g.answer == "Use ```x` [1] `y``` here [2]."
+
+    def test_four_backtick_inline_span_hides_its_own_marker_only(self):
+        g = ground_answer("Use ````x[9]```` here [1].", ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+        assert g.answer == "Use ````x[9]```` here [1]."
+
+    def test_inline_span_with_no_matching_run_is_not_code(self):
+        # `` opens, but only a single ` follows: nothing closes it.
+        g = ground_answer("Use ``x` [1] here.", ledger(1))
+        assert g.grounded and g.cited == [1]
+
+    def test_unmatched_backtick_runs_do_not_hide_following_citation(self):
+        answer = "`" * 4 + "x" + "`" * 3 + "\n[1]"
+        g = ground_answer(answer, ledger(1))
+        assert g.grounded and g.cited == [1] and g.invalid == []
+
+    def test_long_backtick_runs_are_matched_in_linear_time(self):
+        # A valid, unclosed fence with a shorter candidate closer once cost
+        # O(N^2) and held the event loop; the bound is far above linear time.
+        n = 100_000
+        answer = "`" * n + " x\n" + "`" * (n - 1) + "\n[1]"
+        start = time.perf_counter()
+        g = ground_answer(answer, ledger(1))
+        assert time.perf_counter() - start < 2.0
+        assert not g.grounded and g.cited == []
+
     def test_cleanup_keeps_formatting_where_nothing_was_removed(self):
         answer = "Steps:\n- top [1]\n    - nested  item\n```\n    code\n```"
         assert ground_answer(answer, ledger(1)).answer == answer
@@ -231,6 +477,13 @@ class TestClaimChecks:
     def test_supported_answer_has_no_warnings(self):
         g = ground_answer("The penalty is 2% per week, capped at 20% [1].", contract())
         assert g.grounded and g.uncited == [] and g.unsupported == []
+
+    def test_a_thousands_group_with_a_unit_glued_on_is_the_same_figure(self):
+        """``10,000km`` in the evidence supports ``10,000km`` in the answer (#472 item 2)."""
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content="The wall is 10,000km long.")
+        g = ground_answer("The wall is 10,000km long [1].", led)
+        assert g.unsupported == []
 
     def test_figure_missing_from_the_cited_evidence(self):
         g = ground_answer("The penalty is 2% per week, capped at 25% [1].", contract())
@@ -310,6 +563,121 @@ class TestClaimChecks:
     def test_a_figure_inside_a_longer_number_does_not_count(self):
         g = ground_answer("Version 2.8 is mentioned in it [1].", contract())
         assert [u.missing for u in g.unsupported] == [["2.8"]]
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim", "missing"),
+        [
+            ("a balance of 5 dollars", "-5 dollars", ["-5"]),
+            ("a balance of -5 dollars", "5 dollars", ["5"]),
+            ("a balance of 8 dollars", "-5 dollars", ["-5"]),
+            ("a balance of −1,200.00 dollars", "1200 dollars", ["1200"]),
+            ("a balance of −1,200.00 dollars", "-1200 dollars", []),
+            ("a balance of -$5", "$5", ["5"]),
+            ("a balance of -$5", "$-5", []),
+            ("a balance of minus 5 dollars", "-5 dollars", []),
+            ("a balance of -5 dollars", "negative 5 dollars", []),
+            ('{"balance":-5}', "-5 dollars", []),
+            ("a balance of 5 dollars, after -5 in May", "5 dollars", []),
+            ("a balance of –5 dollars", "-5 dollars", []),
+            ("a balance of –5 dollars", "5 dollars", ["5"]),
+            ("a balance of ‒$5", "-$5", []),
+            ("a balance of －5 dollars", "–5 dollars", []),
+            ("a balance of 8 dollars", "minus 5 dollars", ["5"]),
+        ],
+    )
+    def test_a_figure_needs_the_same_sign(self, evidence, claim, missing):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"Globex had {evidence}.")
+        g = ground_answer(f"Globex had a balance of {claim} [1].", led)
+        assert [u.missing for u in g.unsupported] == ([missing] if missing else [])
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim"),
+        [
+            ("3-5 weeks", "5 weeks"),
+            ("3 to 5 weeks", "3-5 weeks"),
+            ("5%-10% of it", "10% of it"),
+            ("5%-10% of it", "5% -10% of it"),
+            ("$5-$10 a unit", "$10 a unit"),
+            ("10 -20 units", "20 units"),
+            ("ticket INC-0314", "ticket 0314"),
+            ("the years 2020-2024", "the year 2024"),
+            ("3–5 weeks", "5 weeks"),
+            ("5%–10% of it", "10% of it"),
+            ("5'-10' poles", "10' poles"),
+            ("5℃-10℃ rooms", "10℃ rooms"),
+            ("5~-10 staff", "10 staff"),
+            ("5\t-7 staff", "7 staff"),
+            ("5%  -10% of it", "10% of it"),
+        ],
+    )
+    def test_a_hyphen_is_not_a_minus_sign(self, evidence, claim):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"Globex needs {evidence}.")
+        assert ground_answer(f"Globex needs {claim} [1].", led).unsupported == []
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim"),
+        [
+            # A column of figures, or a range: the text does not say which.
+            ("Net change 120 -5", "The net change was -5"),
+            ("Net change 120 -5", "The net change was 5"),
+            ("Margins 12% -3% 7%", "The margin was -3%"),
+            ("Net change 120 –5", "The net change was -5"),
+            # The word may describe the results, or mean a subtraction.
+            ("After the negative 2023 results, staff left.", "The 2023 results were weak"),
+            ("The 2023 results were weak.", "Staff left after the negative 2023 results"),
+            ("It rose 5 points, minus 3 points from fees.", "Fees took 3 points"),
+            ("The tolerance is +/-5%.", "The tolerance is ±5%"),
+            ("The tolerance is +/-5%.", "The tolerance is 5%"),
+            ("The tolerance is +-5%.", "The tolerance is 5%"),
+            ("The tolerance is ±5%.", "The tolerance is +/-5%"),
+            ("The offer ran from day 10 -2024-01-02.", "The offer ran until 2024-01-02"),
+            # A name, a spaced dash, an em dash or accounting parentheses.
+            ("The Minus 5 released an album.", "The Minus 5 released an album"),
+            ("The balance was -5.", "The balance was - 5"),
+            ("The balance was —5.", "The balance was -5"),
+            ("The balance was (5).", "The balance was -5"),
+            ("The balance was (5).", "The balance was 5"),
+        ],
+    )
+    def test_a_sign_that_can_be_read_two_ways_matches_either(self, evidence, claim):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=evidence)
+        assert ground_answer(f"{claim} [1].", led).unsupported == []
+
+    @pytest.mark.parametrize(
+        ("evidence", "claim", "missing"),
+        [
+            ("2024-01-02", "2024-02-01", ["2024-02-01"]),
+            ("2024-01-31", "2024-31-01", ["2024-31-01"]),
+            ("2024-01-02 and 2023-02-01", "2024-02-01", ["2024-02-01"]),
+            ("2024-01-02", "2024-01-02", []),
+            ("2024-01-02T10:00:00Z", "2024-01-02", []),
+            ("2024/01/02", "2024-01-02", []),
+            ("2024-1-2", "2024-01-02", []),
+            ("2024-01-02", "2024.01.02", []),
+            ("2024-01-02", "2024.02.01", ["2024.02.01"]),
+            ("build 2024.1.2.3", "build 2024.1.2.3", []),
+            ("build 1.2024.1.2", "build 1.2024.1.2", []),
+            ("build 2024.1.2.3", "2024-01-02", ["2024-01-02"]),
+            ("v1.2024-01-02", "v1.2024-02-01", ["2024-02-01"]),
+            ("v1.2024/01/02", "v1.2024/02/01", ["2024/02/01"]),
+            ("v1.2024-01-02", "v1.2024-01-02", []),
+            ("v1.2024-01-02", "2024-01-02", []),
+            ("v1.2020-01-02", "v1.2020-01-02", []),
+            ("v2.2024-01-02", "v1.2024-01-02", ["1"]),
+            ("build 1.2024.1.2", "2024-01-02", ["2024-01-02"]),
+            ("02.01.2024", "2024-01-02", []),
+            ("01/02/2024", "2024-01-02", []),
+            ("2024-01-02", "2024", []),
+        ],
+    )
+    def test_a_date_keeps_the_order_of_its_parts(self, evidence, claim, missing):
+        led = EvidenceLedger()
+        led.add(tool="retrieve", kind="passage", content=f"The contract starts on {evidence}.")
+        g = ground_answer(f"The contract starts on {claim} [1].", led)
+        assert [u.missing for u in g.unsupported] == ([missing] if missing else [])
 
     def test_claim_without_its_own_citation_is_listed(self):
         answer = "Sofia Marquez signed HG-2025-118 [2]. Riverside lost power for 4 hours."

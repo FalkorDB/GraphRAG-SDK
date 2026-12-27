@@ -15,7 +15,11 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import (
+    EmbeddingError,
+    EmbeddingTimeoutError,
+    LLMTimeoutError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -297,6 +301,10 @@ def _provider_connection_errors() -> tuple[type[BaseException], ...]:
     return tuple(found)
 
 
+class EmbeddingResponseError(EmbeddingError):
+    """A provider returned a malformed embedding batch (worth retrying via split)."""
+
+
 #: Statuses that fail the same way on every retry.
 _NON_TRANSIENT_STATUSES = frozenset({401, 403})
 #: Words that make "401 ... tokens" a credential failure rather than a count.
@@ -338,6 +346,8 @@ def is_transient_embedding_error(exc: Exception) -> bool:
     happens to carry a status number or the word "forbidden" is not
     mistaken for one of these.
     """
+    if isinstance(exc, EmbeddingResponseError):
+        return True
     status = _status_code(exc)
     if status in _NON_TRANSIENT_STATUSES:
         return False
@@ -351,6 +361,33 @@ def is_transient_embedding_error(exc: Exception) -> bool:
     ):
         return False
     return not any(marker in msg for marker in _NON_TRANSIENT_MARKERS)
+
+
+def vectors_in_input_order(
+    indexed: list[tuple[int, list[float]]],
+    expected: int,
+) -> list[list[float]]:
+    """Order ``(index, vector)`` pairs, requiring exactly one per input.
+
+    Callers pair vectors with texts by position, so a missing or repeated
+    index would attach a vector to the wrong text. Indices must follow the
+    OpenAI contract (0-based), so 1-based ones are rejected even if the list
+    looks complete. A null index or a null vector is rejected the same way.
+
+    Raises:
+        EmbeddingResponseError: if the indices are not ``0 .. expected - 1``
+            or a vector is ``None``.
+    """
+    # No counts in these messages: is_transient_embedding_error() reads
+    # "401"/"403" in the message as an auth failure.
+    if any(not isinstance(index, int) or isinstance(index, bool) for index, _ in indexed):
+        raise EmbeddingResponseError("Embedding response has an item without an integer index")
+    ordered = sorted(indexed, key=lambda pair: pair[0])
+    if [index for index, _ in ordered] != list(range(expected)):
+        raise EmbeddingResponseError("Embedding response does not have one vector per input text")
+    if any(vector is None for _, vector in ordered):
+        raise EmbeddingResponseError("Embedding response has an item without a vector")
+    return [vector for _, vector in ordered]
 
 
 def binary_split_retry_sync(
