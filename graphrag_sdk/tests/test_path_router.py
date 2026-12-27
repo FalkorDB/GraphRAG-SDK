@@ -107,15 +107,23 @@ class TestHeuristicPathRouter:
         plan = await HeuristicPathRouter().plan("Tell me about Alice")
         assert {"entity_cypher", "entity_fulltext"} <= plan
 
-    async def test_accented_name_adds_entity_paths(self):
-        """An accented name routes like its ASCII spelling: the heuristic
-        folds accents before matching the name pattern."""
-        plan = await HeuristicPathRouter().plan("Tell me about José")
+    @pytest.mark.parametrize(
+        "name", ["José", "Łódź", "Øresund", "Straße", "Đorđe", "Ærø", "Москва", "Αθήνα"]
+    )
+    async def test_non_ascii_name_adds_entity_paths(self, name):
+        """A name is recognized by Unicode case, so letters outside ASCII
+        (with or without a decomposition) route like an ASCII name."""
+        plan = await HeuristicPathRouter().plan(f"Tell me about {name}")
         assert {"entity_cypher", "entity_fulltext"} <= plan
 
-    async def test_accented_first_word_is_treated_as_a_name(self):
-        plan = await HeuristicPathRouter().plan("José wrote the foreword")
+    @pytest.mark.parametrize("first", ["José", "Łódź"])
+    async def test_non_ascii_first_word_is_treated_as_a_name(self, first):
+        plan = await HeuristicPathRouter().plan(f"{first} wrote the foreword")
         assert {"entity_cypher", "entity_fulltext"} <= plan
+
+    async def test_accented_question_word_is_not_a_name(self):
+        plan = await HeuristicPathRouter().plan("Où est la gare?")
+        assert not {"entity_cypher", "entity_fulltext"} & plan
 
 
 # -- MultiPath gating --
