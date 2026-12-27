@@ -110,20 +110,23 @@ class SamplingParams:
         instance defaults *temperature* and *max_tokens*: a caller's
         ``max_tokens`` (renamed when the model wants ``max_completion_tokens``)
         replaces the default, ``max_tokens=None`` from the caller means no
-        cap, and the default never overwrites a caller's
-        ``max_completion_tokens``. A dropped temperature is dropped whoever
-        set it.
+        cap, and a caller's ``max_completion_tokens`` is never sent beside the
+        default. A dropped temperature is dropped whoever set it.
         """
         if self.omits_temperature(_effort_of(kw)):
             kw.pop("temperature", None)
         else:
             kw.setdefault("temperature", temperature)
         key = "max_completion_tokens" if self.use_max_completion_tokens else "max_tokens"
+        other = "max_tokens" if key == "max_completion_tokens" else "max_completion_tokens"
         if "max_tokens" in kw:
             cap = kw.pop("max_tokens")
             if cap is not None:
                 kw[key] = cap
-        elif max_tokens is not None:
+        elif max_tokens is not None and other not in kw:
+            # The caller capped the request in the other spelling: a default
+            # in this one would go out beside it, and two caps leave the
+            # provider to pick one.
             kw.setdefault(key, max_tokens)
 
     def adapt(self, exc: BaseException, sent: dict[str, Any]) -> bool:

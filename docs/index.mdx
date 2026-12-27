@@ -25,9 +25,11 @@ GraphRAG SDK builds knowledge graphs from documents and tables and answers quest
 ## Quick Start
 
 GraphRAG SDK needs FalkorDB 4.20 or later (6.0.x is supported too).
+If pip builds `hnswlib` from source, you also need a C++11 or newer compiler
+in the [Python build environment](/getting-started).
 
 ```bash
-pip install graphrag-sdk[litellm,pdf]
+pip install "graphrag-sdk[litellm,pdf]"
 docker run -d -p 6379:6379 -p 3000:3000 --name falkordb falkordb/falkordb:v4.22.2
 export OPENAI_API_KEY="sk-..."
 ```
