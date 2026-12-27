@@ -494,6 +494,31 @@ class TestReadTools:
             "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2023]"
         ]
 
+    async def test_an_unparsable_fact_line_is_shown_once(self, toolkit, rag, monkeypatch):
+        # A type holding "]" leaves the line without a key; identical lines
+        # still collapse, a different one stays.
+        rag.retrieve_result = RetrieverResult(
+            items=[],
+            metadata={
+                "provenance": {
+                    "entities": [{"id": "a", "name": "Alice"}],
+                    "facts": [
+                        "Alice —[WORKS]AT]→ Acme: Engineer",
+                        "Alice —[WORKS]AT]→ Acme: Engineer",
+                        "Alice —[WORKS]AT]→ Acme: CEO",
+                    ],
+                }
+            },
+        )
+        monkeypatch.setattr(ops, "enrich_entities", lambda *a, **k: _const({}))
+        monkeypatch.setattr(ops, "expand_triples", lambda *a, **k: _const([]))
+        monkeypatch.setattr(ops, "chunk_documents", lambda *a, **k: _const({}))
+        result = await toolkit.retrieve("Where does Alice work?")
+        assert [f.text for f in result.facts] == [
+            "Alice —[WORKS]AT]→ Acme: Engineer",
+            "Alice —[WORKS]AT]→ Acme: CEO",
+        ]
+
     def test_a_long_fact_key_takes_linear_time(self):
         import time
 

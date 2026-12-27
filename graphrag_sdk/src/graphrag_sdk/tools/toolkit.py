@@ -975,12 +975,17 @@ class GraphRAGToolkit:
             )
 
         facts = []
+        # A line with no parsable triple (e.g. a type holding "]") has no key;
+        # the same line twice is still shown once.
+        shown_lines: set[str] = set()
         for raw in (prov.get("facts") or [])[: 2 * inp.top_k]:
             text, key = _short_fact(str(raw))
-            if not text or (key and key in shown):
+            if not text or (key and key in shown) or (not key and text in shown_lines):
                 continue
             if key:
                 shown.add(key)
+            else:
+                shown_lines.add(text)
             facts.append(Fact(n=self._evidence("retrieve", "fact", text), text=text))
 
         chunks: list[ChunkRef] = []
