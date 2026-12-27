@@ -709,6 +709,18 @@ class TestGraphStoreUpsertRelationships:
         # Unknown rel type defaults to __Entity__ labels
         assert "`__Entity__`" in cypher
 
+    async def test_no_reply_counts_as_written(self, graph_store, mock_connection, caplog):
+        """A connection that returns ``None`` does not count; trust the write."""
+        mock_connection.query = AsyncMock(return_value=None)
+        rels = [
+            GraphRelationship(start_node_id="a", end_node_id="b", type="RELATES"),
+            GraphRelationship(start_node_id="a", end_node_id="b", type="KNOWS"),
+        ]
+        with caplog.at_level("WARNING"):
+            assert await graph_store.upsert_relationships(rels) == 2
+        assert not caplog.records
+        assert len(upsert_calls(mock_connection)) == 2
+
     async def test_upsert_sanitizes_control_chars_in_batch_params(
         self, graph_store, mock_connection
     ):

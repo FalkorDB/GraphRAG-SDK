@@ -136,8 +136,9 @@ def _held(var: str) -> str:
 def _reported_count(result: Any, attempted: int) -> int:
     """The number a write query's ``RETURN`` reports, at most ``attempted``.
     An aggregate always returns a row, so a reply without a number is from a
-    store that does not count, and is read as everything written."""
-    rows = result.result_set
+    store that does not count, and is read as everything written. So is no
+    reply at all (``None``), which a custom connection may return."""
+    rows = getattr(result, "result_set", None)
     value = rows[0][0] if isinstance(rows, list) and rows else None
     if isinstance(value, bool) or not isinstance(value, int | float):
         return attempted
@@ -1215,7 +1216,10 @@ class GraphStore:
 
         Returns:
             Number of relationships upserted. One whose start or end node is
-            not in the graph is not written and not counted.
+            not in the graph is not written and not counted. A relationship-table
+            ingest that sees such a shortfall records it in ``incomplete_writes``
+            and skips :meth:`finalize_relationship_snapshot`, so no stale edges
+            are deleted on that run.
         """
         if not relationships:
             return 0
@@ -1409,13 +1413,9 @@ class GraphStore:
                     count += written
                     if written < attempted:
                         logger.warning(
-                            "%d of %d [%s] relationship(s) not written: no start or end node "
-                            "(%s→%s) with the given id",
-                            attempted - written,
-                            attempted,
-                            safe_rel_type,
-                            safe_src,
-                            safe_tgt,
+                            f"{attempted - written} of {attempted} [{safe_rel_type}] "
+                            f"relationship(s) not written: no start or end node "
+                            f"({safe_src}→{safe_tgt}) with the given id"
                         )
                 except Exception as exc:
                     logger.warning(
