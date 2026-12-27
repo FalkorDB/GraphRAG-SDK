@@ -26,10 +26,11 @@ from graphrag_sdk.tools.models import ToolResult, _render, _snippet
 DEFAULT_WORKER_URL = "http://127.0.0.1:37777"
 USER_AGENT = "claude-mem-graphrag-sdk/0.1.0"
 DEFAULT_TIMEOUT_SECONDS = 5.0
-DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ALLOWED_RESPONSE_BYTES = 4 * 1024 * 1024
 REDACTED_MARKER = "[REDACTED]"
 REDACTED_PRIVATE_KEY_MARKER = "[REDACTED_PRIVATE_KEY]"
+_UNSET: Any = object()
 
 CLAUDE_MEM_LOCAL_STDIO_MCP: dict[str, Any] = {
     "command": "npx",
@@ -636,6 +637,34 @@ class ClaudeMemHealth(ToolResult):
         return [line]
 
 
+def _bounded_semantic_sections(
+    preamble: list[str],
+    sections: list[tuple[str, list[str]]],
+    *,
+    max_chars: int,
+) -> list[tuple[str, list[str]]]:
+    """Truncate a large Semantic Context item to fit the remaining ``max_chars`` budget."""
+    if max_chars < 1:
+        return sections
+    semantic_idx = next(
+        (i for i, (header, items) in enumerate(sections) if header == "Semantic Context" and items),
+        None,
+    )
+    if semantic_idx is None:
+        return sections
+    other_sections = [s for i, s in enumerate(sections) if i != semantic_idx]
+    prefix = _render(preamble, other_sections, max_chars=max_chars)
+    header_line = "Semantic Context (1):"
+    available = max_chars - len(prefix) - (1 if prefix else 0) - len(header_line) - 1
+    ctx_items = sections[semantic_idx][1]
+    if available < 16 or len(ctx_items) != 1 or len(ctx_items[0]) <= available:
+        return sections
+    excerpt = _snippet(ctx_items[0], available)
+    updated = list(sections)
+    updated[semantic_idx] = ("Semantic Context", [excerpt])
+    return updated
+
+
 class ClaudeMemSearchResult(ToolResult):
     """Result of ``GET /api/search?format=json`` or ``POST /api/context/semantic``."""
 
@@ -672,6 +701,11 @@ class ClaudeMemSearchResult(ToolResult):
         if self.context.strip():
             return [("Semantic Context", [self.context.strip()])]
         return []
+
+    def to_llm_text(self, *, max_chars: int = 8000) -> str:
+        preamble = self._preamble()
+        sections = _bounded_semantic_sections(preamble, self._sections(), max_chars=max_chars)
+        return _render(preamble, sections, max_chars=max_chars, weights=self._weights())
 
 
 class ClaudeMemTimelineResult(ToolResult):
@@ -770,6 +804,11 @@ class ClaudeMemRecallResult(ToolResult):
         if self.semantic_context.strip():
             sections.append(("Semantic Context", [self.semantic_context.strip()]))
         return sections
+
+    def to_llm_text(self, *, max_chars: int = 8000) -> str:
+        preamble = self._preamble()
+        sections = _bounded_semantic_sections(preamble, self._sections(), max_chars=max_chars)
+        return _render(preamble, sections, max_chars=max_chars, weights=self._weights())
 
 
 def _normalize_record_kind(item: Mapping[str, Any], default_kind: str) -> str:
@@ -911,7 +950,7 @@ class ClaudeMemClient:
         *,
         include_auth: bool,
         has_body: bool,
-        token: str | None = None,
+        token: Any = _UNSET,
     ) -> dict[str, str]:
         headers: dict[str, str] = {
             "User-Agent": USER_AGENT,
@@ -919,9 +958,9 @@ class ClaudeMemClient:
         }
         if has_body:
             headers["Content-Type"] = "application/json; charset=utf-8"
-        effective_token = self.config.token if token is None else token
+        effective_token = self.config.token if token is _UNSET else token
         if include_auth and effective_token:
-            clean_token = _reject_control_chars(effective_token, "token")
+            clean_token = _reject_control_chars(str(effective_token), "token")
             headers["X-Claude-Mem-Token"] = clean_token
             headers["Authorization"] = f"Bearer {clean_token}"
         return headers
@@ -1118,7 +1157,7 @@ class ClaudeMemClient:
         """
         resolved_project = self._require_project(project)
         stripped = query.strip()
-        if len(stripped) < 3:
+        if len(stripped) < 20:
             if fallback_to_search and stripped:
                 return self.search_sync(
                     stripped,
@@ -1317,7 +1356,7 @@ class ClaudeMemClient:
     ) -> ClaudeMemRecallResult:
         """Execute 3-step progressive disclosure: search -> timeline -> batch observations."""
         resolved_project = self._require_project(project)
-        if use_semantic and len(query.strip()) >= 3:
+        if use_semantic and len(query.strip()) >= 20:
             search_res = self.semantic_context_sync(
                 query,
                 project=resolved_project,
@@ -1347,9 +1386,15 @@ class ClaudeMemClient:
         non_obs_search_items = [
             item for item in search_res.items if item.record_kind != "observation"
         ]
-        candidate_ids: list[str] = [item.id for item in obs_search_items if item.id]
+        candidate_ids: list[str] = []
+        candidate_seen: set[str] = set()
+        for item in obs_search_items:
+            if item.id and item.id not in candidate_seen:
+                candidate_seen.add(item.id)
+                candidate_ids.append(item.id)
         for sem_id in search_res.observation_ids:
-            if sem_id and sem_id not in candidate_ids:
+            if sem_id and sem_id not in candidate_seen:
+                candidate_seen.add(sem_id)
                 candidate_ids.append(sem_id)
 
         errors: list[str] = []
@@ -1665,11 +1710,7 @@ class ClaudeMemMemory:
             not res.observations and not res.semantic_context.strip()
         ):
             return ""
-        return _render(
-            res._preamble(),
-            res._sections(),
-            max_chars=max_chars,
-        )
+        return res.to_llm_text(max_chars=max_chars)
 
     async def recall_context(
         self,

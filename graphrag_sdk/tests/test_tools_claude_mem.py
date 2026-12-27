@@ -275,6 +275,18 @@ def test_private_tag_redaction_nested_stray_unclosed_and_linear_time() -> None:
     with pytest.raises(ClaudeMemError, match="https://"):
         ClaudeMemClient(mutated_cfg).search_sync("anything")
 
+    # Explicit None snapshot in _build_headers MUST NOT fall back to a later mutated cfg.token
+    snap_cfg = ClaudeMemConfig(
+        worker_url="http://worker.example:37777",
+        allow_remote=True,
+        project="p",
+    )
+    snap_client = ClaudeMemClient(snap_cfg)
+    snap_cfg.token = "raced-secret"
+    snap_headers = snap_client._build_headers(include_auth=True, has_body=False, token=None)
+    assert "X-Claude-Mem-Token" not in snap_headers
+    assert "Authorization" not in snap_headers
+
 
 def test_secret_and_recursive_payload_redaction() -> None:
     sample = (
@@ -497,17 +509,18 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
         assert s_req["headers"]["x-claude-mem-token"] == "secret-worker-token"
         assert s_req["headers"]["authorization"] == "Bearer secret-worker-token"
 
-        # 3. /api/context/semantic gated by len(query.strip()) >= 3
-        short_res = await client.semantic_context("ab")
-        assert short_res.used_semantic is False
-        assert state.requests[-1]["path"] == "/api/search"
+        # 3. /api/context/semantic gated by len(query.strip()) >= 20
+        for short_query in ("ab", "ontology rule"):
+            short_res = await client.semantic_context(short_query)
+            assert short_res.used_semantic is False
+            assert state.requests[-1]["path"] == "/api/search"
 
         blank_res = await client.semantic_context("  ")
         assert blank_res.ok is True
         assert blank_res.items == []
         assert state.requests[-1]["path"] == "/api/search"  # no new request sent
 
-        sem_res = await client.semantic_context("ontology rule")
+        sem_res = await client.semantic_context("graphrag ontology rule query")
         assert sem_res.ok is True
         assert sem_res.used_semantic is True
         assert [o.id for o in sem_res.items] == ["20"]
@@ -544,6 +557,19 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
             "read-only traversals", use_semantic=True, max_chars=500
         )
         assert "RO_QUERY" in sem_plain
+
+        # 3c. Long (9000-char) semantic context truncates to budget rather than being omitted
+        long_ctx = "EXCERPT_START " + ("x" * 9000)
+        state.routes["/api/context/semantic"] = (200, {"context": long_ctx, "count": 1})
+        sem_long = await client.semantic_context("graphrag long context query")
+        rendered_search = sem_long.to_llm_text(max_chars=500)
+        assert len(rendered_search) <= 500
+        assert "EXCERPT_START" in rendered_search
+        rendered_recall = await ClaudeMemMemory(client).recall_context(
+            "graphrag long context query", use_semantic=True, max_chars=4000
+        )
+        assert len(rendered_recall) <= 4000
+        assert "EXCERPT_START" in rendered_recall
         state.routes["/api/context/semantic"] = _strict_semantic
 
         # 4. /api/timeline enforces anchor XOR query & filters User Prompt #n
@@ -716,7 +742,7 @@ async def test_redirect_proxy_incomplete_read_oversized_and_offline_degradation(
         assert s.offline is True
         assert s.items == []
 
-        sem = await client.semantic_context("long query")
+        sem = await client.semantic_context("long semantic query string")
         assert sem.ok is False
         assert "exceeded" in (sem.error or "")
 
