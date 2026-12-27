@@ -295,15 +295,18 @@ def _abbreviates(short: list[str], full: list[str]) -> bool:
     """``short`` is ``full`` with its first given name cut to an initial.
 
     Letters only: "1" is a prefix of "10", which made "1 November 1950" look
-    like "10 September 1950" with an initialled day. And a short form drops given
-    names or cuts them to initials; it does not gain words, so "C. K.
-    Schoonmaker Stone House" is no short form of "Custom House".
+    like "10 September 1950" with an initialled day. A short form drops given
+    names or cuts them to initials, and may add one middle name the full form
+    leaves out ("F. Scott Fitzgerald" / "Francis Fitzgerald"); more than one
+    added word is not a short form, so "C. K. Schoonmaker Stone House" is no
+    short form of "Custom House".
     """
     initial, given = short[0], full[0]
     if not (_is_initial(initial) and given.isalpha() and given.startswith(initial)):
         return False
     kept = set(full[1:-1])
-    return all(_is_initial(token) or token in kept for token in short[1:-1])
+    added = [t for t in short[1:-1] if not _is_initial(t) and t not in kept]
+    return len(added) <= 1
 
 
 def _initialled(a: list[str], b: list[str]) -> bool:

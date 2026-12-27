@@ -54,6 +54,9 @@ class TestTheRules:
             ("J. R. R. Tolkien", "John Ronald Reuel Tolkien"),
             ("M. J. Ellison", "Maya Ellison"),
             ("M. Jane Ellison", "Maya Jane Ellison"),
+            # One middle name the full form leaves out is still a short form.
+            ("M. Jane Ellison", "Maya Ellison"),
+            ("F. Scott Fitzgerald", "Francis Fitzgerald"),
             ("Northwind Energy", "Northwind Energy AS"),
             ("Kestrel Grid", "Kestrel Grid Ltd."),
             ("Globex Ltd", "Globex Limited"),
@@ -84,7 +87,7 @@ class TestTheRules:
             ("11 January 2013", "1 January 2013"),
             ("10 September 1950", "1 November 1950"),
             # A short form drops given names or cuts them to initials; it does
-            # not gain words the long form lacks.
+            # not gain more than one word the long form lacks.
             ("C. K. Schoonmaker Stone House", "Custom House"),
         ],
     )
