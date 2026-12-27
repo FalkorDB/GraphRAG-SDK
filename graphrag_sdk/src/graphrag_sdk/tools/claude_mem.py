@@ -35,6 +35,15 @@ USER_AGENT = "claude-mem-graphrag-sdk/0.1.0"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_ALLOWED_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_JSON_INT_DIGITS = 4300
+MAX_JSON_DEPTH = 64
+MAX_ID_DIGITS = 20
+DEFAULT_MAX_SCAN_CHARS = 500_000
+DEFAULT_MAX_METADATA_CHARS = 200_000
+DEFAULT_MAX_SCAN_OPS = 2_000_000
+DEFAULT_MAX_SCRUB_PASSES = 4
+DEFAULT_MAX_PAYLOAD_NODES = 10_000
+DEFAULT_MAX_PAYLOAD_DEPTH = 32
 REDACTED_MARKER = "[REDACTED]"
 REDACTED_PRIVATE_KEY_MARKER = "[REDACTED_PRIVATE_KEY]"
 _UNSET: Any = object()
@@ -84,13 +93,23 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 
-_USER_PROMPT_HEADING_RE = re.compile(r"(?im)^[^\n]*\bUser\s+Prompt\s*#\d+[^\n]*$")
-_USER_PROMPT_INLINE_RE = re.compile(r"(?i)\bUser\s+Prompt\s*#\d+\b")
-_OBS_ID_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d+)\b")
+_USER_PROMPT_LINE_RE = re.compile(r"\bUser\s+Prompt\s*#\d+\b", re.IGNORECASE)
+_STRUCTURAL_ID_RE = re.compile(
+    r"^(?:\|\s*(?:\*\*|\[)?#(\d+)\b(?:\*\*|\])?\s*\|"
+    r"|\s*(?:[-*•]|\d+\.)?\s*(?:\*\*|\[)?(?:Observation\s+)?#(\d+)\b(?:\*\*|\])?(?=\s|$|[:\-–—.,;)\]]))"
+)
+_EXPLICIT_OBS_ID_RE = re.compile(
+    r"^\s*(?:[-*•]|\d+\.)?\s*(?:obs(?:ervation)?[_-]?id\s*[:=]\s*#?|Observation\s+#)(\d+)\b",
+    re.IGNORECASE,
+)
 
 
 class ClaudeMemError(ToolError):
     """Fail-closed validation or configuration error for Claude-Mem integration."""
+
+
+class _ScrubCapExceededError(ClaudeMemError):
+    """Raised internally when redaction exceeds finite scan caps."""
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -147,6 +166,23 @@ def validate_worker_url(
             "worker_url must not include a query string or fragment.",
             hint=f"Use a base URL such as {DEFAULT_WORKER_URL!r}.",
         )
+    if not parsed.netloc or any(ch.isspace() for ch in parsed.netloc) or "%" in parsed.netloc:
+        raise ClaudeMemError(
+            "worker_url authority is invalid or contains disallowed characters.",
+            hint=f"Use a clean base URL such as {DEFAULT_WORKER_URL!r}.",
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ClaudeMemError(
+            f"Invalid port in worker_url: {exc}",
+            hint=f"Use a valid port or {DEFAULT_WORKER_URL!r}.",
+        ) from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ClaudeMemError(
+            f"Port {port} in worker_url is out of range (1..65535).",
+            hint=f"Use a valid port or {DEFAULT_WORKER_URL!r}.",
+        )
     hostname = parsed.hostname
     if not hostname:
         raise ClaudeMemError(
@@ -169,13 +205,18 @@ def validate_worker_url(
 
 
 def _is_loopback_host(hostname: str) -> bool:
+    if not hostname or "%" in hostname:
+        return False
     lowered = hostname.lower()
     if lowered in {"localhost", "127.0.0.1", "::1"}:
         return True
     try:
-        return ipaddress.ip_address(lowered).is_loopback
+        addr = ipaddress.ip_address(lowered)
     except ValueError:
         return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
 
 
 def resolve_project(
@@ -291,17 +332,32 @@ def _slice_virtual(pending: str, text: str, pos: int, count: int) -> str:
     return pending + text[pos : pos + (count - plen)]
 
 
-def redact_private_tags(text: str) -> str:
+def redact_private_tags(
+    text: str,
+    *,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+    max_scan_ops: int = DEFAULT_MAX_SCAN_OPS,
+) -> str:
     """Strip nested, reconstructed, stray-closing, and unclosed ``<private>`` tags in O(N) time."""
+    n = len(text)
+    if n > max_scan_chars:
+        raise _ScrubCapExceededError(
+            f"Input length {n} exceeds max_scan_chars={max_scan_chars}; failing closed."
+        )
     out: list[str] = []
     frame_tails: list[str] = []
     frame_reconstructed: list[bool] = []
     pending = ""
     reconstructed_len = 0
     pos = 0
-    n = len(text)
+    ops = 0
 
     while pending or pos < n:
+        ops += 1
+        if ops > max_scan_ops:
+            raise _ScrubCapExceededError(
+                f"Private-tag scan exceeded max_scan_ops={max_scan_ops}; failing closed."
+            )
         if not pending:
             idx = text.find("<", pos)
             if idx == -1:
@@ -462,33 +518,100 @@ def _redact_pem_blocks(text: str) -> str:
     return "".join(out)
 
 
-def redact_secrets(text: str) -> str:
+def redact_secrets(
+    text: str,
+    *,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+) -> str:
     """Scrub Bearer tokens, known API key prefixes, and PEM private keys."""
+    if len(text) > max_scan_chars:
+        raise _ScrubCapExceededError(
+            f"Input length {len(text)} exceeds max_scan_chars={max_scan_chars}; failing closed."
+        )
     current = _redact_pem_blocks(text)
     for pattern in _SECRET_PATTERNS:
         current = pattern.sub(REDACTED_MARKER, current)
     return current
 
 
-def redact_text(text: str) -> str:
-    """Strip <private> blocks and scrub secrets from text."""
-    return redact_secrets(redact_private_tags(text))
+def redact_text(
+    text: str,
+    *,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+    max_scan_ops: int = DEFAULT_MAX_SCAN_OPS,
+    max_scrub_passes: int = DEFAULT_MAX_SCRUB_PASSES,
+) -> str:
+    """Strip <private> blocks and scrub secrets from text with finite scan caps."""
+    if len(text) > max_scan_chars:
+        raise _ScrubCapExceededError(
+            f"Input length {len(text)} exceeds max_scan_chars={max_scan_chars}; failing closed."
+        )
+    current = text
+    for _pass_idx in range(max_scrub_passes):
+        nxt = redact_secrets(
+            redact_private_tags(
+                current,
+                max_scan_chars=max_scan_chars,
+                max_scan_ops=max_scan_ops,
+            ),
+            max_scan_chars=max_scan_chars,
+        )
+        if nxt == current or "<private" not in nxt.lower():
+            return nxt
+        current = nxt
+    raise _ScrubCapExceededError(
+        f"Redaction exceeded max_scrub_passes={max_scrub_passes}; failing closed."
+    )
 
 
-def redact_payload(value: Any) -> Any:
-    """Recursively redact strings, lists, tuples, and mapping keys/values."""
-    if isinstance(value, str):
-        return redact_text(value)
-    if isinstance(value, Mapping):
-        return {
-            (redact_text(k) if isinstance(k, str) else k): redact_payload(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [redact_payload(item) for item in value]
-    if isinstance(value, tuple):
-        return [redact_payload(item) for item in value]
-    return value
+def redact_payload(
+    value: Any,
+    *,
+    max_scan_chars: int = DEFAULT_MAX_SCAN_CHARS,
+    max_total_chars: int = DEFAULT_MAX_METADATA_CHARS,
+    max_scan_ops: int = DEFAULT_MAX_SCAN_OPS,
+    max_scrub_passes: int = DEFAULT_MAX_SCRUB_PASSES,
+    max_nodes: int = DEFAULT_MAX_PAYLOAD_NODES,
+    max_depth: int = DEFAULT_MAX_PAYLOAD_DEPTH,
+) -> Any:
+    """Recursively redact strings, lists, tuples, and mapping keys/values with finite caps."""
+    state = {"chars": 0, "nodes": 0}
+
+    def _walk(item: Any, depth: int) -> Any:
+        if depth > max_depth:
+            raise _ScrubCapExceededError(
+                f"Metadata nesting depth exceeds max_depth={max_depth}; failing closed."
+            )
+        state["nodes"] += 1
+        if state["nodes"] > max_nodes:
+            raise _ScrubCapExceededError(
+                f"Metadata node count exceeds max_nodes={max_nodes}; failing closed."
+            )
+        if isinstance(item, str):
+            state["chars"] += len(item)
+            if state["chars"] > max_total_chars:
+                raise _ScrubCapExceededError(
+                    f"Metadata cumulative length exceeds {max_total_chars} chars; failing closed."
+                )
+            return redact_text(
+                item,
+                max_scan_chars=max_scan_chars,
+                max_scan_ops=max_scan_ops,
+                max_scrub_passes=max_scrub_passes,
+            )
+        if isinstance(item, Mapping):
+            out_map: dict[Any, Any] = {}
+            for k, v in item.items():
+                red_k = _walk(k, depth + 1) if isinstance(k, str) else k
+                out_map[red_k] = _walk(v, depth + 1)
+            return out_map
+        if isinstance(item, list):
+            return [_walk(sub, depth + 1) for sub in item]
+        if isinstance(item, tuple):
+            return [_walk(sub, depth + 1) for sub in item]
+        return item
+
+    return _walk(value, 0)
 
 
 def _item_matches_project(item: Any, project: str) -> bool:
@@ -520,6 +643,70 @@ def _extract_text_blocks(payload: Any) -> str:
     return ""
 
 
+def _normalize_record_id(raw_id: Any, *, max_digits: int = MAX_ID_DIGITS) -> str | None:
+    """Return a clean non-empty ID string for valid int/str record IDs, else None."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, int):
+        if raw_id <= 0:
+            return None
+        sid = str(raw_id)
+        return sid if len(sid) <= max_digits else None
+    if isinstance(raw_id, str):
+        cleaned = raw_id.strip()
+        if not cleaned or cleaned.startswith(("+", "-")):
+            return None
+        if cleaned.isascii() and cleaned.isdigit():
+            norm = cleaned.lstrip("0") or "0"
+            if norm == "0" or len(norm) > max_digits:
+                return None
+            return cleaned
+        return cleaned
+    return None
+
+
+def _normalize_positive_numeric_id(raw_id: Any, *, max_digits: int = MAX_ID_DIGITS) -> str | None:
+    """Normalize a strictly positive integer ID (int or ASCII digit string) within max_digits."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    if isinstance(raw_id, int):
+        if raw_id <= 0:
+            return None
+        sid = str(raw_id)
+        return sid if len(sid) <= max_digits else None
+    if isinstance(raw_id, str):
+        cleaned = raw_id.strip()
+        if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
+            return None
+        norm = cleaned.lstrip("0") or "0"
+        if norm == "0" or len(norm) > max_digits:
+            return None
+        return cleaned
+    return None
+
+
+def _payload_refusal_error(payload: Any, *, check_saved: bool = False) -> str | None:
+    """Return an error string if a 2xx JSON payload indicates worker refusal."""
+    if not isinstance(payload, Mapping):
+        return None
+    refused = (
+        payload.get("isError") is True
+        or payload.get("ok") is False
+        or payload.get("success") is False
+        or (check_saved and payload.get("saved") is False)
+    )
+    if not refused:
+        return None
+    text_err = _extract_text_blocks(payload)
+    if text_err:
+        return text_err
+    for key in ("error", "message", "reason"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "Worker returned an error payload"
+
+
 def extract_timeline_ids(
     payload: Any,
     *,
@@ -527,26 +714,29 @@ def extract_timeline_ids(
 ) -> tuple[bool, list[str], str]:
     """Extract observation IDs from /api/timeline responses.
 
-    Checks ``isError: true`` first (never parsing IDs from error text), filters
-    structured items by ``project``, and ignores ``User Prompt #<n>`` headings.
+    Checks refusal flags first (never parsing IDs from error text), filters
+    structured items by ``project``, and extracts structural observation IDs only
+    (ignoring ``User Prompt #<n>`` headings, bold prompt headers, and inline prose ``#<n>``).
     """
-    if isinstance(payload, Mapping) and payload.get("isError") is True:
-        err = _extract_text_blocks(payload) or str(payload.get("error") or "Timeline error")
-        return True, [], err
+    refusal = _payload_refusal_error(payload)
+    if refusal is not None:
+        return True, [], refusal
 
     seen: set[str] = set()
     ids: list[str] = []
 
-    def add_id(raw_id: Any) -> None:
-        if raw_id is None or isinstance(raw_id, bool):
-            return
-        sid = str(raw_id).strip()
-        if sid and sid not in seen:
+    def add_id(raw_id: Any, *, numeric_only: bool = False) -> None:
+        sid = (
+            _normalize_positive_numeric_id(raw_id)
+            if numeric_only
+            else _normalize_record_id(raw_id)
+        )
+        if sid is not None and sid not in seen:
             seen.add(sid)
             ids.append(sid)
 
     if isinstance(payload, Mapping):
-        for key in ("observations", "items", "results"):
+        for key in ("observations", "items", "results", "timeline"):
             entries = payload.get(key)
             if isinstance(entries, list):
                 for entry in entries:
@@ -555,8 +745,13 @@ def extract_timeline_ids(
                             continue
                         if str(entry.get("type", "")).lower() in {"prompt", "user_prompt"}:
                             continue
-                        add_id(entry.get("id") or entry.get("observation_id"))
-                    elif isinstance(entry, int | str):
+                        raw_entry_id = (
+                            entry.get("id")
+                            if entry.get("id") is not None
+                            else entry.get("observation_id")
+                        )
+                        add_id(raw_entry_id)
+                    elif project is None and isinstance(entry, int | str):
                         add_id(entry)
     elif isinstance(payload, list):
         for entry in payload:
@@ -565,16 +760,36 @@ def extract_timeline_ids(
                     continue
                 if str(entry.get("type", "")).lower() in {"prompt", "user_prompt"}:
                     continue
-                add_id(entry.get("id") or entry.get("observation_id"))
-            elif isinstance(entry, int | str):
+                raw_entry_id = (
+                    entry.get("id")
+                    if entry.get("id") is not None
+                    else entry.get("observation_id")
+                )
+                add_id(raw_entry_id)
+            elif project is None and isinstance(entry, int | str):
                 add_id(entry)
 
     text_body = _extract_text_blocks(payload)
     if text_body:
-        scrubbed_lines = _USER_PROMPT_HEADING_RE.sub("", text_body)
-        scrubbed_lines = _USER_PROMPT_INLINE_RE.sub("", scrubbed_lines)
-        for match in _OBS_ID_RE.finditer(scrubbed_lines):
-            add_id(match.group(1))
+        in_fence = False
+        for line in text_body.splitlines():
+            stripped_line = line.strip()
+            if stripped_line.startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence or not stripped_line or stripped_line.startswith(">"):
+                continue
+            if _USER_PROMPT_LINE_RE.search(line):
+                continue
+            match = _STRUCTURAL_ID_RE.match(line)
+            if match:
+                candidate = match.group(1) or match.group(2)
+                if candidate:
+                    add_id(candidate, numeric_only=True)
+                continue
+            exp = _EXPLICIT_OBS_ID_RE.match(line)
+            if exp:
+                add_id(exp.group(1), numeric_only=True)
 
     return False, ids, ""
 
@@ -587,7 +802,7 @@ class ClaudeMemConfig(BaseModel):
     worker_url: str = Field(default=DEFAULT_WORKER_URL)
     project: str | None = Field(default=None)
     project_dir: str | Path | None = Field(default=None)
-    token: str | None = Field(default=None)
+    token: str | None = Field(default=None, repr=False)
     allow_remote: bool = Field(default=False)
     allow_save: bool = Field(default=False)
     timeout_seconds: float = Field(default=DEFAULT_TIMEOUT_SECONDS, gt=0.0, le=60.0)
@@ -907,7 +1122,8 @@ def _coerce_observation(
     *,
     default_kind: str = "observation",
 ) -> ClaudeMemObservation:
-    raw_id = item.get("id") or item.get("observation_id") or ""
+    raw_id = item.get("id") if item.get("id") is not None else item.get("observation_id")
+    norm_id = _normalize_record_id(raw_id) or ""
     title = str(item.get("title") or item.get("subtitle") or "")
     text = str(
         item.get("text")
@@ -943,7 +1159,7 @@ def _coerce_observation(
     }
     metadata = {str(k): v for k, v in item.items() if k not in known_keys}
     return ClaudeMemObservation(
-        id=str(raw_id),
+        id=norm_id,
         title=title,
         text=text,
         obs_type=obs_type,
@@ -974,6 +1190,10 @@ def _extract_observations(payload: Any, *, project: str) -> list[ClaudeMemObserv
         _coerce_observation(item, default_kind=kind)
         for item, kind in raw_items
         if _item_matches_project(item, project)
+        and _normalize_record_id(
+            item.get("id") if item.get("id") is not None else item.get("observation_id")
+        )
+        is not None
     ]
 
 
@@ -985,6 +1205,98 @@ def _normalize_filter(value: str | Sequence[str] | None) -> str | None:
         return stripped or None
     parts = [str(v).strip() for v in value if str(v).strip()]
     return ",".join(parts) if parts else None
+
+
+def _parse_content_length_headers(headers: Any) -> tuple[int | None, str | None]:
+    """Validate Content-Length headers, rejecting signs, duplicates, and >20-digit values."""
+    if not headers:
+        return None, None
+    if hasattr(headers, "get_all"):
+        raw_values = list(headers.get_all("Content-Length") or [])
+    else:
+        single = headers.get("Content-Length")
+        raw_values = [single] if single is not None else []
+    if not raw_values:
+        return None, None
+    if len(raw_values) > 1:
+        return None, "Duplicate or conflicting Content-Length headers"
+    raw_cl = raw_values[0]
+    if not isinstance(raw_cl, str):
+        return None, "Invalid Content-Length header"
+    stripped = raw_cl.strip()
+    if not stripped or not stripped.isascii() or not stripped.isdigit():
+        return None, f"Invalid Content-Length: {raw_cl!r}"
+    norm = stripped.lstrip("0") or "0"
+    if len(norm) > MAX_ID_DIGITS:
+        return None, f"Invalid Content-Length: {raw_cl!r}"
+    return int(norm), None
+
+
+def _bounded_parse_int(raw: str) -> int:
+    digits = raw[1:] if raw.startswith("-") else raw
+    norm = digits.lstrip("0") or "0"
+    if len(digits) > MAX_JSON_INT_DIGITS or len(norm) > MAX_JSON_INT_DIGITS:
+        raise ValueError(
+            f"JSON integer exceeds {MAX_JSON_INT_DIGITS}-digit limit ({len(digits)} digits)"
+        )
+    return int(raw)
+
+
+def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds {max_depth} limit")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _validate_timeline_anchor(anchor: Any) -> str | int:
+    if isinstance(anchor, bool):
+        raise ClaudeMemError(
+            "anchor cannot be a boolean.",
+            hint="Provide a positive integer observation ID or use query instead.",
+        )
+    if isinstance(anchor, int):
+        if anchor <= 0 or len(str(anchor)) > MAX_ID_DIGITS:
+            raise ClaudeMemError(
+                "anchor must be a positive integer observation ID.",
+                hint="Provide a positive integer observation ID or use query instead.",
+            )
+        return anchor
+    if not isinstance(anchor, str):
+        raise ClaudeMemError(
+            "anchor must be a positive integer ID string or int.",
+            hint="Provide a positive integer observation ID or use query instead.",
+        )
+    _reject_control_chars(anchor, "anchor")
+    cleaned = anchor.strip()
+    if not cleaned:
+        raise ClaudeMemError(
+            "anchor cannot be empty or whitespace-only.",
+            hint="Provide a non-empty anchor ID or use query instead.",
+        )
+    norm_id = _normalize_positive_numeric_id(cleaned)
+    if norm_id is None:
+        raise ClaudeMemError(
+            f"Invalid timeline anchor {anchor!r}; expected a positive integer ID.",
+            hint="Provide a positive integer observation ID or use query instead.",
+        )
+    return norm_id
 
 
 class ClaudeMemClient:
@@ -1084,13 +1396,9 @@ class ClaudeMemClient:
             with self._opener.open(req, timeout=self.config.timeout_seconds) as resp:
                 status = getattr(resp, "status", None) or resp.getcode()
                 max_bytes = self.config.max_response_bytes
-                content_length_hdr = resp.headers.get("Content-Length") if resp.headers else None
-                expected_length: int | None = None
-                if content_length_hdr is not None:
-                    try:
-                        expected_length = int(content_length_hdr.strip())
-                    except ValueError:
-                        expected_length = None
+                expected_length, cl_err = _parse_content_length_headers(resp.headers)
+                if cl_err is not None:
+                    return False, False, status, None, cl_err
                 if expected_length is not None and expected_length > max_bytes:
                     return (
                         False,
@@ -1134,7 +1442,9 @@ class ClaudeMemClient:
         if not raw.strip():
             return True, False, status, {}, None
         try:
-            parsed = json.loads(raw.decode("utf-8"))
+            text = raw.decode("utf-8")
+            _check_json_depth(text)
+            parsed = json.loads(text, parse_int=_bounded_parse_int)
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             return False, False, status, None, f"Invalid JSON response: {exc}"
         return True, False, status, parsed, None
@@ -1155,11 +1465,30 @@ class ClaudeMemClient:
                 offline=offline,
                 error=err,
             )
-        details = dict(payload) if isinstance(payload, Mapping) else {}
+        if not isinstance(payload, Mapping):
+            return ClaudeMemHealth(
+                ok=False,
+                status="error",
+                offline=False,
+                error="malformed_response: expected JSON object from /api/health",
+            )
+        details = dict(payload)
         status_str = str(details.get("status") or "ok")
-        is_ok = details.get("ok") is not False and status_str.lower() not in {"error", "unhealthy"}
+        refusal_err = _payload_refusal_error(payload)
+        if (
+            refusal_err is not None
+            or details.get("healthy") is False
+            or status_str.strip().lower() in {"error", "unhealthy", "failed", "down"}
+        ):
+            return ClaudeMemHealth(
+                ok=False,
+                status=status_str if status_str != "ok" else "error",
+                offline=False,
+                error=refusal_err or f"Worker health status {status_str!r}",
+                details=details,
+            )
         return ClaudeMemHealth(
-            ok=is_ok,
+            ok=True,
             status=status_str,
             offline=False,
             details=details,
@@ -1204,6 +1533,32 @@ class ClaudeMemClient:
                 query=query,
                 error=err,
             )
+        refusal_err = _payload_refusal_error(payload)
+        if refusal_err is not None:
+            return ClaudeMemSearchResult(
+                ok=False,
+                offline=False,
+                project=resolved_project,
+                query=query,
+                error=refusal_err,
+            )
+        if not isinstance(payload, list | Mapping) or (
+            isinstance(payload, Mapping)
+            and not any(
+                isinstance(payload.get(k), list)
+                for k in ("observations", "results", "items", "sessions", "prompts")
+            )
+        ):
+            return ClaudeMemSearchResult(
+                ok=False,
+                offline=False,
+                project=resolved_project,
+                query=query,
+                error=(
+                    "malformed_response: expected JSON array or observations "
+                    "object from /api/search"
+                ),
+            )
         items = _extract_observations(payload, project=resolved_project)
         return ClaudeMemSearchResult(
             ok=True,
@@ -1224,11 +1579,11 @@ class ClaudeMemClient:
     ) -> ClaudeMemSearchResult:
         """Query ``POST /api/context/semantic`` when ``len(query.strip()) >= 20``.
 
-        Queries with 1–19 non-whitespace characters never call ``/api/context/semantic``;
-        when ``fallback_to_search`` is ``True`` they fall back to
-        ``GET /api/search?format=json``, and when ``fallback_to_search`` is ``False``
-        (or the query is blank) this returns an empty success result without making
-        an HTTP request.
+        Queries with 1–19 characters after stripping leading and trailing whitespace
+        never call ``/api/context/semantic``; when ``fallback_to_search`` is ``True``
+        they fall back to ``GET /api/search?format=json``, and when
+        ``fallback_to_search`` is ``False`` (or the query is blank) this returns an
+        empty success result without making an HTTP request.
         """
         resolved_project = self._require_project(project)
         stripped = query.strip()
@@ -1272,6 +1627,34 @@ class ClaudeMemClient:
                 used_semantic=True,
                 error=err,
             )
+        refusal_err = _payload_refusal_error(payload)
+        if refusal_err is not None:
+            return ClaudeMemSearchResult(
+                ok=False,
+                offline=False,
+                project=resolved_project,
+                query=query,
+                used_semantic=True,
+                error=refusal_err,
+            )
+        if not isinstance(payload, list | Mapping) or (
+            isinstance(payload, Mapping)
+            and not any(
+                isinstance(payload.get(k), list)
+                for k in ("observations", "results", "items", "sessions", "prompts")
+            )
+            and not isinstance(payload.get("context"), str)
+        ):
+            return ClaudeMemSearchResult(
+                ok=False,
+                offline=False,
+                project=resolved_project,
+                query=query,
+                used_semantic=True,
+                error=(
+                    "malformed_response: expected JSON object or array from /api/context/semantic"
+                ),
+            )
         items = _extract_observations(payload, project=resolved_project)
         context_text = ""
         obs_ids: list[str] = []
@@ -1305,29 +1688,31 @@ class ClaudeMemClient:
     ) -> ClaudeMemTimelineResult:
         """Query ``GET /api/timeline`` enforcing ``anchor`` XOR ``query``."""
         resolved_project = self._require_project(project)
-        if anchor is not None and isinstance(anchor, str) and not anchor.strip():
-            raise ClaudeMemError(
-                "anchor cannot be empty or whitespace-only.",
-                hint="Provide a non-empty anchor ID or use query instead.",
-            )
-        if query is not None and not query.strip():
-            raise ClaudeMemError(
-                "query cannot be empty or whitespace-only.",
-                hint="Provide a non-empty query or use anchor instead.",
-            )
         if (anchor is not None) == (query is not None):
             raise ClaudeMemError(
                 "timeline requires exactly one of 'anchor' or 'query' (mutually exclusive).",
                 hint="Pass either anchor=... or query=..., never both or neither.",
             )
+        validated_anchor: str | int | None = None
+        if anchor is not None:
+            validated_anchor = _validate_timeline_anchor(anchor)
+        if query is not None:
+            if not isinstance(query, str):
+                raise ClaudeMemError("query must be a non-empty string.")
+            _reject_control_chars(query, "query")
+            if not query.strip():
+                raise ClaudeMemError(
+                    "query cannot be empty or whitespace-only.",
+                    hint="Provide a non-empty query or use anchor instead.",
+                )
 
         params: dict[str, str | int] = {
             "project": resolved_project,
             "depth_before": depth_before,
             "depth_after": depth_after,
         }
-        if anchor is not None:
-            params["anchor"] = str(anchor).strip() if isinstance(anchor, str) else anchor
+        if validated_anchor is not None:
+            params["anchor"] = validated_anchor
         else:
             assert query is not None
             params["query"] = query
@@ -1343,6 +1728,26 @@ class ClaudeMemClient:
                 offline=offline,
                 project=resolved_project,
                 error=err,
+            )
+
+        if not isinstance(payload, list | Mapping) or (
+            isinstance(payload, Mapping)
+            and _payload_refusal_error(payload) is None
+            and not any(
+                isinstance(payload.get(k), list)
+                for k in ("observations", "items", "results", "timeline")
+            )
+            and not isinstance(payload.get("content"), str | list)
+            and not isinstance(payload.get("text"), str)
+        ):
+            return ClaudeMemTimelineResult(
+                ok=False,
+                offline=False,
+                project=resolved_project,
+                observation_ids=[],
+                items=[],
+                raw_text="",
+                error="malformed_response: expected timeline payload",
             )
 
         is_error, ids, err_msg = extract_timeline_ids(payload, project=resolved_project)
@@ -1397,6 +1802,21 @@ class ClaudeMemClient:
         )
         if not ok:
             return False, offline, [], err
+        refusal_err = _payload_refusal_error(payload)
+        if refusal_err is not None:
+            return False, False, [], refusal_err
+        if not isinstance(payload, list | Mapping) or (
+            isinstance(payload, Mapping)
+            and not any(
+                isinstance(payload.get(k), list) for k in ("observations", "results", "items")
+            )
+        ):
+            return (
+                False,
+                False,
+                [],
+                "malformed_response: expected JSON array or observations object",
+            )
         return True, False, _extract_observations(payload, project=project), None
 
     def get_observations_batch_sync(
@@ -1477,9 +1897,13 @@ class ClaudeMemClient:
         timeline_ids: list[str] = []
         norm_result_type = _normalize_filter(result_type)
         if include_timeline and norm_result_type not in {"sessions", "prompts"}:
-            if candidate_ids:
+            valid_anchor_id = next(
+                (cid for cid in candidate_ids if _normalize_positive_numeric_id(cid) is not None),
+                None,
+            )
+            if valid_anchor_id is not None:
                 tl = self.timeline_sync(
-                    anchor=candidate_ids[0],
+                    anchor=valid_anchor_id,
                     project=resolved_project,
                     depth_before=depth_before,
                     depth_after=depth_after,
@@ -1550,17 +1974,28 @@ class ClaudeMemClient:
         metadata: Mapping[str, Any] | None = None,
     ) -> ClaudeMemSaveResult:
         """Save an observation via ``POST /api/memory/save`` (opt-in only, redacted)."""
-        resolved_project = self._require_project(project)
         if not self.config.allow_save:
+            raw_proj = project if project is not None else (self.config.project or "")
+            return ClaudeMemSaveResult(
+                ok=False,
+                saved=False,
+                skipped=True,
+                project=raw_proj.strip() if isinstance(raw_proj, str) else "",
+                reason="Saving is disabled by default (set allow_save=True to opt in).",
+            )
+        resolved_project = self._require_project(project)
+
+        try:
+            redacted_text = redact_text(text)
+        except _ScrubCapExceededError as exc:
             return ClaudeMemSaveResult(
                 ok=False,
                 saved=False,
                 skipped=True,
                 project=resolved_project,
-                reason="Saving is disabled by default (set allow_save=True to opt in).",
+                reason=str(exc),
+                error=str(exc),
             )
-
-        redacted_text = redact_text(text)
         if not redacted_text.strip():
             return ClaudeMemSaveResult(
                 ok=True,
@@ -1570,12 +2005,41 @@ class ClaudeMemClient:
                 reason="Skipped save because redacted text is empty.",
             )
 
-        redacted_title = redact_text(title) if title else ""
-        redacted_meta = redact_payload(dict(metadata)) if metadata is not None else {}
-        if obs_type:
-            clean_obs_type = redact_text(obs_type).strip()
-            if clean_obs_type and "obs_type" not in redacted_meta:
-                redacted_meta["obs_type"] = clean_obs_type
+        try:
+            meta_budget = DEFAULT_MAX_METADATA_CHARS
+            redacted_title = ""
+            if title:
+                if len(title) > meta_budget:
+                    raise _ScrubCapExceededError(
+                        f"Title length {len(title)} exceeds metadata scan cap {meta_budget}."
+                    )
+                meta_budget -= len(title)
+                redacted_title = redact_text(title)
+            clean_obs_type = ""
+            if obs_type:
+                if len(obs_type) > meta_budget:
+                    raise _ScrubCapExceededError(
+                        f"obs_type length {len(obs_type)} exceeds metadata scan cap."
+                    )
+                meta_budget -= len(obs_type)
+                clean_obs_type = redact_text(obs_type).strip()
+            redacted_meta = (
+                redact_payload(dict(metadata), max_total_chars=meta_budget)
+                if metadata is not None
+                else {}
+            )
+        except _ScrubCapExceededError as exc:
+            return ClaudeMemSaveResult(
+                ok=False,
+                saved=False,
+                skipped=True,
+                project=resolved_project,
+                reason=str(exc),
+                error=str(exc),
+            )
+
+        if clean_obs_type and "obs_type" not in redacted_meta:
+            redacted_meta["obs_type"] = clean_obs_type
 
         body: dict[str, Any] = {
             "text": redacted_text,
@@ -1601,20 +2065,15 @@ class ClaudeMemClient:
             )
 
         if isinstance(payload, Mapping):
-            if payload.get("success") is False or payload.get("saved") is False:
-                reason = str(
-                    payload.get("error")
-                    or payload.get("message")
-                    or payload.get("reason")
-                    or "Worker refused memory save."
-                )
+            refusal_err = _payload_refusal_error(payload, check_saved=True)
+            if refusal_err is not None:
                 return ClaudeMemSaveResult(
                     ok=False,
                     saved=False,
                     offline=False,
                     project=resolved_project,
-                    error=reason,
-                    reason=reason,
+                    error=refusal_err,
+                    reason=refusal_err,
                 )
             saved_id = payload.get("id") or payload.get("observation_id")
             return ClaudeMemSaveResult(
@@ -1668,9 +2127,9 @@ class ClaudeMemClient:
     ) -> ClaudeMemSearchResult:
         """Async ``POST /api/context/semantic`` when ``len(query.strip()) >= 20``.
 
-        Queries with 1–19 non-whitespace characters fall back to
-        ``GET /api/search?format=json`` when ``fallback_to_search=True``, or return
-        an empty success result with zero HTTP requests when
+        Queries with 1–19 characters after stripping leading and trailing whitespace
+        fall back to ``GET /api/search?format=json`` when ``fallback_to_search=True``,
+        or return an empty success result with zero HTTP requests when
         ``fallback_to_search=False`` (or blank).
         """
         return await asyncio.to_thread(

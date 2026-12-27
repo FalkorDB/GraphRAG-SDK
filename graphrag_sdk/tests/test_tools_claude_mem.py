@@ -583,8 +583,31 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
         assert len(rendered_recall) <= 4000
         assert "EXCERPT_START" in rendered_recall
 
-        # Mixed-section recall where Memories nearly fills max_chars still keeps a semantic excerpt
+        # Mixed-section recall where Memories and Semantic Context share max_chars
+        # keeps both rendered memory items and a semantic excerpt
         mixed_tight = ClaudeMemRecallResult(
+            ok=True,
+            project="graphrag-proj",
+            query="graphrag mixed budget",
+            observations=[
+                ClaudeMemObservation(
+                    id="10",
+                    project="graphrag-proj",
+                    title="Short decision",
+                    text="M" * 40,
+                    obs_type="decision",
+                )
+            ],
+            semantic_context=long_ctx,
+            used_semantic=True,
+        ).to_llm_text(max_chars=344)
+        assert len(mixed_tight) <= 344
+        assert "Memories" in mixed_tight
+        assert "#10 [decision] Short decision" in mixed_tight
+        assert "Semantic Context" in mixed_tight
+        assert "EXCERPT_START" in mixed_tight
+
+        mixed_long_mem = ClaudeMemRecallResult(
             ok=True,
             project="graphrag-proj",
             query="graphrag mixed budget",
@@ -599,11 +622,11 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
             ],
             semantic_context=long_ctx,
             used_semantic=True,
-        ).to_llm_text(max_chars=344)
-        assert len(mixed_tight) <= 344
-        assert "Memories" in mixed_tight
-        assert "Semantic Context" in mixed_tight
-        assert "EXCERPT_START" in mixed_tight
+        ).to_llm_text(max_chars=700)
+        assert len(mixed_long_mem) <= 700
+        assert "#10 [decision] Long decision" in mixed_long_mem
+        assert "Semantic Context" in mixed_long_mem
+        assert "EXCERPT_START" in mixed_long_mem
 
         many_memories = ClaudeMemRecallResult(
             ok=True,
@@ -624,6 +647,7 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
         ).to_llm_text(max_chars=4000)
         assert len(many_memories) <= 4000
         assert "Memories" in many_memories
+        assert "#0 [decision] Decision 0" in many_memories
         assert "Semantic Context" in many_memories
         assert "EXCERPT_START" in many_memories
         state.routes["/api/context/semantic"] = _strict_semantic
@@ -680,7 +704,14 @@ async def test_save_memory_opt_in_redaction_and_refusals() -> None:
 
         state.routes["/api/memory/save"] = _strict_save
 
-        # Default allow_save=False -> zero network calls
+        # Default allow_save=False -> zero network calls (even without configured project)
+        no_proj_client = ClaudeMemClient(worker_url=base_url)
+        no_proj_denied = await ClaudeMemMemory(no_proj_client).remember("Should not send")
+        assert no_proj_denied.ok is False
+        assert no_proj_denied.saved is False
+        assert no_proj_denied.skipped is True
+        assert state.requests == []
+
         read_only_client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
         denied = await read_only_client.save_memory("Should not send")
         assert denied.saved is False
@@ -900,6 +931,188 @@ async def test_chunked_incomplete_read_query_timeline_and_memory_remember() -> N
     # Unclosed PEM block is redacted to EOF
     unclosed_pem = "prefix\n-----BEGIN EC PRIVATE KEY-----\nSECRET_KEY_BODY"
     assert redact_secrets(unclosed_pem) == f"prefix\n{REDACTED_PRIVATE_KEY_MARKER}"
+
+
+@pytest.mark.asyncio
+async def test_r2_hardening_regressions() -> None:
+    # 1. ClaudeMemConfig repr/str must mask token
+    masked_cfg = ClaudeMemConfig(project="graphrag-proj", token="super-secret-worker-token")
+    assert "super-secret-worker-token" not in repr(masked_cfg)
+    assert "super-secret-worker-token" not in str(masked_cfg)
+
+    # 2. %2e / zone-ID IPv6 bypass must be rejected
+    for bad_ipv6 in (
+        "http://[::1%2eexample.com]:37777",
+        "http://[::1%25eth0]:37777",
+        "http://[::1%eth0]:37777",
+    ):
+        with pytest.raises(ClaudeMemError):
+            validate_worker_url(bad_ipv6, allow_remote=False)
+
+    # 5. Structural-only timeline ID extraction & >20-digit rejection
+    tl_err, tl_ids, _ = extract_timeline_ids(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "### User Prompt #42\n"
+                        "**User Prompt #43**\n"
+                        "Inline prose mentioning #105 should be ignored.\n"
+                        "> - #888 quoted prompt block ignored\n"
+                        "```\n- #777 fenced block ignored\n```\n"
+                        "- #101 Fix PR #105 in module\n"
+                        "| #102 | Table item #205 |\n"
+                        "Observation #103\n"
+                        "- #123456789012345678901 too many digits\n"
+                        "- #0 zero id\n"
+                    ),
+                }
+            ]
+        },
+        project="graphrag-proj",
+    )
+    assert tl_err is False
+    assert tl_ids == ["101", "102", "103"]
+
+    server, base_url, state = _start_mock_worker()
+    try:
+        client = ClaudeMemClient(
+            worker_url=base_url,
+            project="graphrag-proj",
+            allow_save=True,
+        )
+
+        # 3. GET /api/health rejects 200 OK {"isError": true}, ok/success false, and 200 OK []
+        for bad_health in (
+            {"isError": True, "error": "unhealthy"},
+            {"ok": False},
+            {"success": False},
+            ["not", "a", "mapping"],
+        ):
+            state.routes["/api/health"] = (200, bad_health)
+            h_res = await client.health()
+            assert h_res.ok is False
+        state.routes["/api/health"] = (200, {"status": "ok"})
+
+        # 4. GET /api/timeline rejects bool, int <= 0, non-positive strings, and invalid anchors
+        before_tl = len(state.requests)
+        for bad_anchor in (0, -1, False, True, "0", "-1", "000", "abc", 1.5, "", "   "):
+            with pytest.raises(ClaudeMemError):
+                await client.timeline(anchor=bad_anchor)  # type: ignore[arg-type]
+        assert len(state.requests) == before_tl
+
+        # 6. POST /api/observations/batch rejects 200 isError and filters missing-id rows
+        state.routes["/api/observations/batch"] = (200, {"isError": True, "error": "batch refused"})
+        batch_ok, _off, batch_rows, batch_err = client._get_observations_batch_result_sync(
+            ["10"], project="graphrag-proj"
+        )
+        assert batch_ok is False
+        assert batch_rows == []
+        assert "batch refused" in (batch_err or "")
+        assert await client.get_observations_batch(["10"]) == []
+
+        state.routes["/api/observations/batch"] = (
+            200,
+            {
+                "observations": [
+                    {"id": 10, "project": "graphrag-proj", "text": "valid"},
+                    {"project": "graphrag-proj", "text": "missing id"},
+                    {"id": None, "project": "graphrag-proj", "text": "null id"},
+                    {"id": "", "project": "graphrag-proj", "text": "empty id"},
+                    {"id": 0, "project": "graphrag-proj", "text": "zero id"},
+                    {"id": False, "project": "graphrag-proj", "text": "bool id"},
+                ]
+            },
+        )
+        filtered_batch = await client.get_observations_batch(["10"])
+        assert [row.id for row in filtered_batch] == ["10"]
+
+        # 7. save_memory fails closed (0 HTTP calls) on real 600k-char input & 2xx refusals
+        before_save = len(state.requests)
+        huge_private = "<private>secret</private> " + ("x" * 600_000)
+        res_600k_sync = client.save_memory_sync(huge_private)
+        res_600k_async = await client.save_memory(huge_private)
+        res_big_title = await client.save_memory("valid", title="t" * 250_000)
+        res_big_meta = await client.save_memory("valid", metadata={"big": "m" * 250_000})
+        for r in (res_600k_sync, res_600k_async, res_big_title, res_big_meta):
+            assert r.ok is False
+            assert r.saved is False
+        assert len(state.requests) == before_save
+
+        for save_refusal in (
+            {"isError": True, "saved": True, "error": "refused"},
+            {"ok": False, "saved": True},
+            {"success": False, "saved": True},
+            {"saved": False},
+        ):
+            state.routes["/api/memory/save"] = (200, save_refusal)
+            refused_save = await client.save_memory("safe text")
+            assert refused_save.ok is False
+            assert refused_save.saved is False
+
+        # 8. Content-Length: +46, duplicate Content-Length, and 5000-digit int under limit=0
+        def _send_raw_cl(value: str) -> Any:
+            def _handler(handler: BaseHTTPRequestHandler, *_args: Any) -> None:
+                payload = b'{"status":"ok","ok":true}'
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", value)
+                handler.end_headers()
+                handler.wfile.write(payload)
+
+            return _handler
+
+        for bad_cl in ("+46", "-1", "9" * 21):
+            state.raw_handlers["/api/health"] = _send_raw_cl(bad_cl)
+            assert (await client.health()).ok is False
+
+        def _dup_cl(handler: BaseHTTPRequestHandler, *_args: Any) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "25")
+            handler.send_header("Content-Length", "99")
+            handler.end_headers()
+            handler.wfile.write(b'{"status":"ok","ok":true}')
+
+        state.raw_handlers["/api/health"] = _dup_cl
+        assert (await client.health()).ok is False
+
+        # Leading-zero normalized Content-Length succeeds
+        def _zero_padded_cl(handler: BaseHTTPRequestHandler, *_args: Any) -> None:
+            payload = b'{"status":"ok"}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", f"0000{len(payload)}")
+            handler.end_headers()
+            handler.wfile.write(payload)
+
+        state.raw_handlers["/api/health"] = _zero_padded_cl
+        assert (await client.health()).ok is True
+        state.raw_handlers.pop("/api/health", None)
+
+        # 5000-digit JSON integer rejected even when PYTHONINTMAXSTRDIGITS=0 (un-monkeypatched)
+        state.routes["/api/health"] = (200, b'{"value":' + (b"1" * 5000) + b"}")
+        get_max_digits = getattr(sys, "get_int_max_str_digits", None)
+        set_max_digits = getattr(sys, "set_int_max_str_digits", None)
+        prev_digits = get_max_digits() if callable(get_max_digits) else None
+        try:
+            if callable(set_max_digits):
+                set_max_digits(0)
+            big_int_unpatched = await client.health()
+            assert big_int_unpatched.ok is False
+            assert "Invalid JSON" in (big_int_unpatched.error or "")
+        finally:
+            if prev_digits is not None and callable(set_max_digits):
+                set_max_digits(prev_digits)
+
+        # Excessive JSON nesting (> 64) rejected cleanly
+        nested = ("[" * 70) + "1" + ("]" * 70)
+        state.routes["/api/health"] = (200, nested.encode("utf-8"))
+        assert (await client.health()).ok is False
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.asyncio
