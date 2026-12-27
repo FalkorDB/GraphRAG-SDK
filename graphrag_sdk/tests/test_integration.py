@@ -552,6 +552,9 @@ class TestIncrementalUpdateInvariants:
                 try:
                     await asyncio.wait_for(updated.wait(), timeout=2)
                 except asyncio.TimeoutError:
+                    # The expected path once hand-offs are deferred: a's
+                    # update() waits until b is written, so it cannot finish
+                    # while b is held here. Release b after the pause.
                     pass
             return written
 
