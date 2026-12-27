@@ -39,7 +39,13 @@ from graphrag_sdk.core.tables import RESERVED_PROPERTY_NAMES
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
 from graphrag_sdk.ingestion.resolution_strategies.base import description_list
 from graphrag_sdk.storage.dedup_judges.base import DedupJudge
-from graphrag_sdk.storage.identity import NearMiss, canonical_key, find_near_misses
+from graphrag_sdk.storage.identity import (
+    _ABBREVIATION_DOT,
+    _SEPARATOR,
+    NearMiss,
+    canonical_key,
+    find_near_misses,
+)
 from graphrag_sdk.storage.judge_dedup import (
     NEIGHBOUR_GATE,
     NEIGHBOUR_K,
@@ -174,8 +180,9 @@ def normalize_entity_name(name: str) -> str:
     and ``Кабинет 5`` both became ``5`` and ``東京, Japan`` and ``大阪, Japan``
     both became ``japan`` -- one of each pair was then deleted.
 
-    Dots inside a token are removed rather than turned into spaces, so ``A.I.``
-    stays ``ai`` instead of becoming the single letter ``i``.
+    Abbreviation dots are removed rather than turned into spaces, so ``A.I.``
+    stays ``ai`` instead of becoming the single letter ``i``. A dot between two
+    digits is kept, so ``1.5`` does not read as ``15``.
 
     Deliberately does NOT strip generational suffixes: ``Elias Whitford, Jr.``
     and ``Elias Whitford`` are a father and a son, and merging them is a
@@ -184,8 +191,8 @@ def normalize_entity_name(name: str) -> str:
     original = re.sub(r"\s+", " ", str(name or "")).strip()
     s = unicodedata.normalize("NFKD", original)
     s = "".join(ch for ch in s if not unicodedata.combining(ch)).casefold()
-    s = re.sub(r"(?<=\w)\.(?=\w|$)", "", s)
-    s = re.sub(r"[\W_]+", " ", s).strip()
+    s = _ABBREVIATION_DOT.sub("", s)
+    s = _SEPARATOR.sub(" ", s).strip()
     cleaned = _LEADING_ARTICLE.sub("", s).strip() or s
     # A name made only of punctuation has nothing left; keep it distinct from
     # every other such name rather than pooling them under "".
