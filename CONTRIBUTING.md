@@ -97,6 +97,8 @@ Key entry points:
 - **All code changes must achieve greater than 85% benchmark accuracy before they can be committed.** The benchmark is a 100-question evaluation over a 20-document novel corpus. Run it and verify your score before proposing a commit.
 - **Always ask before committing.** Do not create commits autonomously. Confirm with the project maintainer that the changes are ready and that benchmark results meet the threshold.
 - Write clear, descriptive commit messages that explain *why* the change was made, not just *what* changed.
+- **Don't edit `CHANGELOG.md` in a pull request.** For a user-facing change, add a changelog fragment named `changelog.d/<PR number>.<type>.md`, where the type is `added`, `changed`, `deprecated`, `removed`, `fixed` or `security`. The file holds the entry exactly as it should appear in the changelog, without the leading `- `. See [changelog.d/README.md](changelog.d/README.md).
+- **Releases** build the changelog with towncrier: from `graphrag_sdk/`, run `towncrier build --version X.Y.Z`. It adds the `## [X.Y.Z]` section below `## [Unreleased]` and deletes the used fragments.
 
 ---
 
