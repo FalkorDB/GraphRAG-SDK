@@ -357,7 +357,11 @@ class TestExtractWithRetryTransientErrors:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("headers", "waited"),
-        [({"retry-after": "7"}, 7.0), ({"retry-after-ms": "2500"}, 2.5), ({"retry-after": "0"}, 1.0)],
+        [
+            ({"retry-after": "7"}, 7.0),
+            ({"retry-after-ms": "2500"}, 2.5),
+            ({"retry-after": "0"}, 1.0),
+        ],
     )
     async def test_the_provider_wait_is_honoured(
         self, _no_backoff: list[float], headers: dict[str, str], waited: float
@@ -384,7 +388,11 @@ class TestExtractWithRetryTransientErrors:
         llm = _FlakyLLM([self._rate_limited(headers)], [_valid_doc_summary_json()])
         with pytest.raises(_ProviderError):
             await extract_with_retry(
-                llm, system_prompt="sys", user_prompt="usr", response_model=DocSummary, max_retries=0
+                llm,
+                system_prompt="sys",
+                user_prompt="usr",
+                response_model=DocSummary,
+                max_retries=0,
             )
         assert len(llm.calls) == 1
 
@@ -402,7 +410,11 @@ class TestExtractWithRetryTransientErrors:
         llm = _FlakyLLM([error], [_valid_doc_summary_json()])
         with pytest.raises(RuntimeError):
             await extract_with_retry(
-                llm, system_prompt="sys", user_prompt="usr", response_model=DocSummary, max_retries=0
+                llm,
+                system_prompt="sys",
+                user_prompt="usr",
+                response_model=DocSummary,
+                max_retries=0,
             )
         assert len(llm.calls) == 1
 
@@ -480,7 +492,11 @@ class TestExtractWithRetryTransientErrors:
         llm = _FlakyLLM([_ProviderError(503)], [_valid_doc_summary_json()])
         with caplog.at_level("WARNING", logger="graphrag_sdk.discovery.instructor"):
             await extract_with_retry(
-                llm, system_prompt="sys", user_prompt="usr", response_model=DocSummary, chunk_id=chunk_id
+                llm,
+                system_prompt="sys",
+                user_prompt="usr",
+                response_model=DocSummary,
+                chunk_id=chunk_id,
             )
         (record,) = caplog.records
         message = record.getMessage()
@@ -749,8 +765,12 @@ class TestIsTransientLLMError:
             pytest.skip("ExceptionGroup needs Python 3.11+")
         from graphrag_sdk.core.providers._retry import is_transient_llm_error
 
-        assert is_transient_llm_error(group("fan-out", [ConnectionResetError("a"), _ProviderError(503)]))
-        assert not is_transient_llm_error(group("fan-out", [ConnectionResetError("a"), ValueError("b")]))
+        assert is_transient_llm_error(
+            group("fan-out", [ConnectionResetError("a"), _ProviderError(503)])
+        )
+        assert not is_transient_llm_error(
+            group("fan-out", [ConnectionResetError("a"), ValueError("b")])
+        )
 
         # A member that is a "500" wrapping a missing dependency (as LiteLLM
         # reports one) keeps the group permanent too.
@@ -760,7 +780,9 @@ class TestIsTransientLLMError:
             except ModuleNotFoundError as missing:
                 raise _ProviderError(500) from missing
         except _ProviderError as wrapped:
-            assert not is_transient_llm_error(group("fan-out", [ConnectionResetError("a"), wrapped]))
+            assert not is_transient_llm_error(
+                group("fan-out", [ConnectionResetError("a"), wrapped])
+            )
 
     def test_classifying_does_not_import_openai(self, monkeypatch) -> None:
         """An openai exception cannot exist unless openai is loaded, and a cold
@@ -1155,9 +1177,7 @@ class TestPipelineTemporaryFailures:
         assert len(llm.all_calls) == 3
 
     @pytest.mark.asyncio
-    async def test_a_failing_chunk_cancels_the_calls_still_in_flight(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_a_failing_chunk_cancels_the_calls_still_in_flight(self, tmp_path: Path) -> None:
         """The run fails as soon as one chunk does; the other calls must not
         keep running (and retrying) in the background after that."""
         import asyncio
@@ -1495,25 +1515,34 @@ def _mock_urlopen_fixture(*args, **kwargs):
     return io.BytesIO(_SCHEMA_ORG_FIXTURE)
 
 
+# The two vocabularies DBpedia types an entity with. A bare name in the
+# fixtures below is a ``dbo:`` type.
+_TYPE_PREFIXES = {
+    "dbo": "http://dbpedia.org/ontology/",
+    "schema": "http://schema.org/",
+}
+
+
 # DBpedia SPARQL result fixture for ``link_entity``.
 # Real Spotlight/SPARQL responses use this exact JSON shape.
-def _dbpedia_sparql_fixture(types: list[str]) -> bytes:
-    """Synthesise a SPARQL-results JSON payload for the given dbo: types."""
+def _dbpedia_sparql_fixture(types: list[str], query: str) -> bytes:
+    """Synthesise a SPARQL-results JSON payload for the given types.
+
+    Like the endpoint, it leaves out the vocabularies ``query`` filters out.
+    """
+    uris = []
+    for t in types:
+        vocabulary, _, local = t.rpartition(":")
+        prefix = _TYPE_PREFIXES[vocabulary or "dbo"]
+        if f'"{prefix}"' in query:
+            uris.append(f"{prefix}{local}")
     return json.dumps(
         {
             "head": {"link": [], "vars": ["type"]},
             "results": {
                 "distinct": False,
                 "ordered": True,
-                "bindings": [
-                    {
-                        "type": {
-                            "type": "uri",
-                            "value": f"http://dbpedia.org/ontology/{t}",
-                        }
-                    }
-                    for t in types
-                ],
+                "bindings": [{"type": {"type": "uri", "value": uri}} for uri in uris],
             },
         }
     ).encode("utf-8")
@@ -1549,7 +1578,7 @@ def _make_mock_urlopen(*, sparql_types_for: dict[str, list[str]] | None = None):
                     name = candidate
                     break
             types = sparql_types_for.get(name or "", []) if name else []
-            return io.BytesIO(_dbpedia_sparql_fixture(types))
+            return io.BytesIO(_dbpedia_sparql_fixture(types, decoded))
         raise ValueError(f"unexpected URL in mock urlopen: {url}")
 
     return _mock
@@ -1575,7 +1604,8 @@ class TestDBpediaCatalog:
         mock = _make_mock_urlopen(
             sparql_types_for={
                 "Albert Einstein": ["Person", "Scientist"],
-                "Acme": ["Organization"],
+                "Apple Inc.": ["schema:Organization", "Company", "Agent", "Organisation"],
+                "Lake Superior": ["schema:Place", "Place", "Lake"],
             }
         )
         cache_path = tmp_path / "schema_org.json"
@@ -1587,12 +1617,56 @@ class TestDBpediaCatalog:
         types = catalog.link_entity("Albert Einstein")
         assert types == ["Person", "Scientist"]
 
+    def test_link_entity_returns_the_schema_org_name_of_a_type(self, catalog) -> None:
+        """DBpedia spells it ``Organisation``, which Schema.org does not have."""
+        types = catalog.link_entity("Apple Inc.")
+        assert [t for t in types if catalog.lookup(t)] == ["Organization"]
+
+    def test_link_entity_lists_a_name_both_vocabularies_use_once(self, catalog) -> None:
+        assert catalog.link_entity("Lake Superior") == ["Place", "Lake"]
+
     def test_link_entity_empty_string_short_circuits(self, catalog) -> None:
         assert catalog.link_entity("") == []
 
     def test_link_entity_unknown_name_returns_empty(self, catalog) -> None:
         # No entry in the SPARQL fixture → empty bindings → empty list.
         assert catalog.link_entity("Someone Not In KB") == []
+
+    def test_sparql_escape_covers_control_characters(self) -> None:
+        """A short literal may not hold a raw newline, tab or other control character."""
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        assert DBpediaCatalog._sparql_escape("Ada\nLovelace") == "Ada\\nLovelace"
+        assert DBpediaCatalog._sparql_escape("tab\there") == "tab\\there"
+        assert DBpediaCatalog._sparql_escape("bell\x07") == "bell\\u0007"
+        assert DBpediaCatalog._sparql_escape("delete\x7f") == "delete\\u007F"
+        assert (
+            DBpediaCatalog._sparql_escape('a "quote" and a \\ backslash')
+            == 'a \\"quote\\" and a \\\\ backslash'
+        )
+
+    def test_link_entity_query_keeps_a_newline_out_of_the_literal(self, tmp_path) -> None:
+        """A name with a newline still produces a single-line SPARQL query."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        queries: list[str] = []
+        inner = _make_mock_urlopen()
+
+        def capture(url_or_request, *args, **kwargs):
+            url = url_or_request.full_url if hasattr(url_or_request, "full_url") else url_or_request
+            if "/sparql" in url:
+                queries.append(urllib.parse.unquote(url))
+            return inner(url_or_request, *args, **kwargs)
+
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=capture):
+            catalog = DBpediaCatalog(cache_path=tmp_path / "schema_org.json")
+            catalog.link_entity("Ada\nLovelace")
+
+        assert len(queries) == 1
+        assert '"Ada\\nLovelace"@en' in queries[0]
+        assert "\n" not in queries[0]
 
     def test_link_entity_results_are_cached(self, tmp_path) -> None:
         """A second link_entity call for the same name hits the in-memory
@@ -1615,6 +1689,57 @@ class TestDBpediaCatalog:
 
         sparql_calls = [c for c in spy.call_args_list if "sparql" in _call_url(c)]
         assert len(sparql_calls) == 1
+
+    def test_link_entity_caller_cannot_change_the_cache(self, tmp_path) -> None:
+        """Clearing the returned list does not empty the cached result."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        mock = _make_mock_urlopen(sparql_types_for={"Einstein": ["Person"]})
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=mock):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            cat.link_entity("Einstein").clear()
+            again = cat.link_entity("Einstein")
+            again.clear()
+            assert cat.link_entity("Einstein") == ["Person"]
+
+    def test_link_entity_asks_again_after_a_failed_lookup(self, tmp_path) -> None:
+        """A failed request says nothing about the name, so it is not cached as a miss."""
+        from unittest.mock import MagicMock, patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        answer = _make_mock_urlopen(sparql_types_for={"Einstein": ["Person"]})
+        responses = iter([TimeoutError("timed out"), answer])
+
+        def flaky(*args, **kwargs):
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response(*args, **kwargs)
+
+        spy = MagicMock(side_effect=flaky)
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=spy):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            assert cat.link_entity("Einstein") == []
+            assert cat.link_entity("Einstein") == ["Person"]
+            # The answer is cached as usual.
+            assert cat.link_entity("Einstein") == ["Person"]
+        assert spy.call_count == 2
+
+    def test_link_entity_caches_a_name_dbpedia_does_not_know(self, tmp_path) -> None:
+        """An empty answer is an answer: it is cached like any other."""
+        from unittest.mock import MagicMock, patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        spy = MagicMock(side_effect=_make_mock_urlopen())
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=spy):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            assert cat.link_entity("Someone Not In KB") == []
+            assert cat.link_entity("Someone Not In KB") == []
+        assert spy.call_count == 1
 
     def test_lookup_returns_schema_org_provenance(self, catalog) -> None:
         """Person comes from Schema.org's JSON-LD vocabulary."""
@@ -1898,6 +2023,33 @@ class TestDiscoverGrounded:
         assert "Person" in labels
 
     @pytest.mark.asyncio
+    async def test_no_mentions_returns_empty_ontology_without_a_relation_lookup(
+        self, tmp_path: Path, tiny_catalog
+    ) -> None:
+        """A corpus with no mentions yields the empty ontology instead of
+        asking the catalog for relations the filter would drop anyway."""
+        from graphrag_sdk.discovery.pipeline import discover_grounded
+
+        def _unreachable(names):
+            raise AssertionError("relations_among must not be called")
+
+        tiny_catalog.relations_among = _unreachable
+        src = tmp_path / "doc.txt"
+        src.write_text("nothing to link here")
+        extractor = self._FakeExtractor([[]])
+        ontology = await discover_grounded(
+            str(src),
+            catalog=tiny_catalog,
+            entity_extractor=extractor,
+            sample_chunks_per_doc=1,
+            concurrency=1,
+            chunker=FixedChunker(["nothing to link here"]),
+            seed=42,
+        )
+        assert ontology.entities == []
+        assert ontology.relations == []
+
+    @pytest.mark.asyncio
     async def test_from_sources_dispatches_to_grounded(self, tmp_path: Path, tiny_catalog) -> None:
         """Public API: from_sources(method='grounded') routes to grounded path."""
         src = tmp_path / "doc.txt"
@@ -1914,6 +2066,38 @@ class TestDiscoverGrounded:
             seed=42,
         )
         assert {"Person", "Organization"} <= {e.label for e in ontology.entities}
+
+    @pytest.mark.asyncio
+    async def test_from_sources_with_dbpedia_finds_organizations(self, tmp_path: Path) -> None:
+        """An organization DBpedia knows reaches the ontology, with its relations."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        text = "Tim Cook works at Apple Inc."
+        src = tmp_path / "doc.txt"
+        src.write_text(text)
+        mock = _make_mock_urlopen(
+            sparql_types_for={
+                "Tim Cook": ["schema:Person", "Person"],
+                "Apple Inc.": ["schema:Organization", "Company", "Agent", "Organisation"],
+            }
+        )
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=mock):
+            ontology = await Ontology.from_sources(
+                str(src),
+                method="grounded",
+                catalog=DBpediaCatalog(cache_path=tmp_path / "schema_org.json"),
+                entity_extractor=self._FakeExtractor([["Tim Cook", "Apple Inc."]]),
+                sample_chunks_per_doc=1,
+                concurrency=1,
+                chunker=FixedChunker([text]),
+                seed=42,
+            )
+        assert {e.label for e in ontology.entities} == {"Person", "Organization"}
+        assert [(r.label, r.patterns) for r in ontology.relations] == [
+            ("WORKS_FOR", [("Person", "Organization")])
+        ]
 
     @pytest.mark.asyncio
     async def test_from_sources_grounded_requires_catalog(self, tmp_path: Path) -> None:

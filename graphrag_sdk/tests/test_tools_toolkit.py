@@ -203,6 +203,59 @@ class TestSessions:
         assert tk.rag._conn.config.graph_name == "kb__acme_1"
         assert tk._owns_rag and tk._read_only and tk._tenant_id == "acme_1"
 
+    @pytest.mark.parametrize(
+        "bad, owner",
+        [
+            ("ontology", "kb"),  # kb__ontology: the base graph's ontology
+            ("acme__ontology", "kb__acme"),  # tenant acme's ontology
+            ("a__b__ontology", "kb__a__b"),
+        ],
+    )
+    def test_for_tenant_refuses_an_ontology_graph_name(self, bad: str, owner: str):
+        with pytest.raises(ValueError, match=f"ontology of the graph '{owner}'"):
+            GraphRAGToolkit.for_tenant(
+                ConnectionConfig(graph_name="kb"),
+                bad,
+                llm=SimpleNamespace(),  # type: ignore[arg-type]
+                embedder=SimpleNamespace(),  # type: ignore[arg-type]
+            )
+
+    @pytest.mark.parametrize("ok", ["ontology2", "my_ontology", "ontology_team", "x__ontologyx"])
+    def test_for_tenant_accepts_ids_that_only_contain_ontology(self, ok: str):
+        tk = GraphRAGToolkit.for_tenant(
+            ConnectionConfig(graph_name="kb"),
+            ok,
+            llm=SimpleNamespace(),  # type: ignore[arg-type]
+            embedder=SimpleNamespace(),  # type: ignore[arg-type]
+        )
+        assert tk.rag._conn.config.graph_name == f"kb__{ok}"
+
+    def test_no_accepted_tenant_graph_is_another_graphs_ontology(self):
+        """Over IDs built from the pieces that matter, no tenant's data graph
+        is the ontology graph of the base graph or of another tenant."""
+        import itertools
+
+        from graphrag_sdk.storage.ontology_store import OntologyStore
+
+        suffix = OntologyStore.ONTOLOGY_GRAPH_SUFFIX
+        pieces = ["a", "_", "__", "ontology", "-"]
+        ids = {"".join(p) for n in range(1, 5) for p in itertools.product(pieces, repeat=n)}
+        graphs = {}
+        for tenant in sorted(ids):
+            try:
+                tk = GraphRAGToolkit.for_tenant(
+                    ConnectionConfig(graph_name="kb"),
+                    tenant,
+                    llm=SimpleNamespace(),  # type: ignore[arg-type]
+                    embedder=SimpleNamespace(),  # type: ignore[arg-type]
+                )
+            except ValueError:
+                continue
+            graphs[tenant] = tk.rag._conn.config.graph_name
+        ontologies = {f"{g}{suffix}" for g in [*graphs.values(), "kb"]}
+        assert len(graphs) > 100
+        assert not set(graphs.values()) & ontologies
+
     @pytest.mark.parametrize("bad", ["", "a b", "x" * 65, "../g", "a:b", "acme\n"])
     def test_for_tenant_rejects_bad_ids(self, bad: str):
         with pytest.raises(ValueError, match="tenant_id"):

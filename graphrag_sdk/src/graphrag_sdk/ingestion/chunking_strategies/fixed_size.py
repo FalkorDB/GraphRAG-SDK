@@ -71,6 +71,10 @@ class FixedSizeChunking(ChunkingStrategy):
                 )
                 index += 1
 
+            if end == len(text):
+                # Another window would only repeat this one's overlap
+                break
+
             start += step
 
         ctx.log(f"Created {len(chunks)} chunks")

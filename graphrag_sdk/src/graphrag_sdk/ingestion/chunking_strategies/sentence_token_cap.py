@@ -89,7 +89,7 @@ class SentenceTokenCapChunking(ChunkingStrategy):
         enc = tiktoken.get_encoding(self.encoding_name)
 
         sentences = [s.strip() for s in _SENTENCE_END.split(text.strip()) if s.strip()]
-        token_counts = [len(enc.encode(s)) for s in sentences]
+        token_counts = [len(enc.encode(s, disallowed_special=())) for s in sentences]
 
         chunks: list[TextChunk] = []
         index = 0

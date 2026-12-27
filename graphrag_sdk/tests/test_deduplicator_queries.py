@@ -48,6 +48,15 @@ class TestNormalizeEntityName:
             "Elias Whitford"
         )
 
+    @pytest.mark.parametrize(
+        "a,b",
+        [("Model 1.5", "Model 15"), ("1.12.2020", "11.2.2020"), ("Python 3.10", "Python 31.0")],
+    )
+    def test_a_dot_between_digits_is_not_an_abbreviation_mark(self, a: str, b: str) -> None:
+        """A merged "Model 15" is an alias of "Model 1.5", not a spelling of it (#424)."""
+        assert normalize_entity_name(a) != normalize_entity_name(b)
+        assert normalize_entity_name("A.I. 2.0") == normalize_entity_name("AI 2.0")
+
     def test_an_all_article_name_does_not_normalize_to_empty(self) -> None:
         assert normalize_entity_name("The") != ""
 

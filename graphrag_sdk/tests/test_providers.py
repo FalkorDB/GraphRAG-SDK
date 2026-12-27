@@ -750,6 +750,15 @@ class TestSamplingParams:
         kw = router._build_create_kwargs(msgs, extra={"reasoning_effort": "none"})
         assert kw["temperature"] == 0.0
 
+    def test_a_callers_max_completion_tokens_is_not_sent_beside_the_default(self):
+        """A per-call cap in the newer spelling must not arrive with the
+        instance's default in the older one: two caps leave the provider to
+        pick one, and the caller's is the one that should count."""
+        chat = LiteLLM(model="openai/gpt-4o", max_tokens=100)
+        kw = chat._completion_kwargs("hi", max_completion_tokens=50)
+        assert kw["max_completion_tokens"] == 50
+        assert "max_tokens" not in kw
+
     def test_a_callers_max_tokens_none_means_no_cap(self):
         """An explicit ``max_tokens=None`` overrides the instance cap rather
         than falling back to it, on both paths."""
@@ -971,6 +980,11 @@ class TestOpenRouterLearnsRejectedParams:
 
 
 class TestLiteLLMEmbedder:
+    @pytest.mark.parametrize("bad", [0, -1])
+    def test_rejects_non_positive_batch_size(self, bad):
+        with pytest.raises(ValueError, match="batch_size"):
+            LiteLLMEmbedder(model="text-embedding-ada-002", batch_size=bad)
+
     def test_embed_query(self):
         vec = [0.1, 0.2, 0.3]
         mock_litellm = MagicMock()
@@ -1158,6 +1172,11 @@ class TestOpenRouterLLM:
 
 
 class TestOpenRouterEmbedder:
+    @pytest.mark.parametrize("bad", [0, -1])
+    def test_rejects_non_positive_batch_size(self, bad):
+        with pytest.raises(ValueError, match="batch_size"):
+            OpenRouterEmbedder(model="openai/text-embedding-ada-002", api_key="k", batch_size=bad)
+
     def test_embed_query(self):
         vec = [0.1, 0.2, 0.3]
         mock_openai = MagicMock()

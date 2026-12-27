@@ -157,6 +157,24 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--max-message-bytes",
+        type=_limit,
+        default=os.getenv("GRAPHRAG_MCP_MAX_MESSAGE_BYTES") or None,
+        help=(
+            "SSE: most bytes of one message POST; a larger one is answered 413. "
+            "Default: $GRAPHRAG_MCP_MAX_MESSAGE_BYTES, else 4 MiB; 0 sets no limit."
+        ),
+    )
+    parser.add_argument(
+        "--max-pending-messages",
+        type=_limit,
+        default=os.getenv("GRAPHRAG_MCP_MAX_PENDING_MESSAGES") or None,
+        help=(
+            "SSE: most message POSTs read at once; one more is answered 503. "
+            "Default: $GRAPHRAG_MCP_MAX_PENDING_MESSAGES, else 64; 0 sets no limit."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         default="INFO",
         help="Logging level (DEBUG, INFO, WARNING, ...).",
@@ -199,6 +217,8 @@ def main() -> None:
         for name, value in (
             ("max_connections", args.max_connections),
             ("max_concurrent_calls", args.max_concurrent_calls),
+            ("max_message_bytes", args.max_message_bytes),
+            ("max_pending_messages", args.max_pending_messages),
         )
         if value is not None
     }

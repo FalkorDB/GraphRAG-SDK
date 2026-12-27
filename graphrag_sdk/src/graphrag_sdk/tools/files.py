@@ -8,18 +8,22 @@
 from __future__ import annotations
 
 import errno
-import io
 import os
 import stat
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 from graphrag_sdk.core.exceptions import LoaderError
 from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
 from graphrag_sdk.ingestion.ingestion_planner import match_path
-from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_pages
+from graphrag_sdk.ingestion.loaders.pdf_loader import (
+    PdfTooLargeError,
+    join_pdf_pages,
+    read_pdf_isolated,
+    sample_pdf_isolated,
+)
 from graphrag_sdk.tools.errors import ToolError
 
 #: File types the ingestion tools read (tables have their own path).
@@ -28,6 +32,10 @@ SUPPORTED_SUFFIXES: tuple[str, ...] = (".txt", ".md", ".markdown", ".rst", ".pdf
 MAX_FILES_PER_CALL = 50
 #: Most folder entries one listing walks; a bigger tree needs a narrower pattern.
 MAX_WALK_ENTRIES = 100_000
+#: Most glob-to-file comparisons one ``resolve_files`` call makes: its
+#: different globs times the files under the root (20 globs over 100,000
+#: files, about two seconds).
+MAX_GLOB_CHECKS = 2_000_000
 #: Default largest file ``ingest(files=...)`` reads (50 MiB).
 MAX_FILE_BYTES = 50 * 1024 * 1024
 #: A text sample reads this many bytes per sample character, from the middle.
@@ -84,8 +92,9 @@ def resolve_root_with_id(root: str | os.PathLike[str]) -> tuple[Path, tuple[int,
 
 def _check_relative(entry: str) -> str:
     """``entry`` as a forward-slash relative path or glob, or a ToolError."""
-    text = entry.strip().replace("\\", "/")
-    if not text:
+    # Surrounding spaces are part of a file name: " a.md" and "a.md" differ.
+    text = entry.replace("\\", "/")
+    if not text.strip():
         raise ToolError("An empty path was given.", hint="Pass paths relative to the files root.")
     pure = PurePosixPath(text)
     if pure.is_absolute() or (len(text) > 1 and text[1] == ":") or ".." in pure.parts:
@@ -149,6 +158,50 @@ def _supported(name: str) -> bool:
     return name.lower().endswith(SUPPORTED_SUFFIXES)
 
 
+def _walk(root: Path, max_entries: int = MAX_WALK_ENTRIES) -> list[str]:
+    """Relative paths of the supported, not hidden names under ``root``.
+
+    Hidden folders are skipped and folder symlinks are not followed; a name
+    is not yet checked to be a file (see :func:`_checked`). Raises a
+    ToolError after ``max_entries`` entries.
+    """
+    found: list[str] = []
+    seen = 0
+    for folder, dirs, names in os.walk(root, followlinks=False):
+        seen += len(dirs) + len(names)
+        if seen > max_entries:
+            raise ToolError(
+                f"The files root holds more than {max_entries} entries.",
+                hint="Point files_root at the folder that holds the documents.",
+            )
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        base = Path(folder)
+        for name in names:
+            if not name.startswith(".") and _supported(name):
+                found.append((base / name).relative_to(root).as_posix())
+    return found
+
+
+def _checked(root: Path, rels: Sequence[str], listings: dict[Path, set[str]]) -> list[str]:
+    """The ``rels`` that are files whose canonical path is inside ``root``,
+    not hidden and supported: a file symlink pointing outside the root, or at
+    a hidden or unsupported file, is left out."""
+    kept: list[str] = []
+    for rel in rels:
+        path = root / rel
+        if not path.is_file():
+            continue
+        real = _canonical(root, path, listings)
+        if (
+            real is None
+            or any(p.startswith(".") for p in PurePosixPath(real).parts)
+            or not _supported(real)
+        ):
+            continue
+        kept.append(rel)
+    return kept
+
+
 def list_files(
     root: Path, pattern: str = "**/*", *, max_entries: int = MAX_WALK_ENTRIES
 ) -> list[str]:
@@ -162,34 +215,8 @@ def list_files(
     Blocking: call it from a worker thread in async code.
     """
     pattern = _check_relative(pattern)
-    found: list[str] = []
-    listings: dict[Path, set[str]] = {}
-    seen = 0
-    for folder, dirs, names in os.walk(root, followlinks=False):
-        seen += len(dirs) + len(names)
-        if seen > max_entries:
-            raise ToolError(
-                f"The files root holds more than {max_entries} entries.",
-                hint="Point files_root at the folder that holds the documents.",
-            )
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        base = Path(folder)
-        for name in names:
-            if name.startswith(".") or not _supported(name):
-                continue
-            path = base / name
-            rel = path.relative_to(root).as_posix()
-            if not (match_path(pattern, rel) and path.is_file()):
-                continue
-            real = _canonical(root, path, listings)
-            if (
-                real is None
-                or any(p.startswith(".") for p in PurePosixPath(real).parts)
-                or not _supported(real)
-            ):
-                continue
-            found.append(rel)
-    return sorted(found)
+    names = [rel for rel in _walk(root, max_entries) if match_path(pattern, rel)]
+    return sorted(_checked(root, names, {}))
 
 
 def resolve_files(
@@ -200,16 +227,39 @@ def resolve_files(
     Order follows ``entries`` (a glob's matches sorted), without repeats.
     Each path is the file's canonical one (symlinks resolved, names spelled
     as on disk), and two names of one file (a hard link) count once.
+
+    The root is walked at most once, whatever the number of globs; an entry
+    given twice is read once; and the globs, times the files under the root,
+    may make at most :data:`MAX_GLOB_CHECKS` comparisons.
     """
     out: list[str] = []
     seen: set[str | tuple[int, int]] = set()
     listings: dict[Path, set[str]] = {}
+    requested: set[str] = set()
+    walked: list[str] | None = None
+    globs = 0
     for entry in entries:
         text = _check_relative(entry)
         # A file whose name has '[' or '*' in it is that file, not a glob.
         literal = (root / text).is_file() and _inside(root, root / text)
-        if _GLOB_CHARS & set(text) and not literal:
-            matches = list_files(root, text)
+        is_glob = bool(_GLOB_CHARS & set(text)) and not literal
+        # Globs match case-insensitively, so *.MD repeats *.md.
+        key = f"glob:{text.lower()}" if is_glob else f"path:{text}"
+        if key in requested:
+            continue
+        requested.add(key)
+        if is_glob:
+            if walked is None:
+                walked = _walk(root)
+            globs += 1
+            if globs * len(walked) > MAX_GLOB_CHECKS:
+                raise ToolError(
+                    f"{globs} globs over the {len(walked):,} files under the files root "
+                    "are too many to match in one call.",
+                    hint="Use fewer, broader globs (such as docs/**/*.md), or split the call.",
+                )
+            names = sorted(rel for rel in walked if match_path(text, rel))
+            matches = sorted(_checked(root, names, listings))
             if not matches:
                 raise ToolError(
                     f"No supported file matches {entry!r}.",
@@ -512,8 +562,8 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
     """The document a loader would make of the file ``rel`` holding ``data``.
 
     The same rule as ``GraphRAG``'s default loaders: ``.pdf`` is parsed as a
-    PDF, ``.md`` as Markdown (with its structure) and anything else as UTF-8
-    text, with line endings normalised as reading a text file does.
+    PDF, ``.md``/``.markdown`` as Markdown (with its structure) and anything else
+    as UTF-8 text, with line endings normalised as reading a text file does.
     """
     lower = rel.lower()
     if lower.endswith(".pdf"):
@@ -526,7 +576,7 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
         ) from None
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     meta = {"size_bytes": len(data), "suffix": PurePosixPath(rel).suffix}
-    if lower.endswith(".md"):
+    if lower.endswith((".md", ".markdown")):
         from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
 
         return DocumentOutput(
@@ -541,36 +591,11 @@ def document_from_bytes(rel: str, data: bytes) -> DocumentOutput:
 
 def _pdf_document(rel: str, data: bytes) -> DocumentOutput:
     """``data`` parsed as a PDF, within :class:`PdfLoader`'s default page and
-    text limits (:func:`read_pdf_pages`)."""
-    try:
-        import fitz  # PyMuPDF
-    except ImportError:
-        fitz = None
-    try:
-        if fitz is not None:
-            with fitz.open(stream=data, filetype="pdf") as doc:
-                count, backend = len(doc), "pymupdf"
-                pages = read_pdf_pages(doc, count, lambda p: p.get_text(sort=True), name=rel)
-            pages = [t for t in pages if t.strip()]
-        else:
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                raise ImportError(
-                    "A PDF library is required for PDF loading. Install one of:\n"
-                    "  pip install graphrag-sdk[pdf]       # pypdf (default)\n"
-                    "  pip install graphrag-sdk[pdf-fast]  # PyMuPDF, AGPL-3.0"
-                ) from None
-            reader = PdfReader(io.BytesIO(data))
-            count, backend = len(reader.pages), "pypdf"
-            texts = read_pdf_pages(reader.pages, count, lambda p: p.extract_text(), name=rel)
-            pages = [t for t in texts if t]
-    except (ImportError, LoaderError):
-        raise
-    except Exception as exc:
-        raise LoaderError(f"Failed to read PDF {rel!r}: {exc}") from exc
+    text limits, in a child process with time and memory limits
+    (:func:`read_pdf_isolated`)."""
+    texts, count, backend = read_pdf_isolated(data, name=rel)
     return DocumentOutput(
-        text="\n\n".join(pages),
+        text=join_pdf_pages(texts, backend),
         document_info=DocumentInfo(
             path=rel,
             metadata={"page_count": count, "loader": "pdf", "pdf_backend": backend},
@@ -602,16 +627,18 @@ def sample_file(path: Path, max_chars: int) -> tuple[str, int, bool]:
 
     Text files are read only in a window around their middle (about
     ``4 * max_chars`` bytes), so a huge one costs no more than a small one.
-    PDFs are sampled from a few middle pages, but PyMuPDF loads the whole
-    file into memory (pypdf reads only the pages asked for). This function
-    sets no size cap; :func:`sample_confined`, which the tools use, refuses a
-    PDF above ``max_file_bytes`` first, so its memory is unbounded only when
-    that cap is ``None``. ``chars`` is the text
+    PDFs are sampled from a few middle pages, read in a child process with
+    time and memory limits (:func:`sample_pdf_isolated`), which reads the
+    open file itself (on POSIX; elsewhere it is sent the bytes) and sends
+    back less than ``2 * max_chars`` characters. This
+    function sets no size cap; :func:`sample_confined`, which the tools use,
+    refuses a PDF above ``max_file_bytes`` first. ``chars`` is the text
     length, estimated from the part read when ``estimated`` is True.
     Blocking: call it from a worker thread in async code.
     """
     with path.open("rb") as fh:
-        return _sample_open(fh, path.suffix.lower() == ".pdf", path.stat().st_size, max_chars)
+        pdf = path.suffix.lower() == ".pdf"
+        return _sample_open(fh, pdf, path.stat().st_size, max_chars, rel=path.name)
 
 
 def _sample_open(
@@ -644,30 +671,28 @@ def _sample_open(
 def _pdf_sample(
     fh: BinaryIO, max_chars: int, *, rel: str = "", max_bytes: int | None = None
 ) -> tuple[str, int, bool]:
+    """A few middle pages of the PDF in ``fh``, read in a child process
+    that is handed the open file, within ``max_bytes``."""
     try:
-        import fitz  # PyMuPDF
-    except ImportError:
-        fitz = None
-    if fitz is not None:
-        with fitz.open(stream=_read_capped(fh, rel, max_bytes), filetype="pdf") as doc:
-            return _middle_pages(len(doc), lambda i: doc[i].get_text(sort=True), max_chars)
-    from pypdf import PdfReader
+        texts, lengths, count = sample_pdf_isolated(
+            fh,
+            name=rel,
+            max_chars=max_chars,
+            pages=_PDF_SAMPLE_PAGES,
+            max_bytes=max_bytes,
+        )
+    except PdfTooLargeError as exc:
+        raise _too_large(rel, exc.size, exc.max_bytes) from None
+    return _pages_sample(texts, lengths, count, max_chars)
 
-    # A file object: pypdf reads only the pages asked for.
-    reader = PdfReader(fh)
-    return _middle_pages(len(reader.pages), lambda i: reader.pages[i].extract_text(), max_chars)
 
-
-def _middle_pages(
-    count: int, page_text: Callable[[int], str | None], max_chars: int
+def _pages_sample(
+    texts: list[str], lengths: list[int], count: int, max_chars: int
 ) -> tuple[str, int, bool]:
-    texts: list[str] = []
-    first = count // 2
-    for i in range(first, min(first + _PDF_SAMPLE_PAGES, count)):
-        texts.append(page_text(i) or "")
-        if sum(len(t) for t in texts) >= max_chars:
-            break
-    text = "\n\n".join(texts)
-    estimated = len(texts) < count
-    chars = round(len(text) / len(texts) * count) if texts and estimated else len(text)
-    return middle_sample(text, max_chars), chars, estimated
+    """``(sample, chars, estimated)`` from the text of some of a PDF's
+    ``count`` pages, each perhaps cut, and their lengths before the cut:
+    ``chars`` is estimated from those lengths when pages were left out."""
+    read = sum(lengths) + 2 * max(len(lengths) - 1, 0)  # joined by "\n\n"
+    estimated = len(lengths) < count
+    chars = round(read / len(lengths) * count) if lengths and estimated else read
+    return middle_sample("\n\n".join(texts), max_chars), chars, estimated
