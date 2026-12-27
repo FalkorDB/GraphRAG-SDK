@@ -354,6 +354,32 @@ class TestStructuredIngest:
             "(Bob Jones, WORKS_AT, ORG-42)",
         ]
 
+    async def test_endpoints_sharing_a_name_are_told_apart_by_label(self, tmp_path, ctx: Context):
+        """``(Paris, WORKS_AT, Paris)`` reads as a self loop; the labels say it is not."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\nE-1,Paris,ORG-1,Paris\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = [
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        ]
+        assert facts == ["(Paris (Person), WORKS_AT, Paris (Organization))"]
+
     async def test_every_entity_is_linked_to_its_record(
         self, pipeline, employees_csv, ctx: Context
     ):

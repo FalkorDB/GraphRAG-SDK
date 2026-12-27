@@ -67,6 +67,12 @@ def record_chunk_uid(document_uid: str, record_key: str, occurrence: int = 0) ->
     return f"rec_{digest[:24]}"
 
 
+# Bumped when the edge ``fact`` text a row produces changes. Folded into the
+# content hash, so a table written under the old text is re-synced rather than
+# skipped as unchanged. 2: facts name the row's entities, not mapping aliases.
+_FACT_FORMAT = "2"
+
+
 def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._Hash:
     """Seed a digest with everything about a source other than its rows.
 
@@ -76,6 +82,7 @@ def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._H
     """
     digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
     digest.update(b"\x00columns\x00" + "\x1f".join(columns).encode("utf-8"))
+    digest.update(b"\x00facts\x00" + _FACT_FORMAT.encode("utf-8"))
     return digest
 
 
@@ -1154,6 +1161,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # Normalised once per source rather than once per record: for a large
         # table the difference is millions of redundant dict builds.
         node_columns = {node.handle: node.typed_properties for node in mapping.nodes}
+        labels = {node.handle: node.label for node in mapping.nodes}
         edge_columns = {
             (edge.type, edge.source, edge.target): edge.typed_properties for edge in mapping.edges
         }
@@ -1255,9 +1263,14 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     # A self loop means both aliases resolved to the same entity,
                     # which is a fact about the data, not an edge worth writing.
                     continue
+                source_name, target_name = fact_names[edge.source], fact_names[edge.target]
+                if source_name == target_name and labels[edge.source] != labels[edge.target]:
+                    # "(Paris, WORKS_AT, Paris)" reads as a self loop.
+                    source_name = f"{source_name} ({labels[edge.source]})"
+                    target_name = f"{target_name} ({labels[edge.target]})"
                 properties: dict[str, Any] = {
                     "rel_type": edge.type,
-                    "fact": f"({fact_names[edge.source]}, {edge.type}, {fact_names[edge.target]})",
+                    "fact": f"({source_name}, {edge.type}, {target_name})",
                     "source_chunk_ids": [chunk_uid],
                 }
                 for prop, column in edge_columns[(edge.type, edge.source, edge.target)].items():

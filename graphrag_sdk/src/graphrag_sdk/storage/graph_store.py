@@ -108,6 +108,14 @@ _JOIN_DESCRIPTION = (
     "n.descriptions = CASE WHEN size(d_all) > 1 THEN d_all ELSE null END"
 )
 
+# A RELATES write that changes an edge's ``fact`` takes the vector of the old
+# text off it: embed_relationships only embeds an edge with no embedding, so a
+# kept one would go on matching what the edge no longer says.
+_DROP_STALE_FACT_EMBEDDING = (
+    " SET r.embedding = CASE WHEN prev_fact IS NULL OR prev_fact = r.fact "
+    "THEN r.embedding ELSE null END"
+)
+
 
 def _mention_union(props: str) -> str:
     """What a mention-edge write does after its MERGE of ``r``: mark an edge
@@ -1286,13 +1294,15 @@ class GraphStore:
                         f"     coalesce(r.source_chunk_ids, []) AS old, "
                         f"     coalesce(item.properties.source_chunk_ids, []) AS contrib, "
                         f"     coalesce(r.structured_sources, []) AS old_sources, "
-                        f"     coalesce(item.properties.structured_sources, []) AS sources"
+                        f"     coalesce(item.properties.structured_sources, []) AS sources, "
+                        f"     r.fact AS prev_fact"
                         f"{old_snapshot} "
                         f"SET r += item.properties "
                         f"SET r.source_chunk_ids = old + [c IN contrib WHERE NOT c IN old], "
                         f"    r.structured_sources = old_sources + "
                         f"[s IN sources WHERE NOT s IN old_sources]"
                         f"{batch_snapshot}"
+                        f"{_DROP_STALE_FACT_EMBEDDING}"
                     )
                 elif rel_type == "MENTIONED_IN":
                     # A mention edge is the only record of what its chunk
@@ -1345,7 +1355,8 @@ class GraphStore:
                                 f"     coalesce(r.source_chunk_ids, []) AS old, "
                                 f"     coalesce($properties.source_chunk_ids, []) AS contrib, "
                                 f"     coalesce(r.structured_sources, []) AS old_sources, "
-                                f"     coalesce($properties.structured_sources, []) AS sources"
+                                f"     coalesce($properties.structured_sources, []) AS sources, "
+                                f"     r.fact AS prev_fact"
                                 f"{old_snapshot} "
                                 f"SET r += props "
                                 f"SET r.source_chunk_ids = old + "
@@ -1353,6 +1364,7 @@ class GraphStore:
                                 f"    r.structured_sources = old_sources + "
                                 f"[s IN sources WHERE NOT s IN old_sources]"
                                 f"{item_snapshot}"
+                                f"{_DROP_STALE_FACT_EMBEDDING}"
                             )
                         elif rel.type == "MENTIONED_IN":
                             q = (

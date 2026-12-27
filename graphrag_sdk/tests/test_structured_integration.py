@@ -22,10 +22,13 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
+from graphrag_sdk.ingestion.mapping import record_mapping_for
 from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
 
 ORGS = TableMapping(
@@ -2053,3 +2056,69 @@ class TestTheFinalizeReminderCountsTables:
 
         assert result.relationships_written == 1
         assert rag._docs_since_dedup == 0
+
+
+class TestAnEdgeFactFollowsItsRow:
+    """A table edge's ``fact`` names its row's entities, and its vector must say
+    the same thing as the text after a re-sync rewrites it."""
+
+    HEADER = "employee_id,full_name,age,job_title,org_id\n"
+
+    def _write(self, path, name: str) -> str:
+        path.write_text(f"{self.HEADER}E-1,{name},34,Engineer,ORG-42\n", encoding="utf-8")
+        return str(path)
+
+    async def _edge(self, rag):
+        return await _rows(
+            rag,
+            "MATCH (:Person)-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "RETURN r.fact, r.embedding IS NULL",
+        )
+
+    async def test_a_renamed_row_drops_the_vector_of_its_old_fact(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """finalize() only embeds an edge with no embedding, so a vector kept
+        across a rewritten fact would never be replaced."""
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
+        source = tmp_path / "employees.csv"
+        await rag.ingest(self._write(source, "Alice Smith"))
+        await rag.finalize()
+        assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", False]]
+
+        await rag.update(self._write(source, "Alice Jones"))
+
+        assert await self._edge(rag) == [["(Alice Jones, WORKS_AT, ORG-42)", True]]
+        await rag.close()
+
+    async def test_an_unchanged_table_from_before_row_facts_is_rewritten(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """A graph written when facts were the mapping aliases holds the hash of
+        the same rows; matching it would keep the alias facts forever."""
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
+        source = tmp_path / "employees.csv"
+        path = self._write(source, "Alice Smith")
+        await rag.ingest(path)
+        await rag.finalize()
+
+        # The hash an SDK that wrote alias facts recorded for these rows.
+        columns = self.HEADER.strip().split(",")
+        legacy = hashlib.sha256(record_mapping_for(EMPLOYEES).fingerprint.encode("utf-8"))
+        legacy.update(b"\x00columns\x00" + "\x1f".join(columns).encode("utf-8"))
+        legacy.update(b"\x00row\x00")
+        for column, value in zip(columns, "E-1,Alice Smith,34,Engineer,ORG-42".split(",")):
+            legacy.update(f"{column}={value}\x1f".encode())
+        await _rows(
+            rag,
+            "MATCH (d:Document) SET d.content_hash = $hash "
+            "WITH d MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "SET r.fact = '(Person, WORKS_AT, Organization)'",
+            {"hash": legacy.hexdigest()},
+        )
+
+        result = await rag.update(path)
+
+        assert result.no_op is False
+        assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", True]]
+        await rag.close()
