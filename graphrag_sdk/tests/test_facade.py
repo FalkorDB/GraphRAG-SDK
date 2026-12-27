@@ -1640,11 +1640,19 @@ class TestDocumentLock:
         assert graphrag._document_locks == {}
 
     async def test_a_failed_ingest_lets_the_next_one_in(self, graphrag):
-        with pytest.raises(RuntimeError):
+        import asyncio
+
+        async def fail_holding_it() -> None:
             async with graphrag._document_lock("d"):
                 raise RuntimeError("boom")
-        async with graphrag._document_lock("d"):
-            pass
+
+        async def take_it() -> None:
+            async with graphrag._document_lock("d"):
+                pass
+
+        with pytest.raises(RuntimeError):
+            await fail_holding_it()
+        await asyncio.wait_for(take_it(), timeout=1)  # hangs if the failure kept it
         assert graphrag._document_locks == {}
 
 
