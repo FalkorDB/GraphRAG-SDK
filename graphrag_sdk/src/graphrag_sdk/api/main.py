@@ -372,7 +372,7 @@ class GraphRAG:
         self._config_validated = False
         self._config_validate_task: asyncio.Task[None] | None = None
         self._config_validate_loop: asyncio.AbstractEventLoop | None = None
-        self._config_validate_waiters: dict[asyncio.Task[None], int] = {}
+        self._config_validate_waiters: dict[asyncio.Task[None], set[object]] = {}
         self._config_validate_generation: int = 0
         # Per-call strategies currently lent the facade's ontology by
         # retrieve(), with how many calls are using each.
@@ -5710,16 +5710,19 @@ class GraphRAG:
             if ctx.latency_budget_ms is not None:
                 timeout = ctx.provider_timeout_seconds("graph config validation")
 
+        waiter = object()
         loop = asyncio.get_running_loop()
         task = self._config_validate_task
         if task is None or task.done() or self._config_validate_loop is not loop:
             gen = self._config_validate_generation
-            task = loop.create_task(self._run_validate_graph_config(gen, creator_ctx=ctx))
+            task = loop.create_task(
+                self._run_validate_graph_config(gen, creator_ctx=ctx, creator_waiter=waiter)
+            )
             task.add_done_callback(self._consume_task_exception)
             self._config_validate_task = task
             self._config_validate_loop = loop
 
-        self._config_validate_waiters[task] = self._config_validate_waiters.get(task, 0) + 1
+        self._config_validate_waiters.setdefault(task, set()).add(waiter)
         try:
             if timeout is not None:
                 await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
@@ -5732,23 +5735,30 @@ class GraphRAG:
                 f"(elapsed={ctx.elapsed_ms:.1f}ms, budget={ctx.latency_budget_ms:.1f}ms)"
             ) from exc
         finally:
-            remaining = self._config_validate_waiters.get(task, 1) - 1
-            if remaining <= 0:
-                self._config_validate_waiters.pop(task, None)
-                if not task.done():
-                    if self._config_validate_task is task:
-                        self._config_validate_task = None
-                        self._config_validate_loop = None
-                    task.cancel()
-            else:
-                self._config_validate_waiters[task] = remaining
+            waiters = self._config_validate_waiters.get(task)
+            if waiters is not None:
+                waiters.discard(waiter)
+                if not waiters:
+                    self._config_validate_waiters.pop(task, None)
+                    if not task.done():
+                        if self._config_validate_task is task:
+                            self._config_validate_task = None
+                            self._config_validate_loop = None
+                        task.cancel()
 
     async def _run_validate_graph_config(
-        self, generation: int, *, creator_ctx: Context | None = None
+        self,
+        generation: int,
+        *,
+        creator_ctx: Context | None = None,
+        creator_waiter: object | None = None,
     ) -> None:
         """Execute one shared validation attempt and clear the in-flight slot."""
         try:
-            validated = await self._validate_graph_config_once(creator_ctx=creator_ctx)
+            validated = await self._validate_graph_config_once(
+                creator_ctx=creator_ctx,
+                creator_waiter=creator_waiter,
+            )
             if validated and self._config_validate_generation == generation:
                 self._config_validated = True
         finally:
@@ -5756,7 +5766,12 @@ class GraphRAG:
                 self._config_validate_task = None
                 self._config_validate_loop = None
 
-    async def _validate_graph_config_once(self, *, creator_ctx: Context | None = None) -> bool:
+    async def _validate_graph_config_once(
+        self,
+        *,
+        creator_ctx: Context | None = None,
+        creator_waiter: object | None = None,
+    ) -> bool:
         """Run config query + embedder probe once (unbudgeted); return True if validated."""
 
         try:
@@ -5809,8 +5824,9 @@ class GraphRAG:
         current_task = asyncio.current_task()
         if (
             creator_ctx is not None
+            and creator_waiter is not None
             and current_task is not None
-            and self._config_validate_waiters.get(current_task, 0) <= 1
+            and self._config_validate_waiters.get(current_task) == {creator_waiter}
         ):
             creator_ctx.ensure_budget("graph config embedder probe")
         try:

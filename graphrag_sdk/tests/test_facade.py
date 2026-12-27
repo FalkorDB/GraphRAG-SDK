@@ -1782,6 +1782,38 @@ class TestGraphRAGConfigNode:
 
         assert g._config_validated is False
 
+    async def test_concurrent_validate_graph_config_creator_expires_during_query_raw(
+        self, mock_conn
+    ):
+        """If creator A expires during query_raw while unbudgeted B waits, B still succeeds."""
+        llm = MockLLM(responses=["unused"])
+        embedder = MockEmbedder(dimension=8)
+        query_started = asyncio.Event()
+        release_query = asyncio.Event()
+
+        async def query_raw(*args, **kwargs):
+            query_started.set()
+            await release_query.wait()
+            return MagicMock(result_set=[])
+
+        g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
+        g._graph_store.query_raw = query_raw
+
+        task_a = asyncio.create_task(
+            g._validate_graph_config(ctx=Context(latency_budget_ms=25.0))
+        )
+        await query_started.wait()
+        task_b = asyncio.create_task(g._validate_graph_config(ctx=None))
+        await asyncio.sleep(0)
+
+        # Let creator A time out before query_raw completes; only unbudgeted B remains.
+        with pytest.raises(LatencyBudgetExceededError):
+            await task_a
+        release_query.set()
+        await task_b
+
+        assert g._config_validated is True
+
     async def test_validate_graph_config_cancelled_creator_does_not_block_next_caller(
         self, mock_conn
     ):
