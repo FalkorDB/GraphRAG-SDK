@@ -979,9 +979,9 @@ class LLMExtractor(EntityExtractor):
             response.content, entity_types, source_chunk_id, self._threshold
         )
         if malformed:
-            # Raised, not returned empty: a caller (GraphExtraction, the
-            # composite extractor) already counts a raising extractor as a
-            # failed chunk, and an empty list would read as "found nothing".
+            # Raised, not returned empty: GraphExtraction counts a raising
+            # extractor as a failed chunk, and an empty list would read as
+            # "found nothing".
             raise ExtractionError(
                 f"LLM NER returned a malformed entities field for chunk {source_chunk_id}"
             )
