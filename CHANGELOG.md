@@ -5,16 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Unreleased changes are kept as fragments in [`changelog.d/`](changelog.d/README.md)
+and collected here at release time. Don't edit this file in a pull request.
+
 ## [Unreleased]
 
 ### Fixed
 
-- **A passage whose embedding failed no longer outranks valid passages in
-  reranking** ([#451](https://github.com/FalkorDB/GraphRAG-SDK/issues/451)).
-  A failed embedding (`[]`) scored 0, above every passage with a negative
-  cosine similarity, in chunk reranking when no candidate had a stored vector
-  and in `CosineReranker`. It now ranks last, also below one that scores
-  exactly -1.0, and `CosineReranker` reports its `score` as `None`.
+- **Extraction keeps large `INTEGER` attributes exact**
+  ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers and integer
+  strings above 2^53 are no longer rounded, and those outside the signed 64-bit range are
+  dropped. Decimal strings are still converted through `float` before the range check.
 
 ## [1.9.0]
 
