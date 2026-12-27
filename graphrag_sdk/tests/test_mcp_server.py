@@ -22,6 +22,7 @@ from graphrag_sdk.core.exceptions import (
     IngestionError,
     LatencyBudgetExceededError,
     LLMError,
+    LLMTimeoutError,
     ModelLoadError,
     RetrieverError,
 )
@@ -598,6 +599,31 @@ class TestWrappedErrors:
         assert "could not be reached (ConnectionError)" in describe_error("ingest", direct)
         slow = self._raised_from(DatabaseError("Node upsert failed"), TimeoutError())
         assert "ran out of time (TimeoutError)" in describe_error("ingest", slow)
+
+    def test_an_ingest_that_ran_out_of_time_is_not_told_to_narrow_retrieval(self):
+        """``ingest`` has no top_k or paths: the pipeline wraps a timeout as an
+        ``IngestionError``, and the advice must be one ingest can follow."""
+        slow = self._raised_from(IngestionError("Pipeline failed"), LLMTimeoutError("slow"))
+        text = describe_error("ingest", slow)
+        assert "ran out of time (LLMTimeoutError)" in text
+        assert "top_k" not in text and "paths" not in text
+        assert "ingest less at a time" in text
+        assert "top_k" in describe_error("retrieve", slow)
+
+    def test_a_connection_error_under_another_error_is_not_blamed_on_the_database(self):
+        """A built-in ConnectionError names no service; only one raised
+        directly or under a DatabaseError is the database's."""
+        for outer in (RetrieverError("x"), IngestionError("Pipeline failed"), ValueError("x")):
+            wrapped = self._raised_from(outer, ConnectionRefusedError("refused"))
+            text = describe_error("retrieve", wrapped)
+            assert "a network connection failed (ConnectionRefusedError)" in text
+            assert "could not be reached" not in text and "FalkorDB is running" not in text
+        upsert = self._raised_from(
+            DatabaseError("Node upsert failed"), ConnectionRefusedError("refused")
+        )
+        assert "could not be reached (ConnectionRefusedError)" in describe_error("ingest", upsert)
+        direct = describe_error("ingest", ConnectionRefusedError("refused"))
+        assert "could not be reached (ConnectionRefusedError)" in direct
 
     def test_a_query_the_server_rejected_is_not_reported_as_an_outage(self):
         rejected = self._raised_from(

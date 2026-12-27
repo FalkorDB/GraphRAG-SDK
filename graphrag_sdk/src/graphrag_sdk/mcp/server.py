@@ -417,9 +417,13 @@ def _raised_from(exc: BaseException) -> Iterator[BaseException]:
         current = current.__cause__
 
 
-def _cause_advice(name: str, exc: BaseException) -> tuple[str, str] | None:
+def _cause_advice(name: str, exc: BaseException, *, database: bool) -> tuple[str, str] | None:
     """The message and hint for an error whose family says what went wrong:
-    time, the model provider, the database or the extraction model."""
+    time, the model provider, the database or the extraction model.
+
+    A built-in ``ConnectionError`` names no service: it is blamed on the
+    database only when ``database`` says it came from there.
+    """
     kind = type(exc).__name__
     root = (type(exc).__module__ or "").split(".")[0]
     # Before the provider family: EmbeddingTimeoutError is an EmbeddingError,
@@ -434,10 +438,11 @@ def _cause_advice(name: str, exc: BaseException) -> tuple[str, str] | None:
             asyncio.TimeoutError,
         ),
     ):
-        return (
-            f"{name} ran out of time ({kind}).",
-            "Narrow the call (smaller top_k, fewer paths) and retry.",
-        )
+        if name == "ingest":
+            hint = "Retry once; if it runs out of time again, ingest less at a time."
+        else:
+            hint = "Narrow the call (smaller top_k, fewer paths) and retry."
+        return (f"{name} ran out of time ({kind}).", hint)
     if isinstance(exc, (LLMError, EmbeddingError)) or root in _PROVIDER_MODULES:
         return (
             f"{name} failed: the model provider returned an error ({kind}).",
@@ -445,10 +450,20 @@ def _cause_advice(name: str, exc: BaseException) -> tuple[str, str] | None:
             "details are in the server log). status and get_ontology need no "
             "model and still work.",
         )
-    if isinstance(exc, (DatabaseUnavailableError, ConnectionError)) or root in _DATABASE_MODULES:
+    if (
+        isinstance(exc, DatabaseUnavailableError)
+        or root in _DATABASE_MODULES
+        or (database and isinstance(exc, ConnectionError))
+    ):
         return (
             f"{name} failed: the graph database could not be reached ({kind}).",
             "Check that FalkorDB is running and the server can reach it, then retry.",
+        )
+    if isinstance(exc, ConnectionError):
+        return (
+            f"{name} failed: a network connection failed ({kind}).",
+            "Check that the server can reach the services it uses (graph database, "
+            "model provider; details are in the server log), then retry.",
         )
     if isinstance(exc, DatabaseError):
         return (
@@ -493,7 +508,9 @@ def describe_error(name: str, exc: BaseException) -> str:
     """
     query_failed: tuple[str, str] | None = None
     for link in _raised_from(exc):
-        advice = _cause_advice(name, link)
+        # A ConnectionError raised directly, or under a DatabaseError, is the
+        # database's; under any other error it could be any service's.
+        advice = _cause_advice(name, link, database=link is exc or query_failed is not None)
         # Under a DatabaseError, the server's own reply is the rejection that
         # error already reports, not a sign the database is down.
         if advice is None or (query_failed is not None and _server_reply(link)):
