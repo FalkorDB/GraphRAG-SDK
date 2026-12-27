@@ -494,6 +494,17 @@ class TestReadTools:
             "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2023]"
         ]
 
+    def test_a_long_fact_key_takes_linear_time(self):
+        import time
+
+        from graphrag_sdk.tools.toolkit import _short_fact
+
+        raw = "Alice —[WORKS_AT]→ Acme: Engineer" + " " * 100_000 + "since 2020"
+        started = time.perf_counter()
+        _, key = _short_fact(raw)
+        assert time.perf_counter() - started < 0.5
+        assert key is not None and key[3].endswith("since 2020")
+
     async def test_retrieve_nothing_found_hint(self, toolkit, monkeypatch):
         async def none(*a, **k):
             return {}

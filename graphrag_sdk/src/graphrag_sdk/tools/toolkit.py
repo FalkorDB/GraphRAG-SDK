@@ -284,8 +284,21 @@ def _label_error(label: str, *, entity: bool) -> ToolError | None:
 
 
 _FACT_RE = re.compile(r"^(.+?) —\[([^\]]+)\]→ (.+?)(?:: (.*))?$", re.S)
-# A fact line's trailing edge values, ``evidence [table__col: value; ...]``.
-_FACT_VALUES_RE = re.compile(r"^(.*?)\s*\[([^\[\]:]*__[^\[\]:]*: [^\[\]]*)\]$", re.S)
+
+
+def _split_fact_values(said: str) -> tuple[str, str] | None:
+    """``evidence [table__col: value; ...]`` as ``(evidence, values)``, else None.
+
+    Found with ``rfind`` rather than a regex, so a long fact takes linear time.
+    """
+    if not said.endswith("]"):
+        return None
+    at = said.rfind("[")
+    values = said[at + 1 : -1]
+    key, colon, rest = values.partition(":")
+    if at < 0 or "]" in values or not colon or "__" not in key or not rest.startswith(" "):
+        return None
+    return said[:at].strip(), values
 
 
 def _short_fact(raw: str) -> tuple[str, tuple[str, str, str, str] | None]:
@@ -306,8 +319,8 @@ def _short_fact(raw: str) -> tuple[str, tuple[str, str, str, str] | None]:
     # The walk writes an edge's values as ``evidence; k: v``, so the key
     # does too: the same edge found both ways is then shown once.
     said = body.strip()
-    if values := _FACT_VALUES_RE.match(said):
-        said = "; ".join(p for p in (values.group(1).strip(), values.group(2)) if p)
+    if split := _split_fact_values(said):
+        said = "; ".join(p for p in split if p)
     return text, (src.lower(), rel_type, tgt.lower(), said)
 
 
