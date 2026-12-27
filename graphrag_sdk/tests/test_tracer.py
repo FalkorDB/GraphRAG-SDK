@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import threading
 import time
 
@@ -179,6 +180,7 @@ class TestConcurrentTracing:
         assert a_open.wait(timeout=5)
         for thread in threads:
             thread.join(timeout=10)
+            assert not thread.is_alive()
 
         assert not errors
         roots = {span.name: span for span in t.completed_spans}
@@ -207,3 +209,27 @@ class TestConcurrentTracing:
         assert set(roots) == {"a", "b"}
         assert [child.name for child in roots["a"].children] == ["a.child"]
         assert roots["b"].children == []
+
+    async def test_span_closed_in_another_task_is_recorded(self):
+        t = Tracer()
+        cm = t.span("handoff")
+
+        async def open_span() -> None:
+            cm.__enter__()
+
+        async def close_span() -> None:
+            cm.__exit__(None, None, None)
+
+        await asyncio.create_task(open_span())
+        await asyncio.create_task(close_span())
+
+        with t.span("after"):
+            pass
+
+        assert [span.name for span in t.completed_spans] == ["handoff", "after"]
+
+    def test_reset_does_not_grow_the_context(self):
+        before = len(contextvars.copy_context())
+        for _ in range(100):
+            Tracer().reset()
+        assert len(contextvars.copy_context()) <= before + 1
