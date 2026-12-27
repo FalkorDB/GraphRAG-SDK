@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from graphrag_sdk.core.exceptions import DatabaseError
 from graphrag_sdk.core.providers import Embedder
 
 from .conftest import falkordb_test_server
@@ -414,6 +415,44 @@ class TestIncrementalUpdateInvariants:
         assert pending.result_set == [[0]]
         # The recorded hash is the empty text's: the same file is now a no-op.
         assert (await rag.update(str(path), document_id="doc-A", resolver=resolver)).no_op
+
+    async def test_update_with_no_chunks_from_nonempty_text_keeps_document(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path
+    ):
+        """Non-empty text that a chunker turns into no chunks is not an empty
+        document: update() must fail and keep the old content, without
+        recording the new hash."""
+        from graphrag_sdk.ingestion.chunking_strategies.callable_chunking import (
+            CallableChunking,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        resolver = ExactMatchResolution()
+        llm = scripted_llm([("Carol", "Person", "Original entity")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        path = tmp_path / "notes.txt"
+        path.write_text("Carol is here.", encoding="utf-8")
+        await rag.ingest(str(path), document_id="doc-A", resolver=resolver)
+        old_hash = (
+            await rag._graph_store.query_raw(
+                "MATCH (d:Document {id: 'doc-A'}) RETURN d.content_hash"
+            )
+        ).result_set
+
+        path.write_text("Carol has left.", encoding="utf-8")
+        drop_all = CallableChunking(lambda text: [])
+        with pytest.raises(DatabaseError, match="mark_pending_committed"):
+            await rag.update(str(path), document_id="doc-A", chunker=drop_all, resolver=resolver)
+
+        assert await _entity_count(rag, "Carol") == 1
+        rows = await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'doc-A'}) "
+            "OPTIONAL MATCH (d)-[:PART_OF]->(c:Chunk) "
+            "RETURN d.content_hash, count(c)"
+        )
+        assert rows.result_set == [[old_hash[0][0], 1]]
 
     async def test_concurrent_updates_preserve_shared_entity(
         self, real_falkordb_rag_factory, scripted_llm, resolver

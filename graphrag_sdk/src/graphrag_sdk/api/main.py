@@ -4763,10 +4763,12 @@ class GraphRAG:
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
-            if not pipeline_result.chunks_indexed:
-                # Text that chunks to nothing (an empty file) writes no
+            if not pipeline_result.chunks_indexed and not loaded_text.lstrip("\ufeff").strip():
+                # Empty text (an empty file) chunks to nothing and writes no
                 # Document, so write the pending one: the cutover then
-                # replaces the old content with an empty document.
+                # replaces the old content with an empty document. Non-empty
+                # text with no chunks (a chunker that dropped every passage)
+                # still fails the commit and keeps the old content.
                 await pipeline._build_lexical_graph(
                     pipeline_result.document_info, TextChunks(), ctx
                 )
