@@ -388,6 +388,37 @@ class TestTransientEmbeddingError:
         # A plural unit after the number is still a count.
         assert is_transient_embedding_error(Exception("the input has 401 tokens")) is True
 
+    def test_forbidden_content_in_a_bad_request_is_not_a_credential_failure(self):
+        """A 400 that refuses one input for its content splits the batch so the
+        other inputs are still embedded; only a 403 or a bare "Forbidden" reply
+        is a credential failure."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _BadRequest(Exception):
+            status_code = 400
+
+        class _Forbidden(Exception):
+            status_code = 403
+
+        message = "input contains forbidden characters"
+        assert is_transient_embedding_error(_BadRequest(message)) is True
+        assert is_transient_embedding_error(Exception(message)) is True
+        assert is_transient_embedding_error(_Forbidden(message)) is False
+        assert is_transient_embedding_error(Exception("Forbidden")) is False
+
+    def test_a_credential_word_before_the_unit_does_not_make_a_count(self):
+        """``401 invalid bearer tokens`` is a credential failure, with or without
+        the status on the exception; ``401 input tokens`` is still a count."""
+        from graphrag_sdk.core.providers._retry import is_transient_embedding_error
+
+        class _Unauthorized(Exception):
+            status_code = 401
+
+        message = "401 invalid bearer tokens"
+        assert is_transient_embedding_error(_Unauthorized(message)) is False
+        assert is_transient_embedding_error(Exception(message)) is False
+        assert is_transient_embedding_error(Exception("the input has 401 input tokens")) is True
+
     @pytest.mark.parametrize(
         "message",
         [
