@@ -656,7 +656,7 @@ def _sample_open(
     window = max(_WINDOW_FACTOR * max_chars, _MIN_WINDOW_BYTES)
     if size <= window:
         # Bounded by the window: a file that grew since fstat is not read whole.
-        text = fh.read(window).decode("utf-8", errors="replace")
+        text = fh.read(window).decode("utf-8-sig", errors="replace")
         return middle_sample(text, max_chars), len(text), False
     fh.seek((size - window) // 2)
     raw = fh.read(window)
