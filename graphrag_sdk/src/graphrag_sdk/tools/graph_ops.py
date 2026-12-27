@@ -7,13 +7,36 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from graphrag_sdk.core.connection import is_database_fault, is_missing_graph_error
+from graphrag_sdk.core.exceptions import DatabaseError
 from graphrag_sdk.storage import system_store
 from graphrag_sdk.storage.graph_store import GraphStore
+from graphrag_sdk.utils.cypher import cosine_distance, not_a_vector
 
 logger = logging.getLogger(__name__)
 
-#: Properties never returned to a caller: vectors and bulky bookkeeping.
-_BULKY_PROPS = frozenset({"source_chunk_ids", "spans"})
+#: Properties never returned to a caller: vectors and bulky bookkeeping —
+#: among it the description's piece count, and an earlier version's
+#: ``descriptions`` list, the same text as the ``description`` every card
+#: already shows.
+_BULKY_PROPS = frozenset({"source_chunk_ids", "spans", "descriptions", "description_piece_count"})
+#: An entity card's properties also leave out what the card already shows or
+#: what only the SDK reads: the bulky properties above, description, dedup
+#: and table bookkeeping, and the extracted ``type`` (the card's label).
+#: ``aliases`` stay: a question may use them.
+_CARD_HIDDEN_PROPS = _BULKY_PROPS | frozenset(
+    {
+        "description_summarised",
+        "merged_labels",
+        "is_stub",
+        "entity_key",
+        "type",
+        "mention_edge_count",
+    }
+)
+_DROPPED_SUFFIX = "__dropped"
+#: Longest entity description on a card; retrieval's entity section uses the same.
+_MAX_CARD_DESCRIPTION_CHARS = 400
 #: Keys of the SDK's ``__GraphRAGConfig__`` node (never shown).
 _CONFIG_KEYS = frozenset({"sdk_version", "embedding_dimension"})
 #: ``kind`` values of the SDK's ``__GraphRAGProcessing__`` records.
@@ -41,12 +64,6 @@ class NoGraph:
     result_set: list[Any] = []
 
 
-def _is_missing_graph(exc: Exception) -> bool:
-    # FalkorDB answers any query on a graph key that was never written with
-    # "Invalid graph operation on empty key"; for a read that is just no rows.
-    return "empty key" in str(exc)
-
-
 async def graph_exists(store: Any) -> bool | None:
     """Whether the graph key exists: ``False`` only when FalkorDB says it was
     never written, ``None`` when another error leaves it unknown. Read-only,
@@ -54,7 +71,7 @@ async def graph_exists(store: Any) -> bool | None:
     try:
         await store.query_raw("RETURN 1", {}, read_only=True)
     except Exception as exc:
-        return False if _is_missing_graph(exc) else None
+        return False if is_missing_graph_error(exc) else None
     return True
 
 
@@ -62,7 +79,7 @@ async def _read(store: Any, cypher: str, params: dict[str, Any] | None = None) -
     try:
         return await store.query_raw(cypher, params or {}, read_only=True)
     except Exception as exc:
-        if _is_missing_graph(exc):
+        if is_missing_graph_error(exc):
             return NoGraph()
         raise
 
@@ -126,6 +143,23 @@ def _path_text(path: Any, max_chars: int) -> str:
         arrow = f"-[{rel}]->" if forward else f"<-[{rel}]-"
         text += arrow + (f"({name(nxt)})" if nxt is not None else "()")
     return to_jsonable(text, max_chars=max_chars)
+
+
+def _edge_value_text(value: Any, max_chars: int = 300) -> str:
+    """A relationship table's column value as text, ``""`` when there is
+    nothing to show. A list reads as its items, joined, and stops once past
+    ``max_chars``; a vector is omitted, as in ``to_jsonable``."""
+    if isinstance(value, list | tuple) and not _is_vector(value):
+        text = ""
+        for v in value:
+            if item := _edge_value_text(v, max_chars):
+                text = f"{text}, {item}" if text else item
+                if len(text) > max_chars:
+                    break
+        value = text
+    if isinstance(value, str | int | float | bool):
+        return str(to_jsonable(value, max_chars=max_chars))
+    return ""
 
 
 def to_jsonable(value: Any, *, max_chars: int = MAX_CELL_CHARS) -> Any:
@@ -228,13 +262,22 @@ async def enrich_entities(store: Any, entity_ids: list[str]) -> dict[str, dict[s
         eid, name, desc, labels, props = (list(row) + [None] * 5)[:5]
         clean = to_jsonable(props or {}, max_chars=300)
         if isinstance(clean, dict):
-            for key in ("id", "name", "description"):
-                clean.pop(key, None)
+            clean = {
+                k: v
+                for k, v in clean.items()
+                if k not in ("id", "name", "description")
+                and k not in _CARD_HIDDEN_PROPS
+                and not k.endswith(_DROPPED_SUFFIX)
+            }
+        desc = str(desc).strip() if desc else ""
+        if len(desc) > _MAX_CARD_DESCRIPTION_CHARS:
+            cut = desc[:_MAX_CARD_DESCRIPTION_CHARS].rsplit(" ", 1)[0]
+            desc = (cut or desc[:_MAX_CARD_DESCRIPTION_CHARS]) + " …"
         cards[str(eid)] = {
             "id": str(eid),
             "name": str(name or ""),
-            "label": next(iter(_public_labels(labels)), ""),
-            "description": str(desc) if desc else None,
+            "label": ", ".join(_public_labels(labels)),
+            "description": desc or None,
             "properties": clean if isinstance(clean, dict) else {},
         }
     return cards
@@ -260,6 +303,33 @@ def fact_body(fact: str, rel_type: str) -> str:
     return fact
 
 
+#: Distance of an edge without an embedding, or with one that is not a vector:
+#: after every cosine distance (at most 2.0).
+_UNEMBEDDED_DISTANCE = 3.0
+
+
+def _triples_query(distance: str, where: str = "") -> str:
+    """One hop of :func:`expand_triples`, closest ``$limit`` edges first."""
+    extra = f"AND {where} " if where else ""
+    return (
+        "MATCH (a:__Entity__)-[r:RELATES]-(b:__Entity__) "
+        "WHERE a.id IN $ids AND NOT ID(r) IN $seen_edges "
+        "AND (NOT b.id IN $ids OR a.id <= b.id) "
+        f"{extra}"
+        "WITH r, b, coalesce(startNode(r).name, r.src_name, startNode(r).id) AS src, "
+        "coalesce(endNode(r).name, r.tgt_name, endNode(r).id) AS tgt, "
+        f"{distance} AS dist "
+        # The edge's evidence, else its fact (whose "(src, TYPE, tgt): "
+        # prefix fact_body drops: it repeats extraction-time names).
+        "RETURN src, r.rel_type, tgt, "
+        "CASE WHEN trim(coalesce(r.description, '')) <> '' THEN r.description "
+        "ELSE coalesce(r.fact, '') END, b.id, ID(r), "
+        "[k IN keys(r) WHERE k CONTAINS '__' AND NOT k ENDS WITH '__dropped' | [k, r[k]]] "
+        "ORDER BY dist, src, r.rel_type, tgt, b.id, ID(r) "
+        "LIMIT $limit"
+    )
+
+
 async def expand_triples(
     store: Any,
     seed_ids: list[str],
@@ -267,14 +337,17 @@ async def expand_triples(
     hops: int,
     cap: int = 60,
     per_hop_limit: int | None = None,
+    query_vector: list[float] | None = None,
 ) -> list[dict[str, str]]:
     """``{source, type, target, fact}`` RELATES edges around ``seed_ids``, hop by hop.
 
-    Never builds a variable-length pattern from caller input. Direction comes
-    from the edge's own ``src_name`` / ``tgt_name`` (or, for edges written
-    without them, the stored endpoints), so one undirected query per hop is
-    enough. Edges an earlier hop returned are excluded before the ``LIMIT``,
-    so walking back along them cannot use up a hop's budget, and an edge
+    Never builds a variable-length pattern from caller input. Direction and
+    names come from the edge's endpoints as they are now: a dedup merge moves
+    an edge onto the surviving entity but leaves the extraction-time
+    ``src_name`` / ``tgt_name`` on it, so those are only the fallback for an
+    endpoint with no name. One undirected query per hop is enough. Edges an
+    earlier hop returned are excluded before the ``LIMIT``, so walking back
+    along them cannot use up a hop's budget, and an edge
     between two frontier entities is matched once, not twice.
 
     Each hop gets an even share of what is left of ``cap`` (at least one
@@ -282,9 +355,46 @@ async def expand_triples(
     hop gets to run; whatever a hop does not use rolls forward to the next.
     ``per_hop_limit`` caps a hop further. An endpoint with no ``name`` is
     shown by its stored id.
+
+    With ``query_vector`` each hop keeps the edges closest to the question
+    (by the edge embedding ``finalize()`` writes; an edge without one comes
+    after every embedded edge), so the cap keeps what is relevant rather
+    than what sorts first. A relationship table's own edges have no
+    embedding, so a hop of 5 rows or more keeps up to a fifth of its rows
+    for those edges. A relationship table's own values (its signed
+    columns) are shown in ``fact``; its stored fact is only a template.
+    An edge whose embedding is not a vector (a list a client wrote back)
+    counts as one without an embedding. If FalkorDB still rejects the
+    ranked query (an edge embedding of another dimension than the
+    question's), the walk starts again unranked instead of failing.
     """
+    if query_vector is not None:
+        try:
+            return await _walk_triples(store, seed_ids, hops, cap, per_hop_limit, query_vector)
+        except DatabaseError as exc:
+            if is_database_fault(exc):
+                raise
+            logger.warning(
+                "The relation walk could not rank edges by the question, so it walks "
+                "them unranked: %s. An edge embedding of another dimension than the "
+                "question's (another embedding model) does this; embed the graph's "
+                "edges again with the current model.",
+                exc,
+            )
+    return await _walk_triples(store, seed_ids, hops, cap, per_hop_limit, None)
+
+
+async def _walk_triples(
+    store: Any,
+    seed_ids: list[str],
+    hops: int,
+    cap: int,
+    per_hop_limit: int | None,
+    query_vector: list[float] | None,
+) -> list[dict[str, str]]:
+    """The walk :func:`expand_triples` describes."""
     triples: list[dict[str, str]] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     seen_edges: list[int] = []
     visited = set(seed_ids)
     frontier = list(seed_ids)
@@ -296,27 +406,49 @@ async def expand_triples(
         limit = max(1, left // (hops - hop))
         if per_hop_limit is not None:
             limit = min(limit, per_hop_limit)
-        result = await _read(
-            store,
-            "MATCH (a:__Entity__)-[r:RELATES]-(b:__Entity__) "
-            "WHERE a.id IN $ids AND NOT ID(r) IN $seen_edges "
-            "AND (NOT b.id IN $ids OR a.id <= b.id) "
-            "WITH r, b, coalesce(r.src_name, startNode(r).name, startNode(r).id) AS src, "
-            "coalesce(r.tgt_name, endNode(r).name, endNode(r).id) AS tgt "
-            "RETURN src, r.rel_type, tgt, "
-            "coalesce(r.fact, r.description, ''), b.id, ID(r) "
-            "ORDER BY src, r.rel_type, tgt "
-            "LIMIT $limit",
-            {"ids": frontier, "seen_edges": list(seen_edges), "limit": limit},
-        )
+        params: dict[str, Any] = {"ids": frontier, "seen_edges": list(seen_edges)}
+        if query_vector is not None:
+            distance = cosine_distance("r.embedding", "qv", _UNEMBEDDED_DISTANCE)
+            params["qv"] = query_vector
+        else:
+            distance = "0.0"
+        rows = _rows(await _read(store, _triples_query(distance), {**params, "limit": limit}))
+        if query_vector is not None and limit >= 5:
+            # finalize() never embeds a relationship table's own edges, so the
+            # ranked query puts them last; up to a fifth of the hop's rows
+            # are kept for them, so document edges cannot hide table values.
+            got = {row[5] for row in rows if len(row) > 5}
+            extra = [
+                row
+                for row in _rows(
+                    await _read(
+                        store,
+                        _triples_query(str(_UNEMBEDDED_DISTANCE), not_a_vector("r.embedding")),
+                        {**params, "limit": limit // 5},
+                    )
+                )
+                if len(row) > 5 and row[5] not in got
+            ]
+            if extra:
+                rows = rows[: max(0, limit - len(extra))] + extra
         next_frontier: list[str] = []
-        for row in _rows(result):
+        for row in rows:
             src, rel_type, tgt = row[0] or "", row[1] or "", row[2] or ""
             fact = row[3] if len(row) > 3 else ""
             other = row[4] if len(row) > 4 else ""
             if len(row) > 5 and isinstance(row[5], int):
                 seen_edges.append(row[5])
-            key = (str(src).lower(), str(rel_type), str(tgt).lower())
+            values = "; ".join(
+                f"{k}: {text}"
+                for k, v in sorted(row[6] if len(row) > 6 and row[6] else [])
+                if (text := _edge_value_text(v))
+            )
+            shown_fact = "; ".join(
+                p for p in (fact_body(str(fact or ""), str(rel_type)), values) if p
+            )
+            # By what the line says: two same-name entities' edges with
+            # different evidence or values both stay.
+            key = (str(src).lower(), str(rel_type), str(tgt).lower(), shown_fact)
             if src and rel_type and tgt and key not in seen:
                 seen.add(key)
                 triples.append(
@@ -324,7 +456,7 @@ async def expand_triples(
                         "source": str(src),
                         "type": str(rel_type),
                         "target": str(tgt),
-                        "fact": fact_body(str(fact or ""), str(rel_type)),
+                        "fact": shown_fact,
                     }
                 )
             if other and other not in visited:

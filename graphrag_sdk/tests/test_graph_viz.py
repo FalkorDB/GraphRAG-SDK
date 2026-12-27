@@ -20,9 +20,9 @@ class TestGraphVisualizer:
             MagicMock(result_set=[[42]]),  # node count
             MagicMock(result_set=[[15]]),  # rel count
             MagicMock(
-                result_set=[  # labels
-                    [["Person"], 20],
-                    [["Company"], 22],
+                result_set=[  # labels, one row per label
+                    ["Person", 20],
+                    ["Company", 22],
                 ]
             ),
             MagicMock(
@@ -39,6 +39,24 @@ class TestGraphVisualizer:
         assert "labels" in stats
         assert "relationship_types" in stats
 
+    async def test_get_stats_counts_a_node_once_per_label_it_carries(
+        self, visualizer, mock_connection
+    ):
+        """Grouping by labels(n) put a two-label node in its own bucket (#472, item 19)."""
+        results = [
+            MagicMock(result_set=[[3]]),
+            MagicMock(result_set=[[1]]),
+            MagicMock(result_set=[["Person", 2], ["Company", 2]]),
+            MagicMock(result_set=[["WORKS_AT", 1]]),
+        ]
+        mock_connection.query = AsyncMock(side_effect=results)
+
+        stats = await visualizer.get_stats()
+
+        assert stats["labels"] == {"Person": 2, "Company": 2}
+        labels_query = mock_connection.query.call_args_list[2].args[0]
+        assert "UNWIND labels(n)" in labels_query
+
     async def test_get_stats_error(self, visualizer, mock_connection):
         mock_connection.query = AsyncMock(side_effect=Exception("db down"))
         stats = await visualizer.get_stats()
@@ -49,7 +67,7 @@ class TestGraphVisualizer:
         results = [
             MagicMock(result_set=[[10]]),
             MagicMock(result_set=[[5]]),
-            MagicMock(result_set=[[["Person"], 10]]),
+            MagicMock(result_set=[["Person", 10]]),
             MagicMock(result_set=[["KNOWS", 5]]),
         ]
         mock_connection.query = AsyncMock(side_effect=results)

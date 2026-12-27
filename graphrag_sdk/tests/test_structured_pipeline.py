@@ -203,6 +203,43 @@ class TestStructuredIngest:
             ("Person", "employees__age", (compute_entity_id("Bob Jones", "Person"),)),
         }
 
+    async def test_an_empty_list_cell_takes_the_column_off_the_row(self, ctx: Context):
+        """``_clean_properties`` omits empty lists, so ``_retract_blank_cells``
+        must drop them too; otherwise updating a LIST column to ``[]`` leaves
+        the previous value on the node."""
+        mapping = record_mapping_for(
+            TableMapping(
+                source="items",
+                label="Item",
+                key="item_id",
+                name="item_name",
+                properties={"tags": Column("tags", "LIST")},
+            )
+        )
+        rows = [
+            {"item_id": "I-1", "item_name": "Alpha", "tags": []},
+            {"item_id": "I-2", "item_name": "Beta", "tags": ["red"]},
+        ]
+
+        class ListLoader(CsvRecordLoader):
+            async def load_records(self, source, ctx):
+                return RecordBatch(
+                    open_records=lambda: iter(rows),
+                    columns=list(rows[0]),
+                    document_info=DocumentInfo(uid="items", path=source),
+                )
+
+        store = RecordingGraphStore()
+        removed = AsyncMock(return_value=1)
+        store.drop_node_property = removed
+        pipe = StructuredIngestionPipeline(loader=ListLoader(), graph_store=store)
+        await pipe.run("items", mapping, ctx)
+
+        calls = {(c.args[0], c.args[1], tuple(c.kwargs["ids"])) for c in removed.call_args_list}
+        assert calls == {
+            ("Item", "items__tags", (compute_entity_id("Alpha", "Item"),)),
+        }
+
     async def test_identity_comes_from_the_name(self, pipeline, employees_csv, ctx: Context):
         """One identity scheme for both halves. A row's id is derived from its
         name exactly as a prose mention's is, so "Alice Smith" in a PDF and
@@ -380,6 +417,96 @@ class TestStructuredIngest:
         ]
         assert facts == ["(Paris (Person), WORKS_AT, Paris (Organization))"]
 
+    async def test_a_name_shared_across_a_rows_edges_is_told_apart_by_label(
+        self, tmp_path, ctx: Context
+    ):
+        """Two edges to an Organization and a Location both called Paris are
+        distinct edges; one fact for both would give them one vector."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name,loc_id,loc_name\n"
+            "E-1,Alice,ORG-1,Paris,LOC-1,Paris\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[
+                    Link("ASSOCIATED_WITH", to="Organization", by="org_id", name="org_name"),
+                    Link("ASSOCIATED_WITH", to="Location", by="loc_id", name="loc_name"),
+                ],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "ASSOCIATED_WITH"
+        )
+        assert facts == [
+            "(Alice, ASSOCIATED_WITH, Paris (Location))",
+            "(Alice, ASSOCIATED_WITH, Paris (Organization))",
+        ]
+
+    async def test_a_self_reference_fact_names_the_row_it_resolves_to(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        """``manager_id`` carries only a key, but the row it points at is named."""
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "employee_id,full_name,manager_id\nE-1,Alice Smith,\nE-2,Bob Jones,E-1\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="staff.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+            )
+        )
+        pipe, store = pipeline
+        await pipe.run(str(path), mapping, ctx)
+        facts = [
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "REPORTS_TO"
+        ]
+        assert facts == ["(Bob Jones, REPORTS_TO, Alice Smith)"]
+
+    async def test_a_reference_fact_names_the_node_already_in_the_graph(
+        self, employees_csv, ctx: Context
+    ):
+        """ORG-42 was written by an earlier table as Acme Corp; the edge lands
+        there, so its fact names it rather than the bare key."""
+        acme = compute_entity_id("Acme Corp", "Organization")
+
+        class GraphWithAcme(RecordingGraphStore):
+            async def resolve_by_entity_key(self, label, keys):
+                return {"ORG-42": [acme]} if label == "Organization" else {}
+
+            async def entity_names(self, label, ids):
+                return {acme: ("Acme Corp", "ORG-42")} if acme in ids else {}
+
+        store = GraphWithAcme()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(employees_csv), EMPLOYEES, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(Alice Smith, WORKS_AT, Acme Corp)",
+            "(Bob Jones, WORKS_AT, Acme Corp)",
+        ]
+
     async def test_every_entity_is_linked_to_its_record(
         self, pipeline, employees_csv, ctx: Context
     ):
@@ -435,6 +562,24 @@ class TestStructuredIngest:
         pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
         with pytest.raises(MappingError, match="'age'"):
             await pipe.run(str(path), EMPLOYEES, ctx)
+
+    async def test_an_integer_past_int64_fails_before_anything_is_written(
+        self, tmp_path, ctx: Context
+    ):
+        """#428: FalkorDB stores signed 64-bit integers. A bigger one used to pass
+        the cast and fail at the write, after the document and chunks landed."""
+        path = tmp_path / "big.csv"
+        path.write_text(
+            "employee_id,full_name,age,job_title,org_id\n"
+            "E-1,Alice,99999999999999999999,Engineer,ORG-42\n"
+            "E-2,Bob,5,CFO,ORG-42\n"
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        with pytest.raises(MappingError, match="'age' declares INTEGER .*64-bit"):
+            await pipe.run(str(path), EMPLOYEES, ctx)
+        assert store.nodes == []
+        assert store.relationships == []
 
     async def test_a_mapping_that_does_not_fit_writes_nothing(self, tmp_path, ctx: Context):
         path = tmp_path / "other.csv"

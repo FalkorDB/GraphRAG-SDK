@@ -41,9 +41,11 @@ class GraphVisualizer:
             result = await self._conn.query("MATCH ()-[r]->() RETURN count(r)")
             stats["relationship_count"] = result.result_set[0][0] if result.result_set else 0
 
-            # Labels
+            # Labels: one row per label, so a node that carries two labels counts
+            # in both. Grouping by labels(n) instead put such a node in a bucket of
+            # its own and undercounted each label it carries.
             result = await self._conn.query(
-                "MATCH (n) RETURN DISTINCT labels(n) AS lbl, count(n) AS cnt"
+                "MATCH (n) UNWIND labels(n) AS lbl RETURN lbl, count(*) AS cnt"
             )
             stats["labels"] = {str(row[0]): row[1] for row in (result.result_set or [])}
 

@@ -18,8 +18,17 @@ from typing import Any, Literal, NoReturn, overload
 from uuid import uuid4
 
 from graphrag_sdk import __version__
-from graphrag_sdk.core.connection import ConnectionConfig, FalkorDBConnection
+from graphrag_sdk.core.connection import (
+    ConnectionConfig,
+    FalkorDBConnection,
+    is_missing_graph_error,
+)
 from graphrag_sdk.core.context import Context
+from graphrag_sdk.core.descriptions import (
+    DESCRIPTION_COUNT_KEY,
+    LEGACY_LIST_KEY,
+    description_piece,
+)
 from graphrag_sdk.core.exceptions import (
     ConfigError,
     DatabaseError,
@@ -44,6 +53,7 @@ from graphrag_sdk.core.models import (
     Ontology,
     RagResult,
     RetrieverResult,
+    TextChunks,
     UpdateResult,
     ensure_no_pending_marker,
     reject_reserved_labels,
@@ -259,6 +269,30 @@ def _strip_and_load_json(text: str) -> Any:
     a parser-corrupted chunk would be permanently skipped on every rerun.
     """
     return json.loads(_strip_markdown_fences(text))
+
+
+def _backfill_field(payload: Any, key: str, expected: type) -> Any:
+    """Return ``payload[key]`` for a backfill response.
+
+    ``payload.get(key, [])`` only covers a missing key: a model that answers
+    ``{"entities": null}`` hands ``None`` to the merge, which then fails with
+    a bare ``TypeError``. A missing key, or a response that is not a JSON
+    object, still reads as the empty default. A key that is present but not
+    of ``expected`` type (null, a number, a string) raises ``ValueError`` so
+    the :py:class:`BackfillExecutor` lands the chunk in ``failed_chunks`` and
+    leaves it unmarked for a retry, instead of failing later inside the merge.
+    """
+    if not isinstance(payload, dict):
+        return expected()
+    if key not in payload:
+        return expected()
+    value = payload[key]
+    if not isinstance(value, expected):
+        raise ValueError(
+            f"backfill response field {key!r} is {type(value).__name__}, "
+            f"expected {expected.__name__}"
+        )
+    return value
 
 
 _QUESTION_REWRITE_PROMPT = (
@@ -1658,7 +1692,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> dict[str, Any]:
             payload = _strip_and_load_json(text)
-            return payload.get("results", {}) if isinstance(payload, dict) else {}
+            return _backfill_field(payload, "results", dict)
 
         async def _merge(parsed: dict[str, Any], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = dropped = 0
@@ -1805,7 +1839,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("entities", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "entities", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -1824,15 +1858,29 @@ class GraphRAG:
                 # (name, type) -- the same id the extraction path assigns, so a
                 # backfilled entity merges with its extracted twin.
                 ent_id = compute_entity_id(ent_name, label)
-                said = str(ent.get("description") or "").strip()
-                props: dict[str, Any] = {"name": ent_name, "description": said}
+                # One piece, as extraction writes it: a "|" the model wrote
+                # must not split it on the node or its edge.
+                said = description_piece(ent.get("description"))
+                props: dict[str, Any] = {"name": ent_name}
                 for attr in entity.properties:
+                    # The SDK's own description bookkeeping is never an
+                    # attribute value (read as evidence, it would reach the
+                    # node with no edge recording it).
+                    if attr.name in (DESCRIPTION_COUNT_KEY, LEGACY_LIST_KEY):
+                        continue
                     raw = (ent.get("attributes") or {}).get(attr.name)
                     if raw is None:
                         continue
                     ok, coerced = _coerce_attribute_value(raw, attr.type)
                     if ok:
                         props[attr.name] = coerced
+                # After the attributes: one named "description" must not
+                # replace what the edge below records the chunk said. It
+                # stands in only where the model wrote no description, and
+                # then the edge records it too.
+                if not said:
+                    said = description_piece(props.get("description"))
+                props["description"] = said
                 new_nodes.append(GraphNode(id=ent_id, label=label, properties=props))
                 # What this chunk said goes on its mention edge too, as an
                 # extraction's does, so deleting the document takes it off.
@@ -1984,7 +2032,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("links", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "links", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -2024,7 +2072,12 @@ class GraphRAG:
                 )
                 filled += 1
             if new_edges:
-                await self._graph_store.upsert_relationships(new_edges)
+                written = await self._graph_store.upsert_relationships(new_edges)
+                if _reported_short(written, len(new_edges)):
+                    raise DatabaseError(
+                        f"backfill wrote {written} of {len(new_edges)} {rel_label} edges "
+                        f"for chunk {ctx.chunk_id}"
+                    )
             return BackfillMergeStats(values_filled=filled, values_skipped=skipped)
 
         executor = BackfillExecutor(self.llm, self._graph_store, concurrency=concurrency)
@@ -2228,7 +2281,8 @@ class GraphRAG:
           if you need character-window chunking.
         - Extractor: GraphExtraction with configured LLM
         - Resolver: ExactMatchResolution — zero LLM cost; same name + same
-          label within the document, descriptions kept as a list, edges
+          label within the document, every description kept (as pieces of
+          one ``" | "``-joined string), edges
           re-pointed to the survivor. Cross-document duplicates are merged
           once, in :meth:`finalize` — by its exact-name and judged dedup
           phases. Pass ``resolver=LLMVerifiedResolution(...)`` to also
@@ -2560,11 +2614,12 @@ class GraphRAG:
         """Merge a mapping's ontology into the persisted one, additively.
 
         ``register()`` deliberately refuses to add properties or patterns to a
-        label that already exists, because for the extraction path that would
-        mean an ingest silently reshaping the schema. A structured source has to
-        do exactly that though: prose typically creates ``Organization`` first
-        with only a name and a description, and a CSV then contributes
-        ``employee_count`` as an INTEGER. That is additive, not a modification.
+        label that already holds data, because for the extraction path that
+        would mean an ingest silently reshaping the schema under existing nodes.
+        A structured source has to do exactly that though: prose typically
+        creates ``Organization`` first with only a name and a description, and
+        a CSV then contributes ``employee_count`` as an INTEGER. That is
+        additive, not a modification.
 
         So new labels and relations go through ``register()`` wholesale, and
         anything that already exists is extended through the ontology-evolution
@@ -4022,7 +4077,7 @@ class GraphRAG:
         the entities added since the last run against their nearest names in
         the whole graph. Ingest stays zero-LLM-cost for resolution: no ``llm``
         is passed, so ``ExactMatchResolution`` neither summarises merged
-        descriptions (they are kept as a list and joined with ``" | "``) nor
+        descriptions (every piece is kept, joined with ``" | "``) nor
         merges same-name nodes of different labels — cross-label merges are
         left to finalize's judge and declared-label adoption.
         Pass a resolver to ``ingest()`` to change this per call.
@@ -4037,7 +4092,7 @@ class GraphRAG:
         lower = source.lower()
         if lower.endswith(".pdf"):
             return PdfLoader()
-        if lower.endswith(".md"):
+        if lower.endswith((".md", ".markdown")):
             return MarkdownLoader()
         return TextLoader()
 
@@ -4305,6 +4360,14 @@ class GraphRAG:
         the document is promoted without one, so the next ``ingest()`` or
         ``update()`` re-runs and repairs it instead of skipping.
 
+        If extraction itself came back incomplete (a chunk's entity or
+        relationship step failed, or a model response had a malformed
+        ``entities`` / ``relationships`` field), ``update()`` raises
+        ``ExtractionError`` before anything but the pending Document and Chunk
+        nodes is written: the pending copy is dropped and the live document
+        keeps its chunks and relationship facts, so the same text can be
+        updated again.
+
         State-machine cutover (crash-safe). Columns:
         ``pend`` = pending Document exists;
         ``r2c`` = ``ready_to_commit`` marker on the pending;
@@ -4376,7 +4439,11 @@ class GraphRAG:
                 chunks pay for extraction, and so does an unchanged
                 chunk whose mention edges an earlier SDK version wrote:
                 those never recorded what the chunk said, so it is
-                extracted again. Cache effectiveness is
+                extracted again, as is text that more than one stored
+                chunk of this document holds. When the stored document
+                has no content hash (its last ingest or update was
+                incomplete, or it predates SDK 1.1), nothing is reused
+                and every chunk is extracted again. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
                 (``cached_chunks`` / ``extracted_chunks``). Two semantic
                 caveats: (1) the graph is the cache, so manually deleted
@@ -4384,7 +4451,15 @@ class GraphRAG:
                 if the ontology, prompts, or model changed since ingest,
                 unchanged chunks keep their previously extracted data.
                 Leave ``False`` (the default) to force full re-extraction
-                in those situations. No effect on the
+                in those situations. When the update gets past the
+                content-hash check (the document changed, or
+                ``force=True``), the extractor's local NER model (GLiNER,
+                spaCy) is loaded before the chunk cache is checked, so it
+                loads even when every chunk is unchanged, and such an
+                update fails with ``ModelLoadError`` where the model cannot
+                load (offline, not downloaded). An unchanged document with
+                ``force=False`` returns ``no_op=True`` without loading it.
+                No effect on the
                 ``if_missing="ingest"`` fresh-ingest fallthrough (a new
                 document has no chunks to reuse).
             if_missing: ``"error"`` (default) raises ``DocumentNotFoundError``
@@ -4415,6 +4490,8 @@ class GraphRAG:
             ValueError: Invalid argument combination, or the resolved id
                 refers to text-mode without an explicit ``document_id``.
             DocumentNotFoundError: Id unknown and ``if_missing="error"``.
+            ExtractionError: A chunk failed extraction (entities or
+                relations) or was skipped. The previous version stays live.
         """
         # ── Argument shape (mirror ingest() so callers get a familiar error surface) ──
         if source is None and text is None:
@@ -4698,6 +4775,9 @@ class GraphRAG:
                 inner=active_extractor,
                 graph_store=self._graph_store,
                 document_id=resolved_id,
+                # No stored hash means the last run of this document was
+                # incomplete; re-extract every chunk instead of reusing it.
+                reuse_stored_chunks=bool(existing.content_hash),
             )
             active_extractor = cache_wrapper
 
@@ -4709,6 +4789,8 @@ class GraphRAG:
             graph_store=self._graph_store,
             vector_store=self._vector_store,
             ontology=self._global_ontology,
+            # The cutover deletes the old chunks and their facts.
+            require_complete_extraction=True,
         )
 
         try:
@@ -4719,8 +4801,21 @@ class GraphRAG:
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
+            if not pipeline_result.chunks_indexed and not loaded_text.lstrip("\ufeff").strip():
+                # Empty text (an empty file) chunks to nothing and writes no
+                # Document, so write the pending one: the cutover then
+                # replaces the old content with an empty document. Non-empty
+                # text with no chunks (a chunker that dropped every passage)
+                # still fails the commit and keeps the old content.
+                await pipeline._build_lexical_graph(
+                    pipeline_result.document_info, TextChunks(), ctx
+                )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
+            # An incomplete extraction lands here too: the pipeline raises it
+            # right after extraction, before any entity or relationship is
+            # written, so dropping the pending Document and Chunk nodes leaves
+            # the graph as it was and the live document intact.
             # cleanup_pending_documents only removes pendings WITHOUT the
             # commit marker, so this is safe even under racing retries.
             try:
@@ -5656,7 +5751,7 @@ class GraphRAG:
                     read_only=True,
                 )
             except Exception as exc:
-                if "empty key" not in str(exc).lower():
+                if not is_missing_graph_error(exc):
                     raise
                 result = None  # no graph yet, so no stored config
             if result is not None and result.result_set:
@@ -5742,15 +5837,15 @@ class GraphRAG:
         text = re.sub(
             r"^(?:According to|Based on|From) (?:the )?(?:provided |given )?"
             r"(?:context|passages?|texts?|narratives?|information|sources?"
-            r"|documents?|retrieved)[,.]?\s*",
+            r"|documents?|retrieved)\b(?:[,.:]\s*|\s+|$)",
             "",
             text,
             count=1,
             flags=re.IGNORECASE,
         )
         # Remove inline source citations: (Source: ...) or [Source: ...]
-        text = re.sub(r"\s*\(Source:?\s*[^)]*\)", "", text)
-        text = re.sub(r"\s*\[Source:?\s*[^\]]*\]", "", text)
+        text = re.sub(r"\s*\(Sources?(?:(?::|\s+)[^)]*)?\)", "", text)
+        text = re.sub(r"\s*\[Sources?(?:(?::|\s+)[^\]]*)?\]", "", text)
         return text.strip()
 
     # ── Post-ingestion Operations ────────────────────────────────
@@ -5770,8 +5865,8 @@ class GraphRAG:
         label (an acronym joins its unique same-label long form), keeps the
         survivor the merge rules pick (a table row over a mention, then the
         best-connected and best-described), keeps every member's description
-        in the ``descriptions`` list (joined with ``" | "`` in
-        ``description``), moves every relationship of the duplicates to the
+        pieces in ``description`` (joined with ``" | "``), moves every
+        relationship of the duplicates to the
         survivor, deletes duplicates. A group of extracted mentions only is
         handed to the judge instead of merged on the name.
 
@@ -5781,7 +5876,7 @@ class GraphRAG:
         each set in one pass, seeing names, labels, aliases, descriptions and
         the values of the attributes the ontology declares. Agreed pairs are
         merged by the same rules as every other phase (survivor rank,
-        descriptions list, aliases, provenance), and the survivor additionally
+        description pieces, aliases, provenance), and the survivor additionally
         gains every member's label, the judge's name for the group and the
         values it picked to keep; pairs it did not agree are left alone. Two
         rows written from a declared key,

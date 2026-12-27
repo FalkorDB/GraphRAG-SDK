@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import fnmatch
+import functools
 import json
 import logging
 import math
@@ -522,8 +523,9 @@ _MAX_REPLY_CHARS = 20_000
 
 def _names_strategy(obj: Mapping[str, Any]) -> bool:
     # A list or dict value is an invalid field, not a crash: it is unhashable.
+    # Normalised as parse_plan reads the fields, so "FIXED" names a strategy.
     return any(
-        isinstance(obj.get(key), str) and obj[key] in names
+        isinstance(obj.get(key), str) and obj[key].strip().lower() in names
         for key, names in (
             ("chunker", _CHUNKER_SET),
             ("extractor", _EXTRACTOR_SET),
@@ -888,26 +890,109 @@ _RULE_KEYS = frozenset(
 )
 
 
+def _glob_parts(pattern: str) -> tuple[list[str], list[str]]:
+    """Split ``pattern`` into fixed-width chunks and the gaps between them.
+
+    A gap is ``*`` (any text) or ``**/`` (a ``**/`` that starts a folder
+    segment: no folder, or any number of them); ``gaps[i]`` sits between
+    ``chunks[i]`` and ``chunks[i + 1]``, and adjacent gaps merge. A ``*`` or
+    ``**/`` inside a bracket expression (``[!/**/]``) is part of the class. A
+    ``[`` with no closing ``]`` is a literal and a ``]`` right after ``[`` or
+    ``[!`` belongs to the class, as in fnmatch.
+    """
+    chunks, gaps = [""], []
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "[":
+            j = i + 1
+            if pattern[j : j + 1] == "!":
+                j += 1
+            if pattern[j : j + 1] == "]":
+                j += 1
+            close = pattern.find("]", j)
+            if close != -1:
+                chunks[-1] += pattern[i : close + 1]
+                i = close + 1
+                continue
+        if char == "*":
+            if pattern.startswith("**/", i) and (i == 0 or pattern[i - 1] == "/"):
+                gap, i = "**/", i + 3
+            else:
+                gap = "*"
+                while pattern[i : i + 1] == "*":
+                    i += 1
+            if gaps and not chunks[-1]:
+                # "*" next to "**/" is just "*", as "*" crosses folders.
+                gaps[-1] = gap if gap == gaps[-1] else "*"
+            else:
+                gaps.append(gap)
+                chunks.append("")
+            continue
+        chunks[-1] += char
+        i += 1
+    return chunks, gaps
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_glob(pattern: str) -> re.Pattern[str]:
+    """One regex for ``pattern``, where ``**/`` also matches no folder.
+
+    Chunks are translated as fnmatch does, ``*`` becomes ``.*`` and ``**/``
+    becomes ``(?:.*/)?``, so ``docs/**/*.md`` matches ``docs/a.md`` as well
+    as ``docs/x/a.md`` (as ``glob.translate`` does on Python 3.13). Every gap
+    but the last takes the earliest chunk that fits and never backtracks, as
+    fnmatch does for ``*``, so many gaps cannot blow up the match time. That
+    is safe because what follows such a chunk is again a gap, and a chunk
+    before ``**/`` ends with ``/``.
+    """
+    chunks, gaps = _glob_parts(pattern)
+    regex = [_translate_chunk(chunks[0])]
+    for n, gap in enumerate(gaps):
+        chunk = _translate_chunk(chunks[n + 1])
+        if n == len(gaps) - 1:
+            regex.append((".*" if gap == "*" else "(?:.*/)?") + chunk)
+        else:
+            lazy = ".*?" if gap == "*" else "(?:.*?/)??"
+            # An atomic group, written so that Python 3.10 accepts it.
+            regex.append(f"(?=(?P<gap{n}>{lazy}{chunk}))(?P=gap{n})")
+    return re.compile("(?s:" + "".join(regex) + ")\\Z")
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_name_glob(pattern: str) -> re.Pattern[str] | None:
+    """The regex for ``pattern`` with every ``**/`` dropped, to try against
+    the file name, or ``None`` when that form is empty or still has a ``/``."""
+    chunks, gaps = _glob_parts(pattern)
+    flat = "".join(c + ("*" if g == "*" else "") for c, g in zip(chunks, gaps + [""]))
+    if flat and "/" not in flat:
+        return _compile_glob(flat)
+    return None
+
+
+def _translate_chunk(chunk: str) -> str:
+    translated = fnmatch.translate(chunk)
+    # Strip fnmatch's "(?s:" prefix and ")\Z" suffix.
+    return translated[4 : translated.rindex(")")]
+
+
 def match_path(pattern: str, path: str) -> bool:
     """Whether glob ``pattern`` matches file ``path`` (case-insensitive).
 
     ``*`` crosses folders, so ``*.md`` matches ``notes/a.md``; a pattern
-    without ``/`` is also tried against the file name, and a leading
-    ``**/`` also matches at the top level (``**/*.md`` matches ``a.md``).
+    without ``/`` is also tried against the file name, and ``**/`` matches
+    no folder as well as any number of them (``**/*.md`` matches ``a.md``,
+    ``docs/**/*.md`` matches ``docs/a.md``).
     """
-    pattern = pattern.strip().lower()
+    pattern = pattern.lower()
     path = path.replace("\\", "/").lower()
     if not pattern:
         return False
-    candidates = [pattern]
-    if pattern.startswith("**/"):
-        candidates.append(pattern[3:])
-    name = path.rsplit("/", 1)[-1]
-    for pat in candidates:
-        if fnmatch.fnmatchcase(path, pat) or fnmatch.fnmatchcase(path, "*/" + pat):
-            return True
-        if "/" not in pat and fnmatch.fnmatchcase(name, pat):
-            return True
+    if _compile_glob(pattern).match(path) or _compile_glob("*/" + pattern).match(path):
+        return True
+    name_glob = _compile_name_glob(pattern)
+    if name_glob is not None:
+        return bool(name_glob.match(path.rsplit("/", 1)[-1]))
     return False
 
 
@@ -934,6 +1019,7 @@ class PlanRule:
         match = raw.get("match") or "*"
         if not isinstance(match, str):
             raise ValueError("a plan rule's match must be a glob string")
+        match = match.strip()
         plan = IngestionPlan(
             chunker=raw.get("chunker") or DEFAULT_CHUNKER,
             extractor=raw.get("extractor") or DEFAULT_EXTRACTOR,

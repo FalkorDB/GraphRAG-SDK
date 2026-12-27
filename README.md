@@ -75,15 +75,19 @@ Vectors match similar chunks. The graph traverses relationships. Every answer ci
 
 ### 1. Install and start FalkorDB
 
+Install a **C++11 or newer compiler** where you run pip. The SDK depends on
+`hnswlib`, which pip builds from source when no wheel is available. On a
+Debian-based Python slim image, install `g++` before the pip step.
+
 ```bash
-pip install graphrag-sdk[litellm]
+pip install "graphrag-sdk[litellm]"
 docker run -d -p 6379:6379 -p 3000:3000 --name falkordb falkordb/falkordb:v4.22.2
 export OPENAI_API_KEY="sk-..."
 ```
 
 > GraphRAG SDK needs a FalkorDB server **4.20 or later** and refuses an older one at its first query, with `FalkorDBVersionError`. Keep the image tag: a bare `falkordb/falkordb` reuses whatever image Docker has cached, which may be older.
 
-> For PDF ingestion, install the `pdf` extra instead: `pip install graphrag-sdk[litellm,pdf]`.
+> For PDF ingestion, install the `pdf` extra instead: `pip install "graphrag-sdk[litellm,pdf]"`.
 > Ingestion sanitizes unsupported control characters in IDs and string properties before graph upserts, which helps avoid FalkorDB Cypher parse errors on noisy PDFs.
 
 ### 2. Ingest a document
@@ -115,20 +119,20 @@ async def main():
 asyncio.run(main())
 ```
 
-### 3. Define a schema (optional)
+### 3. Define an ontology (optional)
 
 ```python
-from graphrag_sdk import GraphSchema, EntityType, RelationType
+from graphrag_sdk import Ontology, Entity, Relation
 
-schema = GraphSchema(
+ontology = Ontology(
     entities=[
-        EntityType(label="Person", description="A human being"),
-        EntityType(label="Organization", description="A company or institution"),
-        EntityType(label="Location", description="A geographic location"),
+        Entity(label="Person", description="A human being"),
+        Entity(label="Organization", description="A company or institution"),
+        Entity(label="Location", description="A geographic location"),
     ],
     relations=[
-        RelationType(label="WORKS_AT", description="Is employed by", patterns=[("Person", "Organization")]),
-        RelationType(label="LOCATED_IN", description="Is situated in", patterns=[("Organization", "Location")]),
+        Relation(label="WORKS_AT", description="Is employed by", patterns=[("Person", "Organization")]),
+        Relation(label="LOCATED_IN", description="Is situated in", patterns=[("Organization", "Location")]),
     ],
 )
 
@@ -136,7 +140,7 @@ async with GraphRAG(
     connection=ConnectionConfig(host="localhost", graph_name="my_graph"),
     llm=LiteLLM(model="openai/gpt-5.5"),
     embedder=LiteLLMEmbedder(model="openai/text-embedding-3-large", dimensions=256),
-    schema=schema,
+    ontology=ontology,
 ) as rag:
     ...  # ingest / completion as above
 ```
@@ -180,12 +184,13 @@ The three primitives behind the wrapper:
 | `delete_document(document_id)` | Document removed. Cleans up entities orphaned by the deletion; preserves entities still referenced by other documents. |
 | `apply_changes(added=..., modified=..., deleted=...)` | Heterogeneous batch. Per-file errors are collected, not raised. Does not call `finalize()` — caller drives that cadence. |
 
-In file mode, `document_id` defaults to `os.path.normpath(source)` so
+In file mode, `document_id` defaults to `os.path.normpath(source)` (a URI
+such as `s3://...` is kept verbatim) so
 `update("docs/x.md")` matches the original `ingest("docs/x.md")` with
 no extra plumbing. See [`examples/07_incremental_updates.py`](graphrag_sdk/examples/07_incremental_updates.py).
 
 **Cost model.** `finalize()` deduplicates only the entities ingested
-since the last `finalize()` (they have no name vector yet) and any an
+since the last `finalize()` (they have no name vector yet) and any entities an
 earlier run left pending, reaching
 the rest of the graph through the vector index — its LLM calls,
 embeddings and merges follow the **change size**, not the graph size.
@@ -222,7 +227,7 @@ guards the default.
 | Ingestion | Extract entities & relations | LLM |
 | Ingestion | Resolve entities within a document (exact match) | — |
 | Finalize | Deduplicate new entities across documents (LLM judge) | LLM |
-| Ingestion | Embed & index | LLM |
+| Ingestion | Embed & index | Embedding model |
 | Retrieval | Vector search | DB |
 | Retrieval | Full-text search | DB |
 | Retrieval | Text-to-Cypher *(experimental)* | LLM |

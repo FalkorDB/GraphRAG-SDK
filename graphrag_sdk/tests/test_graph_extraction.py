@@ -236,6 +236,42 @@ class TestGraphExtractionGraphOutput:
             assert rel.properties["rel_type"] == "WORKS_AT"
 
 
+class TestGraphExtractionModelLoadFailure:
+    async def test_model_load_failure_fails_extraction_once(self, ctx, caplog):
+        """A model that cannot load is an install problem, not a bad chunk: the
+        extraction fails with that error instead of warning once per chunk and
+        carrying on LLM-only."""
+        from graphrag_sdk.core.exceptions import ModelLoadError
+
+        class Unloadable(EntityExtractor):
+            async def extract_entities(self, text, entity_types, source_chunk_id):
+                raise ModelLoadError("GLiNER model could not be loaded: install protobuf")
+
+        llm = MockLLMWithGraphExtraction()
+        extractor = GraphExtraction(llm=llm, entity_extractor=Unloadable())
+        chunks = _make_chunks("Alice works at Acme.", "Bob works at Initech.", "Carol too.")
+        with pytest.raises(ModelLoadError, match="protobuf"):
+            await extractor.extract(chunks, Ontology(), ctx)
+        assert "Step 1 NER failed" not in caplog.text
+
+    async def test_a_chunk_level_extraction_error_fails_only_that_chunk(self, ctx, caplog):
+        """A custom extractor's plain ExtractionError is about one chunk: that
+        chunk fails as before and the others are still extracted."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        class Picky(EntityExtractor):
+            async def extract_entities(self, text, entity_types, source_chunk_id):
+                if "Bob" in text:
+                    raise ExtractionError("cannot read this chunk")
+                return []
+
+        llm = MockLLMWithGraphExtraction()
+        extractor = GraphExtraction(llm=llm, entity_extractor=Picky())
+        chunks = _make_chunks("Alice works at Acme.", "Bob works at Initech.")
+        await extractor.extract(chunks, Ontology(), ctx)
+        assert "Step 1 NER failed for chunk 1" in caplog.text
+
+
 class TestGraphExtractionPluggableExtractor:
     async def test_custom_ner_model(self, ctx):
         """GraphExtraction works with a custom NER model."""
@@ -306,6 +342,25 @@ class TestGraphExtractionConcurrency:
         result = await extractor.extract(chunks, Ontology(), ctx)
         assert len(result.nodes) > 0
 
+    @pytest.mark.parametrize("bad", [0, -1, -5, False])
+    def test_rejects_non_positive_max_concurrency(self, bad):
+        llm = _mock_hybrid_llm()
+        with pytest.raises(ValueError, match="max_concurrency must be >= 1"):
+            GraphExtraction(
+                llm=llm,
+                entity_extractor=LLMExtractor(llm),
+                max_concurrency=bad,
+            )
+
+    def test_max_concurrency_none_keeps_default(self):
+        llm = _mock_hybrid_llm()
+        extractor = GraphExtraction(
+            llm=llm,
+            entity_extractor=LLMExtractor(llm),
+            max_concurrency=None,
+        )
+        assert extractor._max_concurrency is None
+
 
 class TestGraphExtractionDefaults:
     def test_default_entity_types(self):
@@ -350,6 +405,55 @@ class TestGraphExtractionStep2Parsing:
         assert rels[0].source == "Alice"
         assert rels[0].target == "Bob"
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"entities": [], "relationships": None},
+            {"entities": None, "relationships": []},
+            {"entities": None, "relationships": None},
+            {"entities": "Alice", "relationships": 3},
+        ],
+    )
+    def test_parse_null_or_non_list_arrays(self, payload):
+        """#422: ``"relationships": null`` raised TypeError and aborted ingestion."""
+        content = json.dumps(payload)
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert ents == []
+        assert rels == []
+
+    @pytest.mark.parametrize("payload", [{"entities": None}, {"entities": "Alice"}])
+    def test_ner_parse_null_or_non_list_entities(self, payload):
+        """#422, same ``dict.get(key, [])`` pattern in the step-1 NER parser."""
+        assert LLMExtractor._parse_response(json.dumps(payload), ["Person"], "chunk-0") == []
+
+    def test_parse_null_relationships_keeps_the_entities(self):
+        content = json.dumps(
+            {"entities": [{"name": "Alice", "type": "Person"}], "relationships": None}
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert [e.name for e in ents] == ["Alice"]
+        assert rels == []
+
+    def test_parse_scalar_relationships_keeps_the_entities(self):
+        content = json.dumps(
+            {"entities": [{"name": "Alice", "type": "Person"}], "relationships": 3}
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert [e.name for e in ents] == ["Alice"]
+        assert rels == []
+
+    @pytest.mark.parametrize("entities", [None, "Alice"])
+    def test_parse_null_or_scalar_entities_keeps_the_relationships(self, entities):
+        content = json.dumps(
+            {
+                "entities": entities,
+                "relationships": [{"source": "Alice", "target": "Bob", "type": "KNOWS"}],
+            }
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert ents == []
+        assert [(r.source, r.target) for r in rels] == [("Alice", "Bob")]
+
     def test_parse_invalid_json(self):
         ents, rels = GraphExtraction._parse_step2_response("not json", ["Person"], "chunk-0")
         assert ents == []
@@ -374,6 +478,24 @@ class TestGraphExtractionStep2Parsing:
         )
         ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
         assert len(rels) == 0  # "he" is in stoplist
+
+    def test_parse_null_fields_are_not_the_text_none(self):
+        content = json.dumps(
+            {
+                "entities": [
+                    {"name": "Alice", "type": "Person", "description": None},
+                    {"name": "Bob", "type": "Person", "description": "Engineer"},
+                    {"name": None, "type": "Person", "description": "No name"},
+                ],
+                "relationships": [
+                    {"source": "Alice", "target": "Bob", "type": "KNOWS", "description": None},
+                    {"source": None, "target": "Bob", "type": "KNOWS", "description": ""},
+                ],
+            }
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert [(e.name, e.description) for e in ents] == [("Alice", ""), ("Bob", "Engineer")]
+        assert [(r.source, r.target, r.description) for r in rels] == [("Alice", "Bob", "")]
 
     def test_parse_rejects_slash_types(self):
         content = json.dumps(
@@ -601,7 +723,38 @@ class TestSpansMerging:
         (alice,) = GraphExtraction._aggregate_entities([first, second])
         assert alice.chunk_descriptions == {"c0": ["CEO", "CEO and founder"]}
         (node,) = GraphExtraction._entities_to_nodes([alice])
-        assert node.properties["descriptions"] == ["CEO", "CEO and founder"]
+        assert node.properties["description"] == "CEO | CEO and founder"
+        assert "descriptions" not in node.properties
+
+    def test_an_attribute_named_description_does_not_replace_what_chunks_said(self):
+        """The chunks' pieces are the description (their edges record them);
+        an ontology attribute named "description" is applied first."""
+        ent = ExtractedEntity(
+            name="Alice",
+            type="Person",
+            description="CEO",
+            source_chunk_ids=["c0"],
+            attributes={"description": "an attribute value", "age": 52},
+        )
+        ent.chunk_descriptions = {"c0": ["CEO", "founder"]}  # type: ignore[attr-defined]
+        (node,) = GraphExtraction._entities_to_nodes([ent])
+        assert node.properties["description"] == "CEO | founder"
+        assert node.properties["age"] == 52
+
+    def test_a_pipe_in_a_description_never_splits_it(self):
+        """A piece never holds "|": one in what the model wrote (or in a table
+        row's evidence) becomes "¦", so the stored string splits back exactly."""
+        text = "Alice is CEO. alice also founded Acme."
+        first = ExtractedEntity(
+            name="Alice", type="Person", description="CEO | Acme", source_chunk_ids=["c0"]
+        )
+        second = ExtractedEntity(
+            name="alice", type="Person", description="founder", source_chunk_ids=["c0"]
+        )
+        GraphExtraction._record_mentions([first, second], text, "c0")
+        (alice,) = GraphExtraction._aggregate_entities([first, second])
+        (node,) = GraphExtraction._entities_to_nodes([alice])
+        assert node.properties["description"] == "CEO \u00a6 Acme | founder"
 
     def test_no_spans_not_in_node_properties(self):
         """Nodes without spans should not have spans key."""
@@ -1552,6 +1705,114 @@ class TestRelationFailureIsSeparateFromExtractionFailure:
         text = " ".join(r.getMessage() for r in caplog.records)
         assert "contributed nothing" not in text
         assert "relationship" in text
+
+
+class TestMalformedFieldIsReportedNotEmpty:
+    """galshubeli on #489: a malformed field is not a valid empty array. The
+    valid siblings are kept, and the chunk is reported incomplete so ``update()``
+    can refuse to replace the live document with a half-extraction."""
+
+    @pytest.mark.parametrize("value", [None, 3, "Alice", {"a": 1}])
+    def test_ner_flags_a_malformed_entities_field(self, value):
+        ents, malformed = LLMExtractor._parse_ner(
+            json.dumps({"entities": value}), ["Person"], "chunk-0"
+        )
+        assert ents == []
+        assert malformed is True
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            json.dumps({"entities": []}),
+            json.dumps({}),
+            json.dumps([]),
+            json.dumps([{"name": "Alice", "type": "Person"}]),
+            "not json",
+        ],
+    )
+    def test_ner_does_not_flag_a_valid_empty_or_unrelated_response(self, content):
+        _, malformed = LLMExtractor._parse_ner(content, ["Person"], "chunk-0")
+        assert malformed is False
+
+    @pytest.mark.parametrize("field", ["entities", "relationships"])
+    @pytest.mark.parametrize("value", [None, 3, "x"])
+    def test_step2_flags_a_malformed_field_and_keeps_the_other(self, field, value):
+        payload = {
+            "entities": [{"name": "Alice", "type": "Person"}],
+            "relationships": [{"source": "Alice", "target": "Bob", "type": "KNOWS"}],
+        }
+        payload[field] = value
+        ents, rels, malformed = GraphExtraction._parse_step2(
+            json.dumps(payload), ["Person"], "chunk-0"
+        )
+        assert malformed is True
+        if field == "entities":
+            assert ents == []
+            assert [(r.source, r.target) for r in rels] == [("Alice", "Bob")]
+        else:
+            assert [e.name for e in ents] == ["Alice"]
+            assert rels == []
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"entities": [], "relationships": []},
+            {"entities": [{"name": "Alice", "type": "Person"}]},
+            {},
+        ],
+    )
+    def test_step2_does_not_flag_a_valid_empty_or_missing_field(self, payload):
+        _, _, malformed = GraphExtraction._parse_step2(json.dumps(payload), ["Person"], "chunk-0")
+        assert malformed is False
+
+    async def test_llm_extractor_raises_on_a_null_entities_field(self):
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        extractor = LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})]))
+        with pytest.raises(ExtractionError, match="malformed entities"):
+            await extractor.extract_entities("Alice.", ["Person"], "chunk-0")
+
+    async def test_null_entities_in_step1_lands_in_failed_chunks(self, ctx):
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_JSON]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == ["chunk-0"]
+        assert result.relation_failed_chunks == []
+
+    async def test_null_relationships_keeps_the_entities_and_reports_the_chunk(self, ctx):
+        step2 = json.dumps(
+            {"entities": [{"name": "Alice", "type": "Person"}], "relationships": None}
+        )
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[step2]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[_STEP1_JSON])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == ["chunk-0"]
+        assert result.failed_chunks == []
+        assert [n.properties["name"] for n in result.nodes] == ["Alice"]
+        assert result.extraction_failed is False
+
+    async def test_a_valid_empty_array_is_not_reported(self, ctx):
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_JSON]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[_STEP1_JSON])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == []
+        assert result.relation_failed_chunks == []
+
+    async def test_malformed_step2_after_a_failed_step1_is_not_double_counted(self, ctx):
+        step2 = json.dumps({"entities": [], "relationships": None})
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[step2]),
+            entity_extractor=LLMExtractor(MockLLM(responses=[json.dumps({"entities": None})])),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == ["chunk-0"]
+        assert result.relation_failed_chunks == []
 
 
 class _TruncatingContext(Context):

@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sys
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -26,9 +27,11 @@ from graphrag_sdk.core.exceptions import (
     DatabaseError,
     DatabaseUnavailableError,
     EmbeddingError,
+    EmbeddingTimeoutError,
     LatencyBudgetExceededError,
     LLMError,
     LLMTimeoutError,
+    ModelLoadError,
     ReadOnlyViolation,
     RetrieverError,
     SchemaValidationError,
@@ -83,7 +86,8 @@ def _files_guide(*, ontology: bool, finalize: bool) -> str:
     if ontology:
         steps = [
             """Ask the user whether they have an ontology (the entity and relation types
-   to extract). If they do, declare it with set_ontology and go to step 3.""",
+   to extract). If they do, declare it with set_ontology and go to step 3.
+   Their ontology is what they want: never add to it without asking.""",
             """If not, design one: call preview_files and follow next_offset until it is
    null, so you have seen one sample from every file. Choose ONE ontology for
    the whole corpus (types that recur across files, each with a short
@@ -120,10 +124,14 @@ def _files_guide(*, ontology: bool, finalize: bool) -> str:
             "\n   Unknown)."
         )
         steps.append(
-            """Read each result's pruned and hint. Relations dropped for an undeclared
-   [source, target] pair are often real facts. Add a pair only when the
-   relation's meaning fits it (SUPPLIES Company->Product, not
-   Company->Event); otherwise declare a better relation type for those
+            """Read each result's pruned and hint. Unless you designed the ontology in
+   this conversation, do not call set_ontology until the user approves: tell
+   them what was dropped (types, pairs, how many, which files), ask which to
+   add, and add only those; what they decline stays out of the graph. If you
+   designed it, decide yourself and tell the user what you added. Relations
+   dropped for an undeclared [source, target] pair are often real facts. Add
+   a pair only when the relation's meaning fits it (SUPPLIES Company->Product,
+   not Company->Event); otherwise declare a better relation type for those
    facts. Then call ingest(files=[the affected files], reextract=true)"""
             + tail
         )
@@ -148,7 +156,9 @@ def _text_guide(*, ontology: bool, finalize: bool) -> str:
     then = ", then finalize once" if finalize else ""
     fix = (
         "after adding them with set_ontology,\n"
-        "ingest the same text and document_id with reextract=true."
+        "ingest the same text and document_id with reextract=true. Unless you designed\n"
+        "the ontology in this conversation, ask the user first and add only what they\n"
+        "approve; if you designed it, tell the user what you added."
         if ontology
         else "only the server operator can add them."
     )
@@ -187,6 +197,21 @@ def guide_for(toolkit: GraphRAGToolkit) -> str:
 MAX_RESULT_CHARS = 40_000
 # Evidence ledgers kept for HTTP sessions identified only by id.
 MAX_SESSIONS = 1024
+#: Most SSE connections served at once; one more is answered ``503``.
+MAX_CONNECTIONS = 32
+#: Most tool calls run at once, across all clients; one more is answered at
+#: once with a "busy" error, so the client can try again.
+MAX_CONCURRENT_CALLS = 16
+#: Most bytes of one SSE message POST (a tool call's JSON: an ``ingest`` of
+#: 200,000 characters, each sent as a ``\\uXXXX`` pair, fits); a larger body
+#: is answered ``413`` before it is read whole.
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+#: Most SSE message POSTs being read or handed to their stream at once; one
+#: more is answered ``503`` before its body is read.
+MAX_PENDING_MESSAGES = 64
+#: Most seconds an SSE message POST may take to send its whole body; past
+#: it, ``408``. Read when the SSE app is built.
+MESSAGE_READ_SECONDS = 30.0
 _LONG_STRING_CHARS = 1000
 
 
@@ -299,23 +324,52 @@ def fit_json(data: dict[str, Any], max_chars: int = MAX_RESULT_CHARS) -> str:
 #: A secret's name: ``api_key``, ``token``, ``password``, also inside an
 #: environment-style name (``OPENAI_API_KEY``, ``AZURE_OPENAI_KEY``).
 _SECRET_NAME = r"[A-Za-z0-9_]*(?:api[_-]?key|token|secret|password|_key)"
+#: A secret's quoted value: to its closing quote, past spaces, the other quote,
+#: backslash-escaped quotes and a carriage return. A value cut off before it
+#: closes runs to the end of the line (``\r`` or ``\n``). The two alternatives
+#: never overlap (one starts with a backslash, the other excludes it), so a
+#: value that does not close is scanned in linear time.
+_QUOTED_SECRET = (
+    r"""(?P<q>['"])(?:"""
+    r"""(?:\\[^\n]|(?!(?P=q))[^\\\n])+(?P=q)"""
+    r"""|(?:\\[^\r\n]|(?!(?P=q))[^\\\r\n])+)"""
+)
+#: A bare value after ``key=`` stops at a space or separator; one in a dict
+#: also stops at the ``}`` that closes it.
+_SECRET_VALUE = rf"""(?:{_QUOTED_SECRET}|[^\s,;'"]+)"""
+_DICT_SECRET_VALUE = rf"""(?:{_QUOTED_SECRET}|[^\s,;'"}}]+)"""
+
+
+def _mask_value(match: re.Match[str]) -> str:
+    """Keep the name and separator, replace the value, keep its quotes."""
+    quote = match.group("q") or ""
+    return f"{match.group('head')}{quote}***{quote}"
+
+
 _SECRET_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
+    # Hugging Face access token
+    (re.compile(r"\bhf_[A-Za-z0-9]{20,}"), "hf_***"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]+"), "Bearer ***"),
     # Credentials in a URL: redis://user:pw@host
     # The scheme is at most 32 characters, so a long run like "a-a-a-..."
     # is not scanned to its end from every letter.
     (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/:@]*:[^\s/@]+@"), r"\1***:***@"),
+    # A token alone in a URL's userinfo: https://ghp_xxx@github.com
+    # Userinfo ends at "/", "?" or "#", so an "@" in a query or fragment
+    # (?password=p@ss) is left for the key=value pattern below.
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{0,31}://)[^\s/?#:@]+@"), r"\1***@"),
     # A quoted key, as in a dict or JSON: {'api_key': 'value'}
     (
-        re.compile(rf"(?i)(['\"]{_SECRET_NAME}['\"]\s*:\s*)(['\"]?)[^\s,;'\"}}]+"),
-        r"\1\2***",
+        re.compile(rf"(?i)(?P<head>['\"]{_SECRET_NAME}['\"]\s*:\s*){_DICT_SECRET_VALUE}"),
+        _mask_value,
     ),
-    # key=value. The name starts only where a name cannot continue, so a
-    # long run of "_" is scanned once, not once per character.
+    # key=value, with the value bare or quoted (api_key='...' is how Python
+    # prints arguments). The name starts only where a name cannot continue,
+    # so a long run of "_" is scanned once, not once per character.
     (
-        re.compile(rf"(?i)(?<![A-Za-z0-9_])({_SECRET_NAME})(\s*[=:]\s*)[^\s,;'\"]+"),
-        r"\1\2***",
+        re.compile(rf"(?i)(?<![A-Za-z0-9_])(?P<head>{_SECRET_NAME}\s*[=:]\s*){_SECRET_VALUE}"),
+        _mask_value,
     ),
 )
 
@@ -339,41 +393,140 @@ _DATABASE_MODULES = ("redis", "falkordb")
 
 def redact(text: str) -> str:
     """Mask API keys (``sk-…``), bearer tokens, URL credentials and
-    ``key=value`` / ``'key': value`` secrets."""
+    ``key=value`` / ``key='value'`` / ``'key': value`` secrets."""
     for pattern, replacement in _SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text
 
 
-def describe_error(name: str, exc: BaseException) -> str:
-    """A tool-error message with a next step for an unexpected exception.
+#: How many ``raise ... from err`` links describe_error follows.
+_MAX_CAUSES = 5
 
-    Known families (timeouts, model provider, database, retrieval,
-    configuration) get their own advice. The exception's own message is
-    never included (a provider's error can quote an API key); the server
-    log has it.
+
+def _raised_from(exc: BaseException) -> Iterator[BaseException]:
+    """``exc``, then what it was raised from (``raise ... from err``), and so on.
+
+    Only explicit causes: an error raised *while handling* another (its
+    ``__context__``) may be a bug of its own, not that error's consequence.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(seen) <= _MAX_CAUSES:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__
+
+
+def _cause_advice(name: str, exc: BaseException, *, database: bool) -> tuple[str, str] | None:
+    """The message and hint for an error whose family says what went wrong:
+    time, the model provider, the database or the extraction model.
+
+    A built-in ``ConnectionError`` names no service: it is blamed on the
+    database only when ``database`` says it came from there.
     """
     kind = type(exc).__name__
     root = (type(exc).__module__ or "").split(".")[0]
+    # Before the provider family: EmbeddingTimeoutError is an EmbeddingError,
+    # and a timeout's fix is a smaller call, not the API key.
     if isinstance(
-        exc, (LatencyBudgetExceededError, LLMTimeoutError, TimeoutError, asyncio.TimeoutError)
+        exc,
+        (
+            LatencyBudgetExceededError,
+            LLMTimeoutError,
+            EmbeddingTimeoutError,
+            TimeoutError,
+            asyncio.TimeoutError,
+        ),
     ):
-        message = f"{name} ran out of time ({kind})."
-        hint = "Narrow the call (smaller top_k, fewer paths) and retry."
-    elif isinstance(exc, (LLMError, EmbeddingError)) or root in _PROVIDER_MODULES:
-        message = f"{name} failed: the model provider returned an error ({kind})."
-        hint = (
+        if name == "ingest":
+            hint = "Retry once; if it runs out of time again, ingest less at a time."
+        else:
+            hint = "Narrow the call (smaller top_k, fewer paths) and retry."
+        return (f"{name} ran out of time ({kind}).", hint)
+    if isinstance(exc, (LLMError, EmbeddingError)) or root in _PROVIDER_MODULES:
+        return (
+            f"{name} failed: the model provider returned an error ({kind}).",
             "The server's LLM or embedding setup needs attention (API key, model, quota; "
             "details are in the server log). status and get_ontology need no "
-            "model and still work."
+            "model and still work.",
         )
-    elif isinstance(exc, (DatabaseUnavailableError, ConnectionError)) or root in _DATABASE_MODULES:
-        message = f"{name} failed: the graph database could not be reached ({kind})."
-        hint = "Check that FalkorDB is running and the server can reach it, then retry."
-    elif isinstance(exc, DatabaseError):
-        message = f"{name} failed: the graph database rejected a query ({kind})."
-        hint = "Retry once; if it fails again, use another tool (details are in the server log)."
-    elif isinstance(exc, RetrieverError):
+    if (
+        isinstance(exc, DatabaseUnavailableError)
+        or root in _DATABASE_MODULES
+        or (database and isinstance(exc, ConnectionError))
+    ):
+        return (
+            f"{name} failed: the graph database could not be reached ({kind}).",
+            "Check that FalkorDB is running and the server can reach it, then retry.",
+        )
+    if isinstance(exc, ConnectionError):
+        return (
+            f"{name} failed: a network connection failed ({kind}).",
+            "Check that the server can reach the services it uses (graph database, "
+            "model provider; details are in the server log), then retry.",
+        )
+    if isinstance(exc, DatabaseError):
+        return (
+            f"{name} failed: the graph database rejected a query ({kind}).",
+            "Retry once; if it fails again, use another tool (details are in the server log).",
+        )
+    if isinstance(exc, ModelLoadError):
+        # ``hint`` is SDK-written (the model, what to install), not the
+        # underlying error's text.
+        return (
+            f"{name} failed: the entity-extraction model could not load ({kind}).",
+            redact(exc.hint),
+        )
+    return None
+
+
+def _says_only_a_query_failed(exc: BaseException) -> bool:
+    """A ``DatabaseError`` that is not about reaching the database: it says a
+    query failed, and what it was raised from may say why."""
+    return isinstance(exc, DatabaseError) and not isinstance(exc, DatabaseUnavailableError)
+
+
+def _server_reply(exc: BaseException) -> bool:
+    """A redis or falkordb error that is the server's answer to a query, not a
+    lost connection or a socket timeout."""
+    root = (type(exc).__module__ or "").split(".")[0]
+    return root in _DATABASE_MODULES and not any(
+        cls.__name__ in ("ConnectionError", "TimeoutError") for cls in type(exc).__mro__
+    )
+
+
+def describe_error(name: str, exc: BaseException) -> str:
+    """A tool-error message with a next step for an unexpected exception.
+
+    Known families (timeouts, model provider, database, extraction model)
+    get their own advice, found on the exception or on what it was raised
+    from: a retrieval that failed because the API key is wrong arrives as a
+    ``RetrieverError`` raised from the provider's ``AuthenticationError``,
+    and its advice is about the key. Retrieval and configuration errors with
+    no such cause get theirs. The exception's own message is never included
+    (a provider's error can quote an API key); the server log has it.
+    """
+    query_failed: tuple[str, str] | None = None
+    for link in _raised_from(exc):
+        # A ConnectionError raised directly, or under a DatabaseError, is the
+        # database's; under any other error it could be any service's.
+        advice = _cause_advice(name, link, database=link is exc or query_failed is not None)
+        # Under a DatabaseError, the server's own reply is the rejection that
+        # error already reports, not a sign the database is down.
+        if advice is None or (query_failed is not None and _server_reply(link)):
+            continue
+        if _says_only_a_query_failed(link):
+            # A wrapper such as "Node upsert failed" can be raised from an
+            # outage or a timeout: that cause, if any, says what to do.
+            query_failed = query_failed or advice
+            continue
+        message, hint = advice
+        return f"{message} Hint: {hint}"
+    if query_failed is not None:
+        message, hint = query_failed
+        return f"{message} Hint: {hint}"
+    kind = type(exc).__name__
+    if isinstance(exc, RetrieverError):
         message = f"{name} failed during retrieval ({kind})."
         hint = "Retry with fewer paths."
     elif isinstance(exc, (ConfigError, SchemaValidationError)):
@@ -392,6 +545,157 @@ def describe_error(name: str, exc: BaseException) -> str:
 
 class _ToolFailed(Exception):
     """Raised inside an mcp 1.x handler so the client receives isError."""
+
+
+def _check_limit(name: str, value: int | None) -> int | None:
+    """``value`` if it is a positive whole number or ``None`` (no limit)."""
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"{name} must be a positive whole number or None, not {value!r}.")
+    return value
+
+
+async def _send_busy(send: Any) -> None:
+    """Answer an HTTP request ``503 Service Unavailable``."""
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 503,
+            "headers": [(b"content-type", b"text/plain"), (b"retry-after", b"5")],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"Too many connections"})
+
+
+async def _send_refusal(
+    send: Any, status: int, text: bytes, *, retry: bool = False, allow: bytes | None = None
+) -> None:
+    """Answer a request whose body was not read, and close its connection."""
+    headers = [(b"content-type", b"text/plain"), (b"connection", b"close")]
+    if retry:
+        headers.append((b"retry-after", b"5"))
+    if allow is not None:
+        headers.append((b"allow", allow))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": text})
+
+
+def _content_length(scope: Mapping[str, Any]) -> int | None:
+    for name, value in scope.get("headers", ()):
+        if name.lower() == b"content-length":
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+class _MessageLimits:
+    """The SSE message endpoint behind limits that apply before MCP reads a byte.
+
+    Any other method than POST is answered ``405`` with ``Allow: POST``, as
+    the transport (``mcp`` 2.4) answers it, and before the header check made
+    for a POST. A POST whose headers the transport would refuse (``check_headers``:
+    Content-Type, and Host and Origin on a loopback server) is answered
+    before it takes a place or a byte of its body is read. At most
+    ``max_pending`` POSTs are read or handed to their stream at once (one
+    more is answered ``503``), a body may hold at most ``max_bytes``
+    (``413``, from its Content-Length or as it arrives) and must arrive whole
+    within ``read_seconds`` (``408``). ``max_concurrent_calls`` applies only
+    once MCP has parsed a message into a tool call, so without these a client
+    could hold any number of large or slow bodies in memory first.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_bytes: int | None,
+        max_pending: int | None,
+        read_seconds: float | None,
+        check_headers: Callable[[Any], Awaitable[Any]] | None = None,
+    ) -> None:
+        self._app = app
+        self._check_headers = check_headers
+        self._max_bytes = max_bytes
+        self._max_pending = max_pending
+        self._read_seconds = read_seconds
+        self.pending = 0  # on the server's event loop: no await between check and count
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        if scope.get("method") != "POST":
+            await _send_refusal(send, 405, b"Method Not Allowed", allow=b"POST")
+            return
+        if self._check_headers is not None:
+            refusal = await self._check_headers(scope)
+            if refusal is not None:
+                await _send_refusal(send, refusal.status_code, bytes(refusal.body))
+                return
+        if self._max_pending is not None and self.pending >= self._max_pending:
+            logger.warning(
+                "Refused an MCP message: already reading max_pending_messages=%d.",
+                self._max_pending,
+            )
+            await _send_refusal(send, 503, b"Too many messages in flight", retry=True)
+            return
+        self.pending += 1
+        try:
+            body = await self._read(scope, receive, send)
+            if body is None:
+                return
+            sent = False
+
+            async def replay() -> Any:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self._app(scope, replay, send)
+        finally:
+            self.pending -= 1
+
+    async def _read(self, scope: Any, receive: Any, send: Any) -> bytes | None:
+        """The whole body, or ``None`` once the request was answered or left."""
+        import anyio
+
+        limit = self._max_bytes
+        declared = _content_length(scope)
+        if limit is not None and declared is not None and declared > limit:
+            await self._too_large(send)
+            return None
+        # One buffer, not a list of the pieces: a body sent a byte at a time
+        # took 90 MiB per MiB as a million small bytes objects.
+        body = bytearray()
+        with anyio.move_on_after(self._read_seconds) as deadline:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return None
+                chunk = message.get("body", b"")
+                if limit is not None and len(body) + len(chunk) > limit:
+                    break
+                body += chunk
+                if not message.get("more_body", False):
+                    return bytes(body)
+        if deadline.cancelled_caught:
+            logger.warning(
+                "Refused an MCP message: its body took more than %g s to arrive.",
+                self._read_seconds,
+            )
+            await _send_refusal(send, 408, b"Message body not received in time")
+        else:
+            await self._too_large(send)
+        return None
+
+    async def _too_large(self, send: Any) -> None:
+        logger.warning(
+            "Refused an MCP message: its body is over max_message_bytes=%d.", self._max_bytes
+        )
+        await _send_refusal(send, 413, b"Message body too large")
 
 
 def bearer_token_guard(app: ASGIApp, token: str) -> ASGIApp:
@@ -480,6 +784,22 @@ class GraphRAGMCPServer:
             50 MiB); passed to :class:`GraphRAGToolkit`.
         instructions: Server instructions sent to the client; defaults to
             :func:`guide_for` the served tools.
+        max_connections: Most SSE connections served at once (default 32);
+            one more is answered ``503`` before any session is made for it.
+            ``None`` lifts the limit.
+        max_concurrent_calls: Most tool calls run at once across all clients
+            and transports (default 16); one more is answered at once with
+            a "busy" error, so the client can try again. It also bounds the
+            database, model and file work the calls start. ``None`` lifts
+            the limit.
+        max_message_bytes: For SSE: most bytes of one message POST (default
+            4 MiB); a larger one is answered ``413`` before MCP reads it.
+            ``None`` lifts the limit.
+        max_pending_messages: For SSE: most message POSTs being read or
+            handed to their stream at once (default 64); one more is answered
+            ``503``. A body must also arrive whole within
+            :data:`MESSAGE_READ_SECONDS` (30), or ``408``. ``None`` lifts
+            the limit.
     """
 
     def __init__(
@@ -495,7 +815,19 @@ class GraphRAGMCPServer:
         plan_limits: Mapping[str, Any] | None = None,
         max_file_bytes: int | None = MAX_FILE_BYTES,
         instructions: str | None = None,
+        max_connections: int | None = MAX_CONNECTIONS,
+        max_concurrent_calls: int | None = MAX_CONCURRENT_CALLS,
+        max_message_bytes: int | None = MAX_MESSAGE_BYTES,
+        max_pending_messages: int | None = MAX_PENDING_MESSAGES,
     ) -> None:
+        self._max_connections = _check_limit("max_connections", max_connections)
+        self._max_concurrent_calls = _check_limit("max_concurrent_calls", max_concurrent_calls)
+        self._max_message_bytes = _check_limit("max_message_bytes", max_message_bytes)
+        self._max_pending_messages = _check_limit("max_pending_messages", max_pending_messages)
+        # Counted on the event loop the server runs on: no await between a
+        # check and its count, so no lock is needed.
+        self._open_connections = 0
+        self._calls_running = 0
         self._rag = rag
         self._name = name
         self._auth_token = auth_token or None
@@ -602,7 +934,31 @@ class GraphRAGMCPServer:
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None, session: Any = None
     ) -> tuple[str, bool]:
-        """Run tool ``name`` for ``session``; returns ``(text, is_error)``."""
+        """Run tool ``name`` for ``session``; returns ``(text, is_error)``.
+
+        With ``max_concurrent_calls`` calls already running, the call is not
+        run: it is answered at once with an error saying to try again.
+        """
+        limit = self._max_concurrent_calls
+        if limit is not None and self._calls_running >= limit:
+            logger.warning(
+                "Refused MCP tool call %s: already running max_concurrent_calls=%d.", name, limit
+            )
+            calls = f"{limit} tool call" + ("s" if limit != 1 else "")
+            busy = ToolError(
+                f"The server is busy: it is running {calls}, as many as it runs at once.",
+                hint="Wait for one of your calls to finish, then try again.",
+            )
+            return str(busy), True
+        self._calls_running += 1
+        try:
+            return await self._run_tool(name, arguments, session)
+        finally:
+            self._calls_running -= 1
+
+    async def _run_tool(
+        self, name: str, arguments: dict[str, Any] | None, session: Any
+    ) -> tuple[str, bool]:
         toolkit = self._session_toolkit(session)
         first = toolkit.ledger.next_number
         try:
@@ -681,7 +1037,14 @@ class GraphRAGMCPServer:
         return server
 
     async def run(self, transport: Transport = "stdio", **kwargs: Any) -> None:
-        """Run the server over the given transport until the client disconnects."""
+        """Run the server over the given transport until the client disconnects.
+
+        For ``"sse"`` the keyword arguments are ``host``, ``port``, and
+        ``ssl_certfile`` / ``ssl_keyfile`` to serve HTTPS (the key file may be
+        left out when the certificate file holds the key). Off localhost the
+        bearer token is the only credential, so serving plain HTTP there logs
+        a warning: anyone on the network path could read and replay it.
+        """
         _require_mcp()
         server = self._build_server()
         init_options = server.create_initialization_options()
@@ -703,11 +1066,23 @@ class GraphRAGMCPServer:
         *,
         host: str = "127.0.0.1",
         port: int = 8080,
-    ) -> None:  # pragma: no cover - network server
+        ssl_certfile: str | None = None,
+        ssl_keyfile: str | None = None,
+    ) -> None:
         import uvicorn  # type: ignore
 
         app = self._sse_app(server, init_options, host=host, port=port)
-        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        check_sse_tls(ssl_certfile, ssl_keyfile)
+        if host not in _LOOPBACK_HOSTS and not ssl_certfile:
+            logger.warning(_PLAINTEXT_WARNING, host)
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level="info",
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+        )
         await uvicorn.Server(config).serve()
 
     def _sse_app(self, server: Any, init_options: Any, *, host: str, port: int) -> Any:
@@ -717,23 +1092,46 @@ class GraphRAGMCPServer:
         from starlette.applications import Starlette  # type: ignore
         from starlette.routing import Mount, Route  # type: ignore
 
-        sse = SseServerTransport("/messages/", **sse_security_kwargs(host, port))
+        security = sse_security_kwargs(host, port)
+        sse = SseServerTransport(
+            "/messages/",
+            **security,
+            **_transport_body_limit(SseServerTransport, self._max_message_bytes),
+        )
+        self._message_limits = _MessageLimits(
+            sse.handle_post_message,
+            max_bytes=self._max_message_bytes,
+            max_pending=self._max_pending_messages,
+            read_seconds=MESSAGE_READ_SECONDS,
+            check_headers=_post_header_check(security.get("security_settings")),
+        )
 
         async def handle_sse(scope: Any, receive: Any, send: Any) -> None:
-            with self.connection_scope():
-                try:
-                    async with sse.connect_sse(scope, receive, send) as (read, write):
-                        await server.run(_OwnContextStream(read), write, init_options)
-                except ValueError as exc:
-                    # The transport already answered (bad Host/Origin, 4xx) and logged why.
-                    logger.debug("SSE connection rejected: %s", exc)
+            limit = self._max_connections
+            if limit is not None and self._open_connections >= limit:
+                logger.warning(
+                    "Refused an SSE connection: already serving max_connections=%d.", limit
+                )
+                await _send_busy(send)
+                return
+            self._open_connections += 1
+            try:
+                with self.connection_scope():
+                    try:
+                        async with sse.connect_sse(scope, receive, send) as (read, write):
+                            await server.run(_OwnContextStream(read), write, init_options)
+                    except ValueError as exc:
+                        # The transport already answered (bad Host/Origin, 4xx) and logged why.
+                        logger.debug("SSE connection rejected: %s", exc)
+            finally:
+                self._open_connections -= 1
 
         app: Any = Starlette(
             routes=[
                 # A plain ASGI app, not a request/response endpoint: the transport
                 # sends the whole response, so nothing may be sent after it.
                 Route("/sse", endpoint=_AsgiApp(handle_sse), methods=["GET"]),
-                Mount("/messages/", app=sse.handle_post_message),
+                Mount("/messages/", app=self._message_limits),
             ]
         )
         if self._auth_token:
@@ -802,6 +1200,56 @@ def check_sse_binding(host: str, auth_token: str | None) -> None:
             f"Refusing to serve MCP over SSE on {host!r} without an auth token. "
             "Set GRAPHRAG_MCP_TOKEN (or pass --token / auth_token=), or bind 127.0.0.1."
         )
+
+
+_PLAINTEXT_WARNING = (
+    "Serving MCP over plain HTTP on %r: the bearer token crosses the network "
+    "unencrypted, and anyone who reads it can replay it until it is changed. Serve "
+    "HTTPS with --ssl-certfile and --ssl-keyfile (ssl_certfile= / ssl_keyfile=), or "
+    "put a TLS-terminating proxy in front."
+)
+
+
+def check_sse_tls(ssl_certfile: str | None, ssl_keyfile: str | None) -> None:
+    """Refuse TLS settings that cannot serve HTTPS: a key file without a
+    certificate file, or a path that is not a file."""
+    if ssl_keyfile and not ssl_certfile:
+        raise ValueError(
+            "An SSL key file was given without its certificate: "
+            "pass --ssl-certfile (ssl_certfile=) too."
+        )
+    for flag, path in (("--ssl-certfile", ssl_certfile), ("--ssl-keyfile", ssl_keyfile)):
+        if path and not os.path.isfile(path):
+            raise ValueError(f"{flag} {path!r} is not a file.")
+
+
+def _post_header_check(settings: Any) -> Callable[[Any], Awaitable[Any]] | None:
+    """The transport's own check of a message POST's headers, run on a scope:
+    an error response, or None. It reads no body, so :class:`_MessageLimits`
+    runs it first: a request the transport would refuse (a rebound Host or
+    Origin, a body that is not JSON) takes no place and has nothing read.
+    ``mcp`` releases without transport security have none."""
+    try:
+        from mcp.server.transport_security import TransportSecurityMiddleware
+        from starlette.requests import Request  # type: ignore
+    except ImportError:  # pragma: no cover - older mcp
+        return None
+    security = TransportSecurityMiddleware(settings)
+
+    async def check(scope: Any) -> Any:
+        return await security.validate_request(Request(scope), is_post=True)
+
+    return check
+
+
+def _transport_body_limit(transport: type, max_bytes: int | None) -> dict[str, Any]:
+    """The SSE transport's own cap on a message body, set to ``max_bytes``
+    (``None``: no cap), so it does not refuse what :class:`_MessageLimits`
+    allows: ``mcp`` 2.3 added one, 4 MiB by default. Earlier releases have
+    none to set."""
+    if "max_request_body_size" not in inspect.signature(transport.__init__).parameters:
+        return {}
+    return {"max_request_body_size": sys.maxsize if max_bytes is None else max_bytes}
 
 
 def sse_security_kwargs(host: str, port: int) -> dict[str, Any]:

@@ -5,7 +5,529 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+Unreleased changes are kept as fragments in [`changelog.d/`](changelog.d/README.md)
+and collected here at release time. Don't edit this file in a pull request.
+
 ## [Unreleased]
+
+### Fixed
+
+- **Extraction keeps large `INTEGER` attributes exact**
+  ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers and integer
+  strings above 2^53 are no longer rounded, and those outside the signed 64-bit range are
+  dropped. Decimal strings are still converted through `float` before the range check.
+
+## [1.9.0]
+
+This release restores the default GLiNER extractor on fresh installs with
+`torch<2.16`, and includes fixes for ingestion, extraction, retrieval,
+document loading, and security. It is a minor release because the security
+hardening (#522) adds new public options (PDF, Markdown and MCP limits and
+`max_rows=`). 1.8.1 was never released.
+
+### Fixed
+
+- **An empty structured `LIST` cell clears the previous property value**
+  ([#526](https://github.com/FalkorDB/GraphRAG-SDK/pull/526)). Lists with
+  no supported items are also treated as empty.
+- **Answer cleanup preserves ordinary text**
+  ([#527](https://github.com/FalkorDB/GraphRAG-SDK/pull/527)). It no longer
+  strips partial words such as `documentation` or phrases such as
+  `(Sourced from Brazil)` as preambles or source citations.
+- **Extraction drops non-finite numeric attributes**
+  ([#488](https://github.com/FalkorDB/GraphRAG-SDK/pull/488)). `INTEGER`
+  and `FLOAT` fields containing NaN or infinity are omitted without
+  discarding the rest of the entity.
+- **Extraction treats `null` text fields as absent**
+  ([#523](https://github.com/FalkorDB/GraphRAG-SDK/pull/523)) rather than
+  turning them into the string `"None"`.
+- **Contextual chunking preserves whole characters when truncating the
+  document reference** ([#520](https://github.com/FalkorDB/GraphRAG-SDK/pull/520))
+  instead of inserting a replacement character at the token boundary.
+- **Ingestion reports the number of relationships the store wrote**
+  ([#529](https://github.com/FalkorDB/GraphRAG-SDK/pull/529)) when the store
+  reports a count; otherwise it falls back to the attempted count.
+- **Evidence checking recognizes a thousands separator next to a unit**
+  ([#531](https://github.com/FalkorDB/GraphRAG-SDK/pull/531)), so `10,000km`
+  is compared the same way as `10,000 km`.
+- **`SentenceTokenCapChunking` and `StructuralChunking` count a literal
+  special-token string in the source as ordinary text** ([#435](https://github.com/FalkorDB/GraphRAG-SDK/issues/435))
+  instead of raising `ValueError` on text such as `<|endoftext|>`, as
+  `ContextualChunking` already does. The same holds where entity and schema
+  text is token-counted: `LLMVerifiedResolution` batching and the LLM dedup
+  judge's prompt packing.
+- **A citation inside a code fence longer than three backticks (or three
+  tildes) is no longer counted as a citation** ([#452](https://github.com/FalkorDB/GraphRAG-SDK/issues/452)).
+  A fence now closes only on a line holding just a run of the same character
+  at least as long as the one that opened it, so a ```` block may hold ```
+  lines and a run in the middle of a line does not end it.
+- **A failed coreference model load no longer leaves `transformers` patched**
+  ([#461](https://github.com/FalkorDB/GraphRAG-SDK/issues/461)). The temporary
+  `LongformerModel._sdpa_can_dispatch` override is now removed when the load
+  raises, including before the fallback load. Concurrent loads run one at a time,
+  so they no longer undo or keep each other's override.
+- **`MarkdownLoader` keeps HTML blocks**
+  ([#426](https://github.com/FalkorDB/GraphRAG-SDK/issues/426)). The loader
+  emitted no element for an HTML block, so text such as
+  `<div>Alice Smith is the CTO of Initech.</div>` never reached structural
+  chunks. It is now emitted as an `html` element with its source lines.
+- Incremental deduplication applies the near-miss limit after filtering for changed entities.
+- **Prose extraction drops a numeric BOOLEAN value other than 0 or 1**
+  ([#455](https://github.com/FalkorDB/GraphRAG-SDK/issues/455)). A number
+  returned for a BOOLEAN attribute went through `bool()`, so `2`, `-1` or
+  `0.5` was stored as `true`. Now only `0` and `1` (including `0.0` and
+  `1.0`) become `false` and `true`, like the strings `"0"` and `"1"`. Any
+  other number is dropped like any value that cannot be coerced: the property
+  is left out of the write, so a new entity has no value for it and an
+  existing entity keeps the value it already has.
+- Grounded discovery skips the relation lookup when no entity type is detected.
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject a `batch_size` below 1**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 18).
+  A negative size made batch embedding return `[]` without calling the
+  provider, and zero raised a `range()` error on the first batch call. Both now
+  raise `ValueError` when constructed.
+- **Changing a list from `DBpediaCatalog.link_entity()` no longer changes its
+  cached result** ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472),
+  item 14). The caller and the cache shared one list; each call now returns a copy.
+- **An uppercase planner correction now wins over the draft before it**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 5). With
+  `{"chunker": "sentence"}` then `{"chunker": "FIXED"}`, the planner picked
+  `sentence`, because the object was chosen before its values were lowercased.
+- **`CsvRecordLoader.load_records()` no longer blocks the event loop**
+  ([#469](https://github.com/FalkorDB/GraphRAG-SDK/issues/469)). The pass that
+  reads and checks the whole file now runs in a thread, as the text, Markdown
+  and PDF loaders already do, so other coroutines keep running meanwhile.
+- The cosine reranker rejects a negative `top_k` instead of silently slicing results.
+- Graph statistics count a node once under each label it carries.
+- DBpedia label lookups escape control characters in SPARQL string literals.
+- Coreference no longer rewrites object `her` as a possessive pronoun.
+- **A `.markdown` file is parsed as Markdown, like `.md`**
+  ([#459](https://github.com/FalkorDB/GraphRAG-SDK/issues/459)). The default
+  loaders for ingestion and ontology discovery and the files tool only checked
+  `.md`, so a `.markdown` file was read as plain text with no headers or
+  sections. As with `.md`, loading a `.markdown` file now needs the optional
+  `markdown-it-py` parser (`pip install graphrag-sdk[markdown]`); without it,
+  the load fails instead of falling back to plain text.
+- **`backfill_relation_pattern()` no longer marks a chunk done when its edge writes fail.** The chunk is listed in `failed_chunks` and a later run retries it.
+- **`ingest(files=...)` takes a file path as given**
+  ([#465](https://github.com/FalkorDB/GraphRAG-SDK/issues/465)). Leading and
+  trailing spaces were stripped, so the listed ` report.txt` read its sibling
+  `report.txt`. A path with extra spaces that names no file is now an error.
+  Globs keep their spaces too; `PlanRule.from_dict` still trims a rule's
+  `match`.
+- **A `datetime` in a `DATE` column is stored as the day**, not with its time of
+  day ([#466](https://github.com/FalkorDB/GraphRAG-SDK/issues/466)), the same
+  as a date written as text.
+  Values already stored keep their timestamp strings: refresh a node table with
+  `update(..., force=True)` and its original record loader, and ingest a
+  relationship table's source again.
+- **The default GLiNER entity extractor loads again on a fresh install.**
+  torch 2.16.0 (17 Dec 2026) removed `torch.jit.script`, and gliner holds
+  transformers below 5.23, whose DeBERTa module uses it at import, so
+  `GLiNER.from_pretrained()` raised `ModelLoadError` (`module 'torch.jit' has
+  no attribute 'script'`) and ingestion with the default extractor failed. The
+  SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
+  `"torch<2.16"` to work around it.
+- **The toolkit's and MCP server's `ingest` no longer report a document as
+  ingested when its model calls failed.** With a key the model provider
+  rejected, the local entity step still wrote entities, every LLM and
+  embedding call failed, and the pipeline withheld the content hash and logged
+  "left incomplete writes", yet `ingest` replied `"status": "ingested"` with
+  `"failed": 0`. A document stored with writes missing now has the status
+  `incomplete` (for text, and per file in `documents`) and an `incomplete`
+  field: the chunks whose entity extraction failed (`extraction_failed`),
+  whose relation extraction failed (`relations_failed`, excluding chunks
+  counted in `extraction_failed`), that were skipped by the extraction
+  latency budget (`chunks_skipped`), and that this run did not embed
+  (`not_embedded`), along with each reported shortfall (`reported`). The hint
+  distinguishes possible local extractor, provider, and database causes
+  without diagnosing them from the counts. Retrying reprocesses the input;
+  allow more time if extraction hit the latency budget. For a batch, the
+  hint names only the incomplete files to retry. The
+  call still succeeds rather than returning an error, since the document's
+  other writes were made. `GraphRAG.ingest()` still returns without raising;
+  its result gains `metadata["chunks_embedded"]`, the chunks this run
+  embedded, beside `chunks_indexed`, which counts the chunks written to the
+  graph. The key is absent when the document was skipped as unchanged, when
+  the chunker produced no chunks, or when there is no embedder; read it with
+  `.get()`.
+
+### Security
+
+- **A tenant ID can't name another graph's ontology graph.**
+  `GraphRAGToolkit.for_tenant()` names a tenant's graph `<base>__<tenant_id>`,
+  and a graph's ontology lives in `<graph>__ontology`. So tenant
+  `acme__ontology` was given tenant `acme`'s ontology graph, and tenant
+  `ontology` the base graph's, and could read, change or delete it. A tenant ID
+  of `ontology`, or one ending in `__ontology`, is now refused with a
+  `ValueError`. **Breaking** only for a tenant that already has such an ID,
+  which was sharing that graph.
+- **Text-to-Cypher bounds the work of a generated query.** A `LIMIT 25` was
+  added only when no `LIMIT` appeared anywhere, so an explicit `LIMIT 1000000`,
+  a `LIMIT` on an inner `WITH`, or an alias named `` `LIMIT` `` let a query
+  return every row, and an unbounded path (`-[*]-`) could walk the whole graph.
+  Now the final `LIMIT` above 25 is lowered to 25 (or to `max_cypher_out`, if
+  that is larger), and a query without one gets `LIMIT 25`. A `LIMIT` that
+  isn't a whole number, a variable-length path without an upper bound of at
+  most 5 hops (in decimal digits), or a `UNION` (whose final `LIMIT` bounds
+  only its last part) is refused, so the model is asked again; the generation
+  prompt states these rules, so the model need not learn them from a refusal.
+  A property,
+  label or map key spelled `limit` is not taken for a `LIMIT`. A generated
+  query runs for at most 10 seconds, also when the connection's
+  `query_timeout_ms` is longer or sets none (`None` or `0`); with none, a
+  server whose `TIMEOUT_MAX` is lower runs it under that instead of refusing
+  it. New
+  constants: `MAX_GENERATED_ROWS`, `MAX_GENERATED_HOPS`,
+  `MAX_GENERATED_QUERY_MS`; `generate_cypher()` and
+  `execute_cypher_retrieval()` take `max_rows=`.
+- **An ingest call walks the files root once, however many globs it has.**
+  `ingest(files=[...])` takes up to 200 paths or globs, and each glob walked the
+  whole files root (up to 100,000 entries) before duplicates were dropped:
+  200 copies of one glob over 20,000 files took 80 s; now 0.4 s. A repeated
+  entry is read once (globs compare case-insensitively), and one call's globs
+  times the files under the root may make at most 2,000,000 comparisons
+  (`MAX_GLOB_CHECKS`, 20 globs over 100,000 files), or the call is refused.
+- **Markdown is parsed for its structure only within a budget.** The Markdown
+  parser made about 600 MiB of state per MiB of headings or short paragraphs
+  (gigabytes for one file under the 50 MiB file limit), and a table's rows
+  multiply by its columns (1 MiB of wide tables ran for over nine minutes).
+  `MarkdownLoader` (and `ingest(files=...)`) now reads a file of over
+  1,000,000 lines, or one that would make over 200,000 parser tokens, as plain
+  text, without its structure; a table is given only the lines its tokens
+  allow, so it stops before it passes the budget. The largest of 420,882 real
+  Markdown files measured makes 164,119 tokens. Each limit is a
+  `MarkdownLoader(max_lines=, max_tokens=)` argument (`None` lifts it). The
+  parser's inline pass is off (only the block structure was read), and a
+  heading over 200 characters is cut to 200 in the breadcrumbs below it: the
+  structural chunker starts every element's text with them, so six 16 KiB
+  headings over 1,600 short paragraphs made 150 MiB of chunk text from a 100
+  KiB file.
+- **PDFs from the files root are read in a child process with limits.**
+  A PDF's text is read a whole page at a time, so a small page could make the
+  parser use any amount of memory and time before the character limit
+  counted it: a 1,715-byte PDF of nested forms kept PyMuPDF busy for over
+  five minutes in the toolkit's own process. `preview_files` and
+  `ingest(files=...)` now read every PDF through `read_pdf_isolated()`, a
+  child process that is stopped after 10 minutes of wall time (1 minute for a
+  preview sample), after as much CPU time where the OS limits it, and, on
+  Linux, past 2 GiB of address space: that PDF now fails in 10 s with "needs
+  more than 2,048 MiB of memory" while the server stays under 90 MiB. Page
+  and character limits and their errors are unchanged, and a normal PDF reads
+  to the same text. `PdfLoader(isolated=True)` does the same for `rag.ingest()`
+  (default `False`), with the reader opening the file itself. The reader
+  keeps any stricter limit it inherits. A preview sample is read through
+  `sample_pdf_isolated()`, which cuts each page to the sample's size in the
+  child, so the server receives less than twice the sample's characters
+  however much a page expands; on POSIX the child reads the file the preview
+  opened and checked, so the server never holds its bytes (a 30 MB PDF peaked
+  at 60 MB in the server when they were sent, 0.1 MB now). At most 4 readers
+  run at once, previews and ingestion together (`PDF_MAX_READERS`; the others
+  wait). The limits are `pdf_loader.PDF_PARSE_SECONDS`,
+  `PDF_SAMPLE_SECONDS` and `PDF_PARSE_MEMORY_BYTES` (`None` reads without the
+  memory limit; on Linux a reader that cannot set it reads nothing). The
+  reader runs as `sys.executable -I`, so the server must run on a Python
+  interpreter that can import the PDF library: a frozen app (PyInstaller) has
+  none and is refused with a `LoaderError`, and a host that embeds Python
+  under its own executable (uWSGI) cannot read PDFs this way.
+- **The SSE server bounds message POSTs before MCP reads them.**
+  `max_concurrent_calls` counts a tool call only once MCP has parsed its
+  message, so a client holding the token could keep any number of large or
+  slow message bodies in memory first; only `mcp` 2.1+ caps a body (at 4 MiB),
+  and `mcp>=2` allows 2.0. An SDK middleware in front of `/messages/`, after
+  the token check and the transport's own Host, Origin and Content-Type
+  check (any other method than POST is answered `405` with `Allow: POST`
+  first, as the transport answers it), now reads at most 64 message POSTs at once
+  (`max_pending_messages`, else `503` with `Retry-After`), at most 4 MiB of
+  body each (`max_message_bytes`, else `413`, from `Content-Length` or as the
+  body arrives), and each body whole within 30 s (`MESSAGE_READ_SECONDS`,
+  else `408`). Both limits are `GraphRAGMCPServer` arguments and
+  `--max-message-bytes` / `--max-pending-messages` flags (with
+  `GRAPHRAG_MCP_MAX_MESSAGE_BYTES` / `GRAPHRAG_MCP_MAX_PENDING_MESSAGES`);
+  `None` or `0` lifts one. The transport's own body cap (`mcp` 2.3+) is set
+  to `max_message_bytes`, so it does not refuse what that allows.
+
+## [1.8.0] - 2026-12-16
+
+Security fixes from a review of the SDK: text-to-Cypher runs its query
+read-only, a PDF is limited to 10,000 pages and 50,000,000 characters of
+text, the MCP server can serve HTTPS and limits the tool calls it runs at
+once (16) and its SSE connections (32), and on Windows a file reached through
+a link swapped into `files_root` is refused. Three changes can break a setup
+that worked before: a PDF over either limit is refused,
+`ConnectionConfig.from_url()` decodes percent-encoded credentials, and an MCP
+client that runs more than 16 tool calls at once gets busy errors for the
+extra ones. `update()` no longer loses facts when two chunks of a document
+repeat their text or when extraction is incomplete, a chunker's or document's
+metadata no longer overwrites their own fields, and `ContextualChunking`
+counts tokens with its base chunker's tokenizer.
+
+### Security
+
+- **Text-to-Cypher runs the generated query read-only.** With
+  `enable_cypher=True`, a question could steer the model into a write that
+  passed validation: a comment between a keyword and what follows it
+  (`SET/**/n.name`), or `//` inside a string, hid the write from the text
+  check, and the query ran as an ordinary write, changing or deleting every
+  node it matched. The query now runs with `GRAPH.RO_QUERY`, so FalkorDB
+  refuses any write. The validator also reads strings and comments as
+  FalkorDB does, so it rejects these forms and the model is asked again.
+- **A PDF is limited to 10,000 pages and 50,000,000 characters of text**, in
+  `PdfLoader` and in the toolkit's `ingest(files=...)`. A small PDF whose
+  pages all draw one shared content stream extracts to hundreds of times its
+  size (a 79 KB file to 30 million characters), all of it held in memory
+  before any limit applied; `max_file_bytes` bounds only the file. A PDF over
+  a limit now raises `LoaderError`: the page count is checked before any page
+  is read, and reading stops at the page that passes the text limit.
+  `PdfLoader(max_pages=..., max_chars=...)` sets the limits, and `None` lifts
+  one. **Breaking:** a PDF over either limit, which loaded before, is now
+  refused.
+- **The MCP server can serve HTTPS, and warns when it serves plain HTTP off
+  localhost.** Off localhost the bearer token is the only credential, and
+  the SSE server only spoke plain HTTP, so anyone on the network path could
+  read the token and replay it, with every tool served (the write tools
+  unless `--read-only`). `--ssl-certfile` / `--ssl-keyfile` (or
+  `GRAPHRAG_MCP_SSL_CERTFILE` / `GRAPHRAG_MCP_SSL_KEYFILE`, or `ssl_certfile=`
+  / `ssl_keyfile=` to `run("sse", ...)`) now serve HTTPS. Serving plain HTTP
+  off localhost still works, for a TLS-terminating proxy in front, but logs
+  a warning. A key file without a certificate, or a path that is not a
+  file, stops the server before it starts.
+- **On Windows, a file reached through a junction swapped in while it was
+  opened is refused.** Without `dir_fd`, the toolkit checks a file's path is
+  under `files_root` and then opens it by name, which follows a symlink or
+  junction swapped in between, so a file outside the root could be
+  previewed or ingested, or a hidden one inside it. The open file's own
+  path, from `GetFinalPathNameByHandleW`, must now be the path that was
+  validated, so a file reached through any link is refused. POSIX already
+  opened each folder without following links and is unchanged.
+
+- **The MCP server limits the tool calls it runs at once and its SSE
+  connections.** Every connection and call ran as soon as it came, so one
+  client holding the token, or any local one, could keep the database, the
+  model provider (and its bill) and the server busy for everyone. At most 16
+  tool calls now run at once across all clients; a call past that comes back
+  at once as a "busy" error the agent can retry; a cancelled call keeps its
+  place until the file work it started in worker threads ends, as a thread
+  cannot be stopped. At most 32 SSE connections
+  are served at once; one more is answered `503` with `Retry-After`. Set
+  them with `GraphRAGMCPServer(max_concurrent_calls=..., max_connections=...)`
+  (`None` lifts one), `--max-concurrent-calls` / `--max-connections` or
+  `GRAPHRAG_MCP_MAX_CONCURRENT_CALLS` / `GRAPHRAG_MCP_MAX_CONNECTIONS` (`0`
+  lifts one). A client that ran more calls at once than that now gets busy
+  errors for the extra ones.
+
+### Fixed
+
+- **Text-to-Cypher keeps a generated query's string values and `path`
+  properties.** The fixes applied before a generated query runs also
+  rewrote text inside strings: `'shortestPath(x)'` was searched for as
+  `'(x)'`, and `'path = joy'` as `'joy'`. A property named `path` lost its
+  name (`d.path = 'a.md'` became `d.'a.md'`, which fails), and a `LIMIT` in
+  a string or comment kept the default `LIMIT 25` from being added. Strings,
+  backticked names and comments are now kept as written. A query ending in
+  `;` and a comment (`RETURN n; // done`) got `LIMIT 25` after the `;`, a
+  second statement that fails; the `;` is now dropped first.
+- **`update()` no longer drops entities or relationships when two chunks of a
+  document have identical text** ([#470](https://github.com/FalkorDB/GraphRAG-SDK/issues/470)).
+  The chunk cache rebuilt both from one of them, so what only the other had
+  extracted was lost. Such chunks are now extracted again.
+- **`update()` keeps the previous version when extraction is incomplete.** A
+  failed or skipped chunk used to be reported while the update still cut over,
+  deleting facts only the old chunks held. It now raises `ExtractionError`
+  before writing any entity or relationship.
+- **Chunker metadata no longer overwrites a Chunk's own fields**
+  ([#462](https://github.com/FalkorDB/GraphRAG-SDK/issues/462)). A custom
+  chunker returning `text`, `index` or `id` in `TextChunk.metadata` replaced the
+  stored passage, position or node id. The chunk's values are now kept.
+  The same applies to `DocumentInfo.metadata`: `id`, `path` and `content_hash`
+  no longer replace the Document's own values.
+- **`FixedSizeChunking` and `SentenceTokenCapChunking` reject a negative
+  overlap** (`chunk_overlap`, `overlap_sentences`) with a `ValueError` instead
+  of accepting it and silently dropping text between chunks.
+- **`MarkdownLoader` raises `LoaderError` on a file that is not valid in the
+  configured encoding** instead of a bare `UnicodeDecodeError`, matching
+  `TextLoader`.
+- **`ContextualChunking` counts tokens with its base chunker's tokenizer**
+  ([#445](https://github.com/FalkorDB/GraphRAG-SDK/issues/445)). With a
+  custom `base_chunker`, the `max_document_tokens` cut and the `token_count`
+  metadata always used `cl100k_base`, so a chunker on another encoding
+  (`SentenceTokenCapChunking(encoding_name="o200k_base")`) was measured in
+  the wrong tokens. The base chunker's `encoding_name` is now used, with
+  `cl100k_base` for a chunker that has none, and an `encoding_name` given
+  next to `base_chunker` is accepted as an override instead of refused.
+- **`ConnectionConfig.from_url()` decodes percent-encoded credentials**
+  ([#468](https://github.com/FalkorDB/GraphRAG-SDK/issues/468)). A user or
+  password with a reserved character has to be percent-encoded in a URL, and
+  it was passed on still encoded:
+  `from_url("redis://user%40example.com:p%3Ass@db.example:6380")` gave the
+  user `user%40example.com` and the password `p%3Ass`, not the credentials
+  the URL stands for. Both are now decoded once, as redis-py's own
+  `from_url()` does: the user is `user@example.com` and the password `p:ss`.
+  A `+` stays a `+`, and a `%` that does not start an escape is kept.
+  **Breaking:** a user or password that holds a literal `%` followed by two
+  hex digits must now be written with `%25` in the URL, or passed as the
+  `username` or `password` keyword argument, which is never decoded.
+
+## [1.7.1] - 2026-12-02
+
+### Fixed
+
+- **One edge whose embedding is not a vector no longer empties the relation
+  walk** ([#413](https://github.com/FalkorDB/GraphRAG-SDK/issues/413),
+  regression in 1.7.0). Since 1.7.0 the walk ranks edges by their embedding's
+  cosine distance to the question, in one query for all the top entities. An
+  embedding stored as a list (a client that reads `properties(r)` gets the
+  vector back as a list and writes the list back) or a string failed that
+  query, so retrieval returned no relationships at all, and the agent's
+  `retrieve` tool failed. Such an edge now ranks with the edges that have no
+  embedding. A vector of another dimension (another embedding model) cannot
+  be checked inside a query; when FalkorDB rejects the ranking, the walk runs
+  again unranked and logs a warning. The relationship vector search's scan,
+  used when the RELATES vector index is missing, skips non-vector embeddings
+  too.
+- **Text-to-Cypher no longer steers rows to the entity description**
+  ([#414](https://github.com/FalkorDB/GraphRAG-SDK/issues/414), regression in
+  1.7.0). A rule added in 1.7.0 named `e.description` as the property to
+  return, so lookups came back with each entity's description, a summary of
+  every passage that mentions it, which could bury the answer. The prompt now
+  asks for `name` and the schema's properties that answer the question, and
+  for the description only when the question asks what the entity is; its
+  examples no longer return it.
+- **Text-to-Cypher knows which labels a relation connects**
+  ([#412](https://github.com/FalkorDB/GraphRAG-SDK/issues/412)). Every edge is
+  `RELATES`, and the prompt listed only the relation types, so the model
+  guessed the far label; a wrong guess ran, returned no rows, and the question
+  was answered from unrelated passages. The prompt now shows each relation's
+  declared patterns, source first (`HAS_ROLE: (:Person)->(:Department)`), with
+  one example query. Relations without patterns are listed as before.
+- **`update(cache_unchanged_chunks=True)` loads the model before writing,
+  too.** 1.7.0 loads a GLiNER or spaCy model before a document's chunks are
+  written. On this path the extractor is wrapped in `CachedChunkExtraction`,
+  which did not pass `prepare()` on, so the model first loaded during
+  extraction, after the pending chunks were written; `update()` then removed
+  them, and the live document was not touched. The wrapper now prepares the
+  strategy it wraps, so a model that cannot load fails before any write, and
+  no chunks are left behind if that cleanup fails or when
+  `CachedChunkExtraction` is used with `IngestionPipeline` directly. An
+  update that gets past the content-hash check (the document changed, or
+  `force=True`) now loads the model even when every chunk is unchanged and
+  nothing is extracted, since `prepare()` runs before the chunk cache is
+  checked: such an update fails with `ModelLoadError` where the model cannot
+  load (offline, not downloaded), and the first one in a process pays for
+  the load. An unchanged document with `force=False` still returns
+  `no_op=True` without touching the model.
+- **MCP redaction stops an unterminated quoted secret at a carriage return.**
+  Quoted secrets are masked in error text, but an unterminated value could
+  consume text after a `\r`. The mask now stops at either `\r` or `\n`,
+  including when a backslash precedes the line break. A quoted value that
+  closes is still masked whole, across a `\r` inside it.
+- **Dedup keeps both edges' text when a merge collapses two relationships**
+  ([#371](https://github.com/FalkorDB/GraphRAG-SDK/issues/371)). When two
+  merged entities each had a `RELATES` edge of the same type to the same
+  entity, the edges became one and the duplicate's `description` and `fact`
+  replaced the survivor's, so one side's evidence was lost, from relationship
+  search too (an edge's embedding is built from its `fact`). The collapsed
+  edge now keeps both descriptions, each once, joined with ` | `, and its
+  `fact` is rebuilt from them; `finalize()` embeds it again when it changed.
+- **The SDK imports on Python 3.10 under macOS 27.** scipy 1.15 is the last
+  series for Python 3.10, and its macOS wheels include gfortran-built modules
+  (PROPACK, three ODE solvers and COBYLA) that the macOS 27 loader refuses: "section
+  '__DATA/__thread_bss' has a zero-fill section type, but offset field is not
+  zero". `import graphrag_sdk` reaches one of them through
+  `scipy.cluster.hierarchy`, and so does the default GLiNER model's load, so
+  both failed. On Python 3.10 under macOS, scipy is now held below 1.15
+  (1.14.1 loads). Other platforms and Python 3.11+ keep `scipy>=1.11,<2`.
+  Earlier SDK versions were affected too; on one of them, installing
+  `scipy<1.15` fixes it.
+
+## [1.7.0] - 2026-11-23
+
+Retrieval context reads the same in every strategy, one edge per relation
+line, with a few more passages by default; prompts or token budgets tuned to
+the old output may need a look. Any reasoning model works without a setting,
+and `graphrag-mcp` defaults to `gpt-6-luna` before gpt-4o-mini leaves OpenAI's
+API. An entity's description is stored once: the `descriptions` list is no
+longer written, and a count of the pieces stands in for the second copy.
+Graphs written by earlier versions read as before. `finalize()` gives chunks a
+readable name. GLiNER fails loudly when its model cannot load, ontology
+discovery survives a temporary model error, a new graph accepts its first
+declared ontology, the dedup judge's one-member groups no longer leave
+entities pending, and the agent asks before adding types to an ontology the
+user supplied.
+
+### Changed
+
+- **Retrieval context is a little larger and reads the same everywhere.**
+  `MultiPathRetrieval`'s `chunk_top_k` default goes from 15 to 20, and the
+  passages shown follow it. Every relation line is now one edge,
+  `src —[TYPE]→ tgt: description [key: value]` (the edge's description first,
+  its `fact` only when it has none), in place of the old two-hop chain lines.
+  `LocalRetrieval`'s related entities read `name (Type): description [key:
+  value]` instead of a raw dict. Entity lines carry their table values, cut
+  near 200 characters even when one value alone is longer, and two entities
+  that share a name but hold different values stay two lines. Relation lines
+  from vector search carry a relationship table's values too, the walk does
+  not return an edge twice, and two edges between same-name entities with
+  different evidence both stay. `LocalRetrieval` leaves out chunks of a
+  document mid-update, and text-to-Cypher rows that return lists, maps or
+  whole chunks read as text. A relationship table's edges have no embedding,
+  so the question-ranked walk keeps a share of its room for them, and an
+  `aliases` value stored as a single string counts as one alias instead of
+  failing name search. `LocalRetrieval`, like `MultiPathRetrieval`, shows a
+  contextual chunk's own text without the model-written context, and
+  reranking embeds only the candidates without a stored vector however many
+  there are, instead of re-embedding them all when more than a tenth lack one.
+  Prompts or token budgets tuned to the old output may need a look.
+- **Any reasoning model works without a setting.** `LiteLLM` and
+  `OpenRouterLLM` decided how to send `temperature` and the token cap by the
+  model's name, and knew only names starting `o1`, `o3` and `gpt-5`. A model
+  outside that list, such as `gpt-6-luna` (OpenAI's suggested replacement for
+  gpt-4.1 and gpt-4o-mini, which leave its API on 14 January 2027), `o4-mini`,
+  or any model behind an Azure deployment name, got `temperature=0.0` and
+  `max_tokens`, and a model that rejects them failed every call. The name is now
+  only a first guess (`o4` and `gpt-6` added): when a model rejects
+  `temperature` or `max_tokens`, the request is sent again at once without the
+  temperature, or with `max_completion_tokens`, and the LLM keeps that for its
+  later requests. These re-sends do not count against `max_retries` and wait
+  for no backoff. LiteLLM raises the rejection itself, before any network call,
+  for the models it knows, so they cost nothing; any other model costs at most
+  one rejected request per parameter. With `reasoning_effort="none"`, on the
+  LLM or on a call, the temperature is sent, since a gpt-5.x model with
+  reasoning off takes one; a temperature rejected at one `reasoning_effort` is
+  dropped at that effort only. A re-sent request gets its own `timeout`.
+  LiteLLM's own `supports_reasoning` flag was not used: it is also true for
+  Claude and Gemini, which take a temperature.
+- A call's `max_tokens=None` now means no output limit on every model; on a
+  reasoning model it used to fall back to the LLM's own `max_tokens`. The
+  LLM's `max_tokens` no longer overwrites a `max_completion_tokens` passed
+  with a call.
+- **`graphrag-mcp` defaults to `openai/gpt-6-luna`.** Without
+  `GRAPHRAG_MODEL`, the MCP server used `gpt-4o-mini`, which leaves OpenAI's
+  API on 14 January 2027. It now uses `openai/gpt-6-luna` with reasoning off
+  (`reasoning_effort="none"`). A model set in `GRAPHRAG_MODEL`, including an
+  Azure deployment, is used as before.
+- **An entity's description is stored once.** A description of more than one
+  piece (what several chunks said, or a merge) was stored twice: as the
+  `descriptions` list and as `description`, the same text joined with `" | "`.
+  Search, prompts, the dedup judge and the tools only ever read `description`,
+  so the list is no longer written, on entities or on `MENTIONED_IN` edges.
+  In its place, a description of two or more pieces carries
+  `description_piece_count`, the number of pieces: an integer, not a second
+  copy of the text. A `|` inside one piece is stored as `" ¦ "`, so a
+  description with a count splits back into its pieces exactly at `|`; one
+  without a count is read whole. The limits are unchanged: a write adds at most
+  20 pieces and `finalize()` summarises an entity holding more than 5 (found by
+  the count, without reading the text). Graphs written by earlier versions keep
+  working: their text has no count, so it is read as it was written, each list
+  item one piece and a description without a list one piece, `|` and all (a
+  table row's evidence stays one piece). The next write of a description stores
+  it with a count and drops the list. A custom extractor's description is one
+  piece too, and so is a `description` written straight to the graph on an
+  entity without a count; one written straight over a description that has a
+  count must also remove `description_piece_count`, or it is split at `|`.
+- **An ontology attribute named `description` no longer replaces the
+  extracted description.** What the chunks said wins; the attribute's value
+  stands in only where they said nothing.
 
 ### Added
 
@@ -20,6 +542,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ConnectionConfig.from_url()` keyword arguments override the URL.** Only
+  `ssl` could be overridden: passing `host`, `port`, `username` or `password`
+  raised `TypeError: got multiple values for keyword argument`, as in
+  `from_url("rediss://user:pw@host:6380", port=7000)`. Every keyword argument
+  now wins over the value parsed from the URL, and an explicit `None` clears
+  one, such as the URL's credentials (#405).
+
+- **GLiNER no longer fails silently on a clean install.** The default GLiNER
+  model needs `protobuf` to load its tokenizer, and a clean install did not
+  include it. The load failed with "Error parsing line ... spm.model", every
+  chunk logged "Step 1 NER failed", and extraction quietly continued with the
+  LLM only. `protobuf` is now a dependency. If a GLiNER model still cannot load,
+  ingestion fails once with a clear `ModelLoadError` (an `ExtractionError`)
+  naming the model and, when `protobuf` is missing, the package to install. The
+  failure is remembered for 60 seconds rather than retried for every chunk, then
+  a later ingest tries the load again. A missing or broken package raises
+  `ModelImportError`, which is also an `ImportError`, so `except ImportError`
+  still catches a missing `gliner` as before. A plain `ExtractionError` from a
+  custom extractor still fails only its own chunk.
+  - The model loads before a document's chunks are written (a new
+    `ExtractionStrategy.prepare()` and `EntityExtractor.ensure_ready()`, both
+    no-ops by default), so a broken model leaves no half-written document.
+  - `SpacyExtractor` raises `ModelLoadError` for a missing package or model
+    (still an `ImportError` / `OSError`) or any other load or import failure,
+    such as a missing pipeline plugin or a numpy version mismatch (the hint says
+    to install the extra only when spaCy itself is missing), and, like GLiNER, tries the load
+    again after 60 s, so a model downloaded later is picked up without a
+    restart. Grounded discovery stops on a `ModelLoadError` instead of
+    returning an empty ontology.
+  - `CompositeExtractor` lets every member finish the chunk before raising, so
+    a member in a worker thread (GLiNER, spaCy) is not abandoned mid-inference
+    and its load error is the one reported. A `TimeoutError` or
+    `ConnectionError` now fails only its member, on every Python version. A
+    member without `ensure_ready()` counts as ready.
+
+- **The dedup judge accepts a one-member group.** The model sometimes answered
+  a set with a group of one entity carrying a name (`SET 1 GROUP: 5 | NAME:
+  ...`). The run rejected the whole set, asked again, got the same answer all
+  three times, and left the set's entities pending, so they were never
+  deduplicated. A one-member group now means that entity has no duplicate: it
+  stands alone and the name or `KEEP` on it is not used; the set's other groups
+  are kept. Two exceptions still ask the set again, since the judge meant a
+  merge it did not write: two one-member groups with the same name, and a
+  one-member group named as another member. A member number written twice
+  (`GROUP: 1, 2, 2`) is still read once.
+
+- **The agent asks before adding types to the user's ontology.** When
+  ingestion drops types the ontology lacks, the MCP guide and the ingest hint
+  told the agent to add them with `set_ontology` on its own, even when the user
+  had supplied the ontology. Now, unless the agent designed the ontology in the
+  same conversation (a user's, the operator's, or one already in the graph),
+  it shows the user what was dropped and adds only what they approve; the rest
+  stays out of the graph. An ontology the agent designed itself is still
+  extended by the agent, which tells the user what it added. The approval
+  hint now comes before the ready-made `set_ontology` call, and when a toolkit
+  does not serve `set_ontology`, the hint no longer suggests it and says only
+  the server operator can add types.
+
+- **One temporary model error no longer fails ontology discovery.**
+  `extract_with_retry` turns off the SDK provider's retry loop so its attempt
+  count stays exact, and it retried only responses that failed to parse or
+  failed semantic validation. A call that failed outright (an HTTP 500 from
+  Azure, a 429, a dropped connection) was retried only by the HTTP client's
+  own two retries, normally a couple of seconds, so one such error that
+  outlasted them among the ~20 calls of a discovery run failed the whole run.
+  Those are now retried up to twice more with a backoff, apart from the parse
+  budget. A request that timed out at the provider (HTTP 408, or the OpenAI
+  client's timeout error) counts as temporary too; other 4xx errors (400, 401,
+  a content filter) still fail at once. `is_transient_llm_error()` in
+  `core/providers/_retry.py` decides which is which: the HTTP status for
+  provider responses (5xx, 408, 409, 429), or a connection error when there is
+  no status (the built-in `ConnectionError`, the OpenAI client's
+  `APIConnectionError` that OpenRouter raises, or an httpx, aiohttp or
+  requests connection error from a custom provider, also when it is the cause
+  of the error the provider raises). The retry warning logs the exception type
+  and HTTP status only.
 - **Missing ontology attributes no longer erase extracted values.**
   Values absent from a chunk no longer overwrite values from other chunks or
   system properties such as `description`; resolution merges also fill
@@ -59,6 +657,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `finalize()`; re-ingesting unchanged text armed it although nothing was
   written. Table writes now count; unchanged text, unchanged tables and
   relationship-only tables do not (#364, #384).
+- **A first ontology can give a default label its attributes.** Reading an
+  empty ontology store seeds the eleven default labels with no attributes, and
+  `register()` refused any new attribute or pattern on an existing label. So a
+  new graph, read once, refused its first declared ontology: "Refusing to add
+  new attribute(s) ['event_type', 'timestamp'] to existing label 'Event'". The
+  refusal now applies only to a label that holds data (a node of that label,
+  or an edge of that relation type, in the data graph). A label with none,
+  including on a data graph that does not exist yet, may gain attributes and
+  patterns. Type changes are still refused, and when a declaration adds to a
+  stored label but the data graph cannot be read (a timeout, an unreachable
+  server), `register()` fails with that error and writes nothing. A pattern or
+  attribute added to a stored relation is written the way
+  `add_relation_pattern` and relation attributes are, so every pattern of the
+  relation keeps the same properties. The data check ignores the SDK's own
+  structure edges (`PART_OF`, `NEXT_CHUNK`, `MENTIONED_IN`) and reads the data
+  graph the store belongs to. The message for a label that holds data says to
+  declare it without the additions and add them with `add_attribute` /
+  `add_relation_pattern`, instead of "not yet supported" (#395).
 
 ## [1.6.0] - 2026-11-02
 

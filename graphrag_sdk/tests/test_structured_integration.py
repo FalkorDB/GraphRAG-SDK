@@ -2122,3 +2122,23 @@ class TestAnEdgeFactFollowsItsRow:
         assert result.no_op is False
         assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", True]]
         await rag.close()
+
+    async def test_a_reference_fact_names_the_node_another_table_wrote(
+        self, real_falkordb_rag_factory, llm, resolver, orgs_csv, employees_csv
+    ):
+        """employees.csv carries only ORG-42; orgs.csv already named it."""
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(ORGS, EMPLOYEES)
+        )
+        await rag.ingest(orgs_csv)
+        await rag.ingest(employees_csv)
+
+        facts = await _rows(
+            rag, "MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() RETURN r.fact ORDER BY r.fact"
+        )
+        assert facts == [
+            ["(Alice Smith, WORKS_AT, Acme Corp)"],
+            ["(Bob Jones, WORKS_AT, Acme Corp)"],
+            ["(Carol White, WORKS_AT, Globex)"],
+        ]
+        await rag.close()

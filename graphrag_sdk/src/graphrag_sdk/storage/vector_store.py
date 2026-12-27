@@ -8,7 +8,7 @@ import asyncio
 import logging
 from typing import Any
 
-from graphrag_sdk.core.connection import FalkorDBConnection
+from graphrag_sdk.core.connection import FalkorDBConnection, is_database_fault
 from graphrag_sdk.core.exceptions import DatabaseUnavailableError
 from graphrag_sdk.core.models import TextChunks
 
@@ -27,6 +27,18 @@ _INDEX_BUILD_WAIT_S = 600.0
 # IS-NULL filter (e.g. server bug, persistent embedding failures).
 _MAX_PAGINATION_ITERATIONS = 10_000
 
+# A RELATES edge ``embed_relationships`` embeds, given it has no vector yet:
+# a non-empty fact (an empty one, filtered after the LIMIT, filled whole pages
+# and stopped the pass). Not an edge only relationship tables own: each
+# carries its mapping's one template fact and no endpoint names, so it took
+# relationship-search slots retrieval then threw away. An edge a document
+# also supports is embedded as before.
+_REL_EMBEDDABLE = (
+    "r.fact IS NOT NULL AND r.fact <> '' "
+    "AND (size(coalesce(r.structured_sources, [])) = 0 "
+    "OR size(coalesce(r.source_chunk_ids, [])) > 0)"
+)
+
 # Substrings FalkorDB returns when an index already exists. Mirrors
 # ``FalkorDBConnection._NON_TRANSIENT_MARKERS`` for the index-creation
 # subset — both markers indicate the operation is already done, so we
@@ -41,8 +53,9 @@ _MISSING_VECTOR_INDEX_MARKERS = (
     "attempted to access undefined attribute",
 )
 
-# Characters that RediSearch treats as syntax in fulltext queries.
-_REDISEARCH_SPECIAL = set(r""",./<>{}[]\"':;!@#$%^&*()-+=~|""")
+# Characters that RediSearch treats as syntax in fulltext queries or splits
+# indexed text on. '?' and '`' are separators too, though not query syntax.
+_REDISEARCH_SPECIAL = set(r""",./<>{}[]\"':;!@#$%^&*()-+=~|?`""")
 
 
 # Upper bound on how many neighbours a vector search asks the index for while
@@ -51,18 +64,52 @@ _MAX_TIE_FETCH = 1024
 
 
 def _escape_fulltext_query(text: str) -> str:
-    """Escape special characters for RediSearch fulltext queries.
+    """Turn free text into a RediSearch fulltext query of plain terms.
 
-    Prepends a backslash to every character that RediSearch treats as
-    a separator or operator so the term is searched literally.
+    The index splits indexed text on these characters, so ``AT&T`` is stored
+    as the terms ``at`` and ``t``. Escaping them instead would search for the
+    single term ``at&t``, which the index never holds. Replacing each with a
+    space splits the query the same way and drops any operator meaning.
     """
-    escaped: list[str] = []
-    for ch in text:
-        if ch in _REDISEARCH_SPECIAL:
-            escaped.append(f"\\{ch}")
-        else:
-            escaped.append(ch)
-    return "".join(escaped)
+    return " ".join("".join(" " if ch in _REDISEARCH_SPECIAL else ch for ch in text).split())
+
+
+# Columns of a RELATES search hit, given the edge as ``r`` and its endpoints
+# as ``a`` and ``b``. Names come from the endpoints, falling back to the names
+# stored on the edge, which predate any dedup merge that moved it.
+_RELATES_HIT_COLUMNS = (
+    "COALESCE(a.name, r.src_name) AS src, r.rel_type AS type, "
+    "COALESCE(b.name, r.tgt_name) AS tgt, r.fact AS fact, "
+    "r.description AS description, a.id AS src_id, b.id AS tgt_id, "
+    "a.description AS src_description, b.description AS tgt_description"
+)
+# The edge's own values (a relationship table's signed columns), after the score.
+_RELATES_HIT_VALUES = (
+    "[k IN keys(r) WHERE k CONTAINS '__' AND NOT k ENDS WITH '__dropped' | [k, r[k]]] "
+    "AS edge_values"
+)
+
+
+def _relates_hit(row: list[Any]) -> dict[str, Any]:
+    """One row of ``_RELATES_HIT_COLUMNS`` plus the trailing score and
+    ``edge_values`` columns, as a dict."""
+
+    def col(i: int) -> Any:
+        return row[i] if len(row) > i and row[i] is not None else ""
+
+    return {
+        "src_name": col(0),
+        "type": col(1),
+        "tgt_name": col(2),
+        "fact": col(3),
+        "description": col(4),
+        "src_id": col(5),
+        "tgt_id": col(6),
+        "src_description": col(7),
+        "tgt_description": col(8),
+        "score": row[9] if len(row) > 9 else 0.0,
+        "edge_values": list(row[10]) if len(row) > 10 and row[10] else [],
+    }
 
 
 class VectorStore:
@@ -332,13 +379,7 @@ class VectorStore:
                 # so each query naturally returns the next un-embedded batch.
                 result = await self._conn.query(
                     "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
-                    "WHERE r.embedding IS NULL AND r.fact IS NOT NULL "
-                    # Not an edge only relationship tables own: each carries its
-                    # mapping's one template fact and no endpoint names, so it
-                    # took relationship-search slots retrieval then threw away.
-                    # An edge a document also supports is embedded as before.
-                    "AND (size(coalesce(r.structured_sources, [])) = 0 "
-                    "OR size(coalesce(r.source_chunk_ids, [])) > 0) "
+                    f"WHERE r.embedding IS NULL AND {_REL_EMBEDDABLE} "
                     "RETURN id(a) AS aid, id(b) AS bid, id(r) AS rid, r.fact AS fact "
                     "LIMIT $limit",
                     {"limit": batch_size},
@@ -370,7 +411,9 @@ class VectorStore:
 
             # Write embeddings back to edges using internal edge IDs
             embed_data = [
-                {"rid": rid, "vector": vector} for rid, vector in zip(edge_ids, vectors) if vector
+                {"rid": rid, "fact": fact, "vector": vector}
+                for rid, fact, vector in zip(edge_ids, texts, vectors)
+                if vector
             ]
             if not embed_data:
                 logger.warning("All vectors in batch were empty — stopping to avoid infinite loop")
@@ -378,13 +421,22 @@ class VectorStore:
 
             for item in embed_data:
                 try:
-                    await self._conn.query(
+                    # Only onto the edge still waiting for this fact: a write
+                    # during the embedding call may have changed the fact (which
+                    # dropped no vector, as there was none yet), and a deleted
+                    # edge's id can be reused by another edge. Matching this
+                    # same vector too counts a write the connection retried
+                    # after its response was lost.
+                    written = await self._conn.query(
                         "MATCH ()-[r:RELATES]->() "
-                        "WHERE id(r) = $rid "
-                        "SET r.embedding = vecf32($vector)",
+                        f"WHERE id(r) = $rid AND r.fact = $fact AND {_REL_EMBEDDABLE} "
+                        "AND (r.embedding IS NULL OR r.embedding = vecf32($vector)) "
+                        "SET r.embedding = vecf32($vector) "
+                        "RETURN count(r)",
                         item,
                     )
-                    total_embedded += 1
+                    if written.result_set and written.result_set[0][0]:
+                        total_embedded += 1
                 except Exception as inner_exc:
                     logger.warning(f"Failed to embed edge {item['rid']}: {inner_exc}")
         else:
@@ -438,23 +490,28 @@ class VectorStore:
 
         Returns:
             List of dicts with id, text, and similarity score (higher is closer).
+            A chunk ContextualChunking wrote also carries ``original_chunk``:
+            the document's own text, without the model-written context.
         """
         query = (
             "CALL db.idx.vector.queryNodes('Chunk', 'embedding', $fetch_k, vecf32($vector)) "
             "YIELD node, score "
-            "RETURN node.id AS id, node.text AS text, (1-score) AS score "
+            "RETURN node.id AS id, node.text AS text, (1-score) AS score, "
+            "node.original_chunk AS original_chunk "
             "ORDER BY score DESC, id"
         )
         try:
             results: list[dict[str, Any]] = []
             for row in await self._nearest_rows(query, query_vector, top_k, score_col=2):
-                results.append(
-                    {
-                        "id": row[0],
-                        "text": row[1] if len(row) > 1 else "",
-                        "score": row[2] if len(row) > 2 else 0.0,
-                    }
-                )
+                hit = {
+                    "id": row[0],
+                    "text": row[1] if len(row) > 1 else "",
+                    "score": row[2] if len(row) > 2 else 0.0,
+                }
+                original = row[3] if len(row) > 3 else None
+                if isinstance(original, str) and original.strip():
+                    hit["original_chunk"] = original
+                results.append(hit)
             return results
         except Exception as exc:
             logger.warning(f"Vector search failed: {exc}")
@@ -513,41 +570,51 @@ class VectorStore:
             top_k: Number of results to return.
 
         Returns:
-            List of dicts with src_name, type, tgt_name, fact, similarity
-            score (higher is closer), and the stored endpoint ids src_id and
-            tgt_id.
+            List of dicts with src_name, type, tgt_name, fact, and similarity
+            score (higher is closer), plus the endpoints as they are now:
+            src_id / tgt_id, src_description / tgt_description, and the
+            edge's own ``description``. ``src_name`` / ``tgt_name`` are the
+            endpoints' current names: a dedup merge moves an edge onto the
+            survivor but leaves the extraction-time names stored on the edge.
+            ``edge_values`` is a list of ``[key, value]`` pairs: the edge's
+            signed values (a relationship table's columns).
         """
         # Try edge vector index query first (FalkorDB >= 4.2)
         query = (
             "CALL db.idx.vector.queryRelationships("
             "'RELATES', 'embedding', $top_k, vecf32($vector)) "
             "YIELD relationship AS r, score "
-            "RETURN r.src_name AS src, r.rel_type AS type, "
-            "r.tgt_name AS tgt, r.fact AS fact, (1-score) AS score, "
-            "startNode(r).id AS src_id, endNode(r).id AS tgt_id "
-            "ORDER BY score DESC"
+            "WITH r, score, startNode(r) AS a, endNode(r) AS b "
+            f"RETURN {_RELATES_HIT_COLUMNS}, (1-score) AS score, {_RELATES_HIT_VALUES} "
+            "ORDER BY score DESC, src_id, tgt_id, type, description, fact"
         )
+        if top_k <= 0:
+            return []
         try:
-            result = await self._conn.query(
-                query,
-                {
-                    "top_k": top_k,
-                    "vector": query_vector,
-                },
-                expected_errors=_MISSING_VECTOR_INDEX_MARKERS,
-            )
-            rows = [
-                {
-                    "src_name": row[0] if row[0] else "",
-                    "type": row[1] if len(row) > 1 and row[1] else "",
-                    "tgt_name": row[2] if len(row) > 2 and row[2] else "",
-                    "fact": row[3] if len(row) > 3 and row[3] else "",
-                    "score": row[4] if len(row) > 4 else 0.0,
-                    "src_id": row[5] if len(row) > 5 and row[5] else "",
-                    "tgt_id": row[6] if len(row) > 6 and row[6] else "",
-                }
-                for row in result.result_set
-            ]
+            # The index decides which of several equally close edges make its
+            # top k, so ask for more and widen while the cutoff is still a tie
+            # (as _nearest_rows does for nodes); the ORDER BY then picks the
+            # same edges on every run.
+            fetch_k = top_k * 2
+            while True:
+                result = await self._conn.query(
+                    query,
+                    {
+                        "top_k": fetch_k,
+                        "vector": query_vector,
+                    },
+                    expected_errors=_MISSING_VECTOR_INDEX_MARKERS,
+                )
+                rows = [_relates_hit(row) for row in result.result_set]
+                if (
+                    len(rows) <= top_k
+                    or len(rows) < fetch_k
+                    or fetch_k >= _MAX_TIE_FETCH
+                    or rows[top_k - 1]["score"] != rows[-1]["score"]
+                ):
+                    rows = rows[:top_k]
+                    break
+                fetch_k = min(fetch_k * 2, _MAX_TIE_FETCH)
             if rows:
                 return rows
             # With the index in place an empty answer is genuine: nothing to
@@ -582,15 +649,14 @@ class VectorStore:
                 "missing, ensure_indices() creates it."
             )
 
-        # Fallback: Cypher-based cosine distance scan
+        # Fallback: Cypher-based cosine distance scan. Only vectors: an
+        # embedding a client wrote back as a list would fail the whole scan.
         fallback_query = (
             "MATCH (a:__Entity__)-[r:RELATES]->(b:__Entity__) "
-            "WHERE r.embedding IS NOT NULL "
+            "WHERE typeOf(r.embedding) = 'Vectorf32' "
             "WITH a, r, b, vec.cosineDistance(r.embedding, vecf32($vector)) AS dist "
-            "RETURN r.src_name AS src, r.rel_type AS type, "
-            "r.tgt_name AS tgt, r.fact AS fact, (1-dist) AS score, "
-            "a.id AS src_id, b.id AS tgt_id "
-            "ORDER BY dist ASC LIMIT $top_k"
+            f"RETURN {_RELATES_HIT_COLUMNS}, (1-dist) AS score, {_RELATES_HIT_VALUES} "
+            "ORDER BY dist ASC, src_id, tgt_id, type, description, fact LIMIT $top_k"
         )
         try:
             result = await self._conn.query(
@@ -600,20 +666,21 @@ class VectorStore:
                     "vector": query_vector,
                 },
             )
-            return [
-                {
-                    "src_name": row[0] if row[0] else "",
-                    "type": row[1] if len(row) > 1 and row[1] else "",
-                    "tgt_name": row[2] if len(row) > 2 and row[2] else "",
-                    "fact": row[3] if len(row) > 3 and row[3] else "",
-                    "score": row[4] if len(row) > 4 else 0.0,
-                    "src_id": row[5] if len(row) > 5 and row[5] else "",
-                    "tgt_id": row[6] if len(row) > 6 and row[6] else "",
-                }
-                for row in result.result_set
-            ]
+            return [_relates_hit(row) for row in result.result_set]
         except Exception as exc:
-            logger.warning(f"Relationship vector search failed: {exc}")
+            if is_database_fault(exc):
+                logger.warning(f"Relationship vector search failed: {exc}")
+            else:
+                # Cypher cannot read a vector's dimension, so one edge
+                # embedded by another model fails the whole scan. The index
+                # leaves such an edge out, so creating it is the fix.
+                logger.warning(
+                    "Relationship vector search failed: %s. An edge embedding of another "
+                    "dimension than the question's (another embedding model) does this; "
+                    "ensure_indices() creates the RELATES vector index, which leaves such "
+                    "edges out.",
+                    exc,
+                )
             return []
 
     async def _relates_vector_index_exists(self) -> bool:
@@ -654,6 +721,8 @@ class VectorStore:
             List of dicts with id, text, score.
         """
         escaped_text = _escape_fulltext_query(query_text)
+        if not escaped_text:
+            return []
         query = (
             "CALL db.idx.fulltext.queryNodes('Chunk', $query_text) "
             "YIELD node, score "
@@ -699,6 +768,8 @@ class VectorStore:
             List of dicts with id, text (name), score.
         """
         escaped_text = _escape_fulltext_query(query_text)
+        if not escaped_text:
+            return []
         # The index covers name and description alike, so an entity named by the
         # query scores no higher than every entity whose description mentions
         # it — and a term most descriptions contain scores 0 for all of them.

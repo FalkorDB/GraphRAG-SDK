@@ -71,6 +71,75 @@ def test_the_header_row_is_not_given_twice():
     assert evidence_text(TABLE, spans) == "| Step | Sampled | Result |"
 
 
+PIPE_LESS_TABLE = "Team roster:\n\nName | Role\n--- | ---\nAlice | CEO\n"
+
+
+TABLE_ROWS = "| Name | Role |\n|---|---|\n| Alice | CEO |\n"
+
+
+def test_a_table_row_without_a_leading_pipe_carries_its_header():
+    spans = find_spans(PIPE_LESS_TABLE, "Alice")
+    assert evidence_text(PIPE_LESS_TABLE, spans) == "Name | Role … Alice | CEO"
+
+
+def test_a_pipe_less_header_row_is_not_given_twice():
+    spans = find_spans(PIPE_LESS_TABLE, "Name")
+    assert evidence_text(PIPE_LESS_TABLE, spans) == "Name | Role"
+
+
+def test_a_prose_line_with_a_pipe_is_not_a_table_header():
+    text = "Costs | Risks are listed below in the note.\nMore text follows here.\n"
+    assert evidence_text(text, find_spans(text, "Risks")) == (
+        "Costs | Risks are listed below in the note."
+    )
+
+
+def test_a_caption_with_a_pipe_above_a_table_is_not_its_header():
+    text = "Table 1 | Staff\n" + TABLE_ROWS
+    assert evidence_text(text, find_spans(text, "Alice")) == "| Name | Role | … | Alice | CEO |"
+    text = "Table 1 | Staff\nName | Role\n--- | ---\nAlice | CEO\n"
+    assert evidence_text(text, find_spans(text, "Alice")) == "Name | Role … Alice | CEO"
+
+
+def test_a_list_item_or_heading_after_a_table_is_not_a_row():
+    for line in ("- Bob | CTO", "# Bob | CTO"):
+        text = TABLE_ROWS + line + "\n"
+        assert evidence_text(text, find_spans(text, "Bob")) == line
+
+
+def test_an_indented_or_aligned_separator_is_left_out():
+    for separator in ("  --- | ---", ":--- | ---:"):
+        text = f"Name | Role\n{separator}\nAlice | CEO\n"
+        assert evidence_text(text, find_spans(text, "Alice")) == "Name | Role … Alice | CEO"
+
+
+def test_a_row_takes_the_header_of_its_own_table_and_only_its_line():
+    text = "Name | Role\n--- | ---\nAlice | CEO\nBob | CTO\nCity | Pop\n--- | ---\nParis | 2M\n"
+    assert evidence_text(text, find_spans(text, "Bob")) == "Name | Role … Bob | CTO"
+    assert evidence_text(text, find_spans(text, "Paris")) == "City | Pop … Paris | 2M"
+
+
+def test_the_header_of_a_second_table_takes_no_header_from_the_first():
+    text = "Name | Role\n--- | ---\nAlice | CEO\n| City | Pop |\n|---|---|\n| Paris | 2M |\n"
+    assert evidence_text(text, find_spans(text, "City")) == "| City | Pop |"
+    assert evidence_text(text, find_spans(text, "Paris")) == "| City | Pop | … | Paris | 2M |"
+
+
+def test_a_rule_below_a_table_does_not_make_its_last_row_a_header():
+    text = "| Name | Role |\n|---|---|\n| Alice | CEO |\n---\n"
+    assert evidence_text(text, find_spans(text, "Alice")) == "| Name | Role | … | Alice | CEO |"
+
+
+def test_an_escaped_pipe_is_not_a_column_break():
+    text = "Name | Role\n--- | ---\nAlice | CEO\nCity\\|Region | Pop\n--- | ---\nParis | 2M\n"
+    assert evidence_text(text, find_spans(text, "City")) == "City\\|Region | Pop"
+
+
+def test_a_line_with_more_cells_than_the_separator_is_not_its_header():
+    text = "Costs | Risks | Notes\n--- | ---\nAlice | CEO\n"
+    assert evidence_text(text, find_spans(text, "Alice")) == "Alice | CEO"
+
+
 def test_a_pipe_line_without_separator_is_not_a_table():
     text = "| just a line | with pipes |\n| another | line |\n"
     assert evidence_text(text, find_spans(text, "another")) == "| another | line |"
@@ -98,6 +167,21 @@ def test_a_name_is_found_only_as_a_whole_name():
     assert find_spans(text, "US") == [(0, 2), (71, 73)]
     assert find_spans(text, "Al") == [(45, 47)]
     assert find_spans(text, "Ann") == [(17, 20)]
+
+
+def test_a_name_is_found_where_its_case_fold_changes_length():
+    # "Weißenburg" folds to "weissenburg"; "WEISSENBURG" is the same name.
+    text = "A meeting in WEISSENBURG."
+    assert find_spans(text, "Weißenburg") == [(13, 24)]
+    assert evidence_text(text, find_spans(text, "Weißenburg")) == text
+    # An earlier expansion in the text must not shift the span.
+    text = "Groß: Weißenburg, WEISSENBURG."
+    assert find_spans(text, "WEISSENBURG") == [(6, 16), (18, 29)]
+    # A match that would end inside "ß" is not a match.
+    assert find_spans("Weißenburg", "Weis") == []
+    # Nor when that end is also a word boundary, so only the fold check rejects it.
+    assert find_spans("Groß", "Gros") == []
+    assert find_spans("Weissenburger", "Weißenburg") == []
 
 
 def test_a_name_in_capitals_is_never_found_all_lowercase():

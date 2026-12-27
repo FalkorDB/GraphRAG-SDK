@@ -10,7 +10,7 @@ import random
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from graphrag_sdk.core.exceptions import (
     DatabaseError,
@@ -19,6 +19,32 @@ from graphrag_sdk.core.exceptions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def is_missing_graph_error(exc: BaseException) -> bool:
+    """Whether ``exc`` is FalkorDB saying the graph was never written.
+
+    Any query on a graph key nothing has written to yet is answered with
+    "Invalid graph operation on empty key", raw from the driver or wrapped
+    in a ``DatabaseError``. For a read that means "no rows", not a failure.
+    Every caller that tells the two apart goes through here, so a change in
+    the server's wording is fixed here. (Queries that pass
+    ``expected_errors=("empty key",)`` to the connection only quiet that
+    reply in its log; they do not tell it apart from other failures.)
+    """
+    return "empty key" in str(exc).lower()
+
+
+def is_database_fault(exc: BaseException) -> bool:
+    """Whether ``exc`` says the database could not run a query at all.
+
+    Unreachable, retries spent, or out of time. Any other failure is about
+    the query (a value of the wrong type, a vector of another dimension), so
+    a different query can still work: a walk that cannot rank edges by the
+    question walks them unranked.
+    """
+    return isinstance(exc, DatabaseUnavailableError) or "timed out" in str(exc).lower()
+
 
 #: The oldest FalkorDB server the SDK works with. Before 4.20 a write to a node
 #: holding a vector dropped vector-index entries (fixed by FalkorDB PR #2197):
@@ -62,6 +88,13 @@ class ConnectionConfig:
     ssl_keyfile: str | None = None
     ssl_check_hostname: bool = True
 
+    def __post_init__(self) -> None:
+        # ``_with_retries`` runs ``retry_count`` attempts in total, so a zero
+        # skipped the call and failed with "without an exception" - a failure
+        # that never happened. Reject it at construction instead.
+        if self.retry_count < 1:
+            raise ValueError("retry_count must be >= 1")
+
     @classmethod
     def from_url(cls, url: str, **kwargs: Any) -> ConnectionConfig:
         """Create a ConnectionConfig from a ``redis://`` or ``rediss://`` URL.
@@ -69,6 +102,13 @@ class ConnectionConfig:
         Supports ``redis://[user:pass@]host[:port][/db]`` for plaintext and
         ``rediss://[user:pass@]host[:port][/db]`` for TLS. The scheme drives
         the ``ssl`` field; explicit kwargs always win.
+
+        Percent-encoded characters in the URL's user and password are decoded
+        (``%40`` is ``@``, ``%3A`` is ``:``), so credentials holding reserved
+        characters can be written in a URL. A ``+`` stays a ``+``. A literal
+        ``%`` followed by two hex digits must be written as ``%25``, or the
+        value passed as the ``username`` or ``password`` keyword, which is
+        never decoded.
 
         Extra keyword arguments override parsed values.
         """
@@ -78,15 +118,18 @@ class ConnectionConfig:
                 f"Unsupported URL scheme: {parsed.scheme!r} "
                 "(use 'redis://' for plaintext or 'rediss://' for TLS)"
             )
+        values: dict[str, Any] = {
+            "host": parsed.hostname or "localhost",
+            "port": parsed.port or 6379,
+            # urlparse() returns the user-info still percent-encoded. Decode it
+            # the way redis-py's own from_url() does (unquote, not unquote_plus).
+            "username": unquote(parsed.username) if parsed.username else None,
+            "password": unquote(parsed.password) if parsed.password else None,
+        }
         if parsed.scheme == "rediss":
-            kwargs.setdefault("ssl", True)
-        return cls(
-            host=parsed.hostname or "localhost",
-            port=parsed.port or 6379,
-            username=parsed.username or None,
-            password=parsed.password or None,
-            **kwargs,
-        )
+            values["ssl"] = True
+        values.update(kwargs)
+        return cls(**values)
 
 
 def _changes_topology(result: Any) -> bool:

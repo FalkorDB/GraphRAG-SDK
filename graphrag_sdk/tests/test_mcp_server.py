@@ -18,8 +18,12 @@ from graphrag_sdk.core.exceptions import (
     DatabaseError,
     DatabaseUnavailableError,
     EmbeddingError,
+    EmbeddingTimeoutError,
+    IngestionError,
     LatencyBudgetExceededError,
     LLMError,
+    LLMTimeoutError,
+    ModelLoadError,
     RetrieverError,
 )
 from graphrag_sdk.mcp import GUIDE, GraphRAGMCPServer, fit_json
@@ -27,6 +31,8 @@ from graphrag_sdk.mcp.server import (
     TEXT_INGEST_GUIDE,
     bearer_token_guard,
     check_sse_binding,
+    check_sse_tls,
+    describe_error,
     redact,
 )
 from graphrag_sdk.tools import TOOL_NAMES, ToolError
@@ -131,7 +137,10 @@ class TestCallTool:
         rag = FakeRAG()
 
         async def fail(**kwargs: Any) -> Any:
-            raise RuntimeError("upstream said api_key=supersecret sk-abcdef1234567890")
+            raise RuntimeError(
+                "upstream said api_key=supersecret sk-abcdef1234567890 "
+                "password='quoted secret here'"
+            )
 
         rag.ingest = fail  # type: ignore[method-assign]
         with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
@@ -139,12 +148,14 @@ class TestCallTool:
         record = caplog.records[-1]
         assert record.exc_info is None and "RuntimeError" in record.getMessage()
         assert "supersecret" not in caplog.text and "abcdef1234567890" not in caplog.text
+        assert "quoted secret here" not in caplog.text and "password='***'" in caplog.text
 
     @pytest.mark.parametrize(
         "exc, expected",
         [
             (LatencyBudgetExceededError("over"), "ran out of time"),
             (TimeoutError(), "ran out of time"),
+            (EmbeddingTimeoutError("slow"), "ran out of time"),
             (LLMError("Incorrect API key provided: sk-abcdef123456"), "model provider"),
             (EmbeddingError("401"), "model provider"),
             (DatabaseUnavailableError("down"), "could not be reached"),
@@ -186,7 +197,7 @@ class TestCallTool:
         async def fail(**kwargs: Any) -> Any:
             raise ToolError(
                 "Call failed: Authorization: Bearer abc.def-123 key sk-proj-ABCDEF123456",
-                hint="api_key=supersecret",
+                hint="api_key=supersecret password='quoted secret here'",
             )
 
         rag.ingest = fail  # type: ignore[method-assign]
@@ -194,6 +205,7 @@ class TestCallTool:
         assert "abc.def-123" not in text and "ABCDEF123456" not in text
         assert "supersecret" not in text
         assert "Bearer ***" in text and "sk-***" in text and "api_key=***" in text
+        assert "quoted secret here" not in text and "password='***'" in text
 
     @pytest.mark.parametrize(
         "secret, shown",
@@ -204,22 +216,118 @@ class TestCallTool:
             ("OPENAI_API_KEY=abc123secret", "OPENAI_API_KEY=***"),
             ("AZURE_OPENAI_KEY=abcdef123", "AZURE_OPENAI_KEY=***"),
             ("FALKOR_PASSWORD=hunter2", "FALKOR_PASSWORD=***"),
+            # A quoted value after an unquoted name, the way Python prints
+            # arguments: an Azure key (no sk- prefix) in a provider error.
+            ("password='hunter2xyz'", "password='***'"),
+            ('api_key="abcd1234efgh"', 'api_key="***"'),
+            (
+                "AzureOpenAI(api_key='abcd1234efgh', azure_endpoint='https://x')",
+                "AzureOpenAI(api_key='***', azure_endpoint='https://x')",
+            ),
+            # A quoted value is masked to its closing quote: past spaces, the
+            # other quote and an escaped quote.
+            ('{"password": "a b c"}', '{"password": "***"}'),
+            ('{"password":"a b c"}', '{"password":"***"}'),
+            ('password="ab\'cd"', 'password="***"'),
+            ('password="ab\\"cd"', 'password="***"'),
+            ("token='x y', model='m'", "token='***', model='m'"),
+            # A value cut off before its closing quote is masked to the line end.
+            ("api_key='abc def", "api_key='***'"),
+            # A token alone in a URL's userinfo, with no password.
+            ("https://ghp_abcdef123456@github.com/repo", "https://***@github.com/repo"),
+            # Userinfo ends before a query or fragment, so a secret there is
+            # masked as key=value, not cut at its "@".
+            ("https://example.com?password=p@ssword123", "https://example.com?password=***"),
+            ("https://example.com#token=t@k", "https://example.com#token=***"),
+            # A bare key=value value runs past "}"; only a dict value stops there.
+            ("password=prefix}suffix", "password=***"),
+            ("{'password': prefix}", "{'password': ***}"),
         ],
     )
     def test_redact_masks_credentials(self, secret, shown):
         assert redact(secret) == shown
 
     @pytest.mark.parametrize(
-        "text", ["max_tokens=10", "hotkey=x", "see http://example.com:8080/a@b", "cost: 40"]
+        "secret, shown",
+        [
+            ("api_key='0123456789abcdef0123'", "api_key='***'"),
+            ('password="hunter2xyz"', 'password="***"'),
+            (
+                "AzureOpenAI(api_key='abc123', api_version='2024')",
+                "AzureOpenAI(api_key='***', api_version='2024')",
+            ),
+            ("token: 'abc123'", "token: '***'"),
+            ("password='correct horse battery'", "password='***'"),
+            ('{"password": "correct horse battery"}', '{"password": "***"}'),
+            ('password="it\'s here"', 'password="***"'),
+            (r"password='it\'s still secret' rest", r"password='***' rest"),
+            (r'password="say \"hi\" now" rest', r'password="***" rest'),
+            (r'{"password": "a\"b c"}', r'{"password": "***"}'),
+            (r"password='ab\\' rest", r"password='***' rest"),
+            ("password='abc123 and more\nnext line", "password='***'\nnext line"),
+            ("password='abc123\rconnection refused", "password='***'\rconnection refused"),
+            ("password='abc123\r\nnext line", "password='***'\r\nnext line"),
+            ("password='abc\\\rnext line", "password='***'\\\rnext line"),
+            # A value that closes is masked across a carriage return; only one
+            # cut off before its closing quote stops at the line break.
+            ("password='\rabc'", "password='***'"),
+            ("password='abc\rdef'", "password='***'"),
+            ('{"password": "a\rb"}', '{"password": "***"}'),
+        ],
+    )
+    def test_redact_masks_quoted_values_after_a_bare_name(self, secret, shown):
+        assert redact(secret) == shown
+
+    def test_redact_masks_a_repr_of_a_secret_with_both_quotes(self):
+        secret = 'it\'s "x" 123'
+        shown = redact(f"Client(api_key={secret!r}, timeout=30)")
+        assert "123" not in shown and "x" not in shown
+        assert shown == "Client(api_key='***', timeout=30)"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "max_tokens=10",
+            "hotkey=x",
+            "see http://example.com:8080/a@b",
+            "cost: 40",
+            "max_tokens='10'",
+            "password=''",
+            'password = ""',
+        ],
     )
     def test_redact_leaves_ordinary_text(self, text):
         assert redact(text) == text
 
-    @pytest.mark.parametrize("text", ["_" * 40_000, "a-" * 20_000, "'" + "_" * 40_000])
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "_" * 40_000,
+            "a-" * 20_000,
+            "'" + "_" * 40_000,
+            "https://" + "a" * 40_000,
+            "x=" + '"' * 40_000,
+        ],
+    )
     def test_redact_is_fast_on_long_runs(self, text):
         start = time.perf_counter()
         assert redact(text) == text
         assert time.perf_counter() - start < 0.5  # was 2 to 20 s
+
+    @pytest.mark.parametrize(
+        "text, shown",
+        [
+            ("password='" + "a" * 40_000, "password='***'"),
+            ('password="' + "a'" * 20_000, 'password="***"'),
+            ("token='a' " * 10_000, "token='***' " * 10_000),
+            ("password='" + "\\a" * 20_000, "password='***'"),
+            ("password='" + "\\" * 40_001, "password='***'\\"),
+        ],
+    )
+    def test_redact_is_fast_on_long_quoted_values(self, text, shown):
+        start = time.perf_counter()
+        assert redact(text) == shown
+        assert time.perf_counter() - start < 0.5
 
     def test_redact_still_masks_after_a_long_run(self):
         text = "_" * 5000 + " OPENAI_API_KEY=abc123 " + "a-" * 2000 + "redis://u:hunter2@db"
@@ -407,6 +515,248 @@ class TestCallTool:
         assert server._session_toolkit(Session()) is server.toolkit
 
 
+class TestWrappedErrors:
+    """An error raised from another (``raise ... from err``) gets the advice
+    for what it was raised from, when that says what went wrong."""
+
+    @staticmethod
+    def _provider_error(message: str = "Incorrect API key provided: sk-fake-1234567890"):
+        ProviderError = type(
+            "AuthenticationError", (Exception,), {"__module__": "litellm.exceptions"}
+        )
+        return ProviderError(message)
+
+    @staticmethod
+    def _raised_from(outer: Exception, cause: BaseException) -> Exception:
+        try:
+            raise outer from cause
+        except Exception as exc:
+            return exc
+
+    async def test_a_retrieval_that_failed_on_a_bad_key_points_at_the_key(self):
+        """What ``RetrievalStrategy.search`` raises when the embedder's key is
+        wrong: a ``RetrieverError`` with the provider's error as its cause."""
+        from graphrag_sdk.retrieval.strategies.base import RetrievalStrategy
+
+        provider_error = self._provider_error()
+
+        class FailingStrategy(RetrievalStrategy):
+            async def _execute(self, query: str, ctx: Any, **kwargs: Any) -> Any:
+                raise provider_error
+
+        with pytest.raises(RetrieverError) as info:
+            await FailingStrategy().search("Where does Alice work?")
+        assert info.value.__cause__ is provider_error
+
+        text = describe_error("retrieve", info.value)
+        assert text.startswith(
+            "retrieve failed: the model provider returned an error (AuthenticationError)."
+        )
+        assert "API key" in text and "fewer paths" not in text
+        assert "sk-fake" not in text and "Incorrect API key" not in text
+
+    @pytest.mark.parametrize(
+        "outer, cause, expected",
+        [
+            (RetrieverError("x"), TimeoutError(), "ran out of time (TimeoutError)"),
+            (
+                RetrieverError("x"),
+                EmbeddingTimeoutError("slow"),
+                "ran out of time (EmbeddingTimeoutError)",
+            ),
+            (RetrieverError("x"), EmbeddingError("401"), "model provider returned an error"),
+            (RetrieverError("x"), DatabaseUnavailableError("down"), "could not be reached"),
+            (RetrieverError("x"), DatabaseError("bad"), "rejected a query (DatabaseError)"),
+            (
+                IngestionError("Pipeline failed"),
+                ModelLoadError("detail", hint="Install it with: pip install protobuf"),
+                "pip install protobuf",
+            ),
+            (ConfigError("x"), KeyError("x"), "misconfigured (ConfigError)"),
+            (RetrieverError("x"), ValueError("x"), "during retrieval (RetrieverError)"),
+            (RuntimeError("x"), KeyError("x"), "internal error (RuntimeError)"),
+        ],
+    )
+    def test_the_cause_decides_when_it_says_what_went_wrong(self, outer, cause, expected):
+        assert expected in describe_error("retrieve", self._raised_from(outer, cause))
+
+    @staticmethod
+    def _redis_error(name: str, base: type = Exception) -> Exception:
+        return type(name, (base,), {"__module__": "redis.exceptions"})("detail")
+
+    def test_a_query_failure_raised_from_an_outage_says_the_database_is_down(self):
+        """``GraphStore`` wraps any failed upsert as "Node upsert failed",
+        an outage too, so the advice comes from what it was raised from."""
+        redis_down = self._redis_error("ConnectionError")
+        unavailable = self._raised_from(DatabaseUnavailableError("3 attempts"), redis_down)
+        upsert = self._raised_from(DatabaseError("Node upsert failed"), unavailable)
+        wrapped = self._raised_from(IngestionError("Pipeline failed"), upsert)
+        for exc in (upsert, wrapped):
+            text = describe_error("ingest", exc)
+            assert "could not be reached (DatabaseUnavailableError)" in text
+            assert "Retry once" not in text
+        direct = self._raised_from(DatabaseError("FalkorDB query failed"), redis_down)
+        assert "could not be reached (ConnectionError)" in describe_error("ingest", direct)
+        slow = self._raised_from(DatabaseError("Node upsert failed"), TimeoutError())
+        assert "ran out of time (TimeoutError)" in describe_error("ingest", slow)
+
+    def test_an_ingest_that_ran_out_of_time_is_not_told_to_narrow_retrieval(self):
+        """``ingest`` has no top_k or paths: the pipeline wraps a timeout as an
+        ``IngestionError``, and the advice must be one ingest can follow."""
+        slow = self._raised_from(IngestionError("Pipeline failed"), LLMTimeoutError("slow"))
+        text = describe_error("ingest", slow)
+        assert "ran out of time (LLMTimeoutError)" in text
+        assert "top_k" not in text and "paths" not in text
+        assert "ingest less at a time" in text
+        assert "top_k" in describe_error("retrieve", slow)
+
+    def test_a_connection_error_under_another_error_is_not_blamed_on_the_database(self):
+        """A built-in ConnectionError names no service; only one raised
+        directly or under a DatabaseError is the database's."""
+        for outer in (RetrieverError("x"), IngestionError("Pipeline failed"), ValueError("x")):
+            wrapped = self._raised_from(outer, ConnectionRefusedError("refused"))
+            text = describe_error("retrieve", wrapped)
+            assert "a network connection failed (ConnectionRefusedError)" in text
+            assert "could not be reached" not in text and "FalkorDB is running" not in text
+        upsert = self._raised_from(
+            DatabaseError("Node upsert failed"), ConnectionRefusedError("refused")
+        )
+        assert "could not be reached (ConnectionRefusedError)" in describe_error("ingest", upsert)
+        direct = describe_error("ingest", ConnectionRefusedError("refused"))
+        assert "could not be reached (ConnectionRefusedError)" in direct
+
+    def test_a_query_the_server_rejected_is_not_reported_as_an_outage(self):
+        rejected = self._raised_from(
+            DatabaseError("FalkorDB query failed"), self._redis_error("ResponseError")
+        )
+        upsert = self._raised_from(DatabaseError("Node upsert failed"), rejected)
+        for exc in (rejected, upsert):
+            text = describe_error("ingest", exc)
+            assert "rejected a query (DatabaseError)" in text
+            assert "could not be reached" not in text
+
+    def test_a_cause_two_wraps_deep_is_found(self):
+        middle = self._raised_from(LLMError("x"), self._provider_error())
+        outer = self._raised_from(RetrieverError("x"), self._raised_from(ValueError("x"), middle))
+        assert "model provider returned an error (LLMError)" in describe_error("retrieve", outer)
+
+    def test_an_error_raised_while_handling_another_is_not_blamed_on_it(self):
+        """A bug in an ``except`` block is not the provider's error: only an
+        explicit ``from`` makes one error the cause of another."""
+        try:
+            try:
+                raise self._provider_error()
+            except Exception:
+                {}["missing"]
+        except KeyError as exc:
+            assert exc.__context__ is not None and exc.__cause__ is None
+            text = describe_error("retrieve", exc)
+        assert "internal error (KeyError)" in text
+
+    def test_a_cause_cycle_ends(self):
+        first, second = RetrieverError("a"), RetrieverError("b")
+        first.__cause__, second.__cause__ = second, first
+        assert "during retrieval" in describe_error("retrieve", first)
+
+    async def test_the_tool_reply_uses_the_cause(self):
+        rag = FakeRAG()
+        cause = self._provider_error()
+
+        async def fail(**kwargs: Any) -> Any:
+            raise IngestionError(f"Pipeline failed: {cause}") from cause
+
+        rag.ingest = fail  # type: ignore[method-assign]
+        text, is_error = await GraphRAGMCPServer(rag).call_tool("ingest", {"text": "x"})
+        assert is_error and "model provider returned an error (AuthenticationError)" in text
+        assert "sk-fake" not in text and "Pipeline failed" not in text
+
+
+class TestLimits:
+    """Server-wide limits on tool calls running at once and SSE connections."""
+
+    @pytest.mark.parametrize(
+        "name",
+        ["max_connections", "max_concurrent_calls", "max_message_bytes", "max_pending_messages"],
+    )
+    @pytest.mark.parametrize("value", [0, -1, True, 2.0, "3"])
+    def test_a_limit_is_a_positive_whole_number(self, name, value):
+        with pytest.raises(ValueError, match=f"{name} must be a positive whole number"):
+            GraphRAGMCPServer(FakeRAG(), **{name: value})
+
+    def test_none_lifts_a_limit(self):
+        GraphRAGMCPServer(
+            FakeRAG(),
+            max_connections=None,
+            max_concurrent_calls=None,
+            max_message_bytes=None,
+            max_pending_messages=None,
+        )
+
+    async def test_a_call_past_the_limit_is_refused_until_one_ends(self, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=2)
+        release = asyncio.Event()
+        run = server.toolkit.call
+
+        async def slow(name: str, arguments: dict[str, Any]) -> Any:
+            await release.wait()
+            return await run(name, arguments)
+
+        server.toolkit.call = slow  # type: ignore[method-assign]
+        answer = {"answer": "No claims."}
+        running = [asyncio.create_task(server.call_tool("check_citations", answer)) for _ in "ab"]
+        while server._calls_running < 2:
+            await asyncio.sleep(0)
+        with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+            text, is_error = await server.call_tool("check_citations", answer)
+        assert is_error and text == (
+            "The server is busy: it is running 2 tool calls, as many as it runs at once. "
+            "Hint: Wait for one of your calls to finish, then try again."
+        )
+        assert "max_concurrent_calls=2" in caplog.text
+        release.set()
+        assert [is_error for _, is_error in await asyncio.gather(*running)] == [False, False]
+        assert (await server.call_tool("check_citations", answer))[1] is False
+        assert server._calls_running == 0
+
+    async def test_a_cancelled_call_keeps_its_place_until_its_thread_ends(self):
+        # A thread cannot be stopped: were the place freed at the cancel, a
+        # client could start and cancel calls to run more work than the limit.
+        import threading
+
+        from graphrag_sdk.tools.toolkit import _in_thread
+
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
+        started, release = threading.Event(), threading.Event()
+
+        def blocking() -> None:
+            started.set()
+            release.wait(5)
+
+        async def call(name: str, arguments: dict[str, Any]) -> Any:
+            await _in_thread(blocking)  # as preview_files and file ingestion do
+
+        server.toolkit.call = call  # type: ignore[method-assign]
+        task = asyncio.create_task(server.call_tool("status", {}))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done() and server._calls_running == 1
+        text, is_error = await server.call_tool("status", {})
+        assert is_error and text.startswith("The server is busy")
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert server._calls_running == 0
+
+    async def test_a_failed_call_frees_its_place(self):
+        server = GraphRAGMCPServer(FakeRAG(), max_concurrent_calls=1)
+        for _ in range(3):
+            text, is_error = await server.call_tool("ingest", {"text": "x"})
+            assert is_error and "internal error" in text
+        assert server._calls_running == 0
+
+
 class TestFitJson:
     def test_small_results_unchanged(self):
         data = {"rows": [1, 2, 3], "hint": None}
@@ -548,6 +898,69 @@ class TestAuth:
         with pytest.raises(ValueError, match="without an auth token"):
             check_sse_binding("0.0.0.0", None)
 
+    def test_sse_tls_rules(self, tmp_path):
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("cert")
+        key.write_text("key")
+        check_sse_tls(None, None)
+        check_sse_tls(str(cert), str(key))
+        check_sse_tls(str(cert), None)  # a certificate file that holds its key
+        with pytest.raises(ValueError, match="without its certificate"):
+            check_sse_tls(None, str(key))
+        with pytest.raises(ValueError, match=r"--ssl-keyfile '.*missing.pem' is not a file"):
+            check_sse_tls(str(cert), str(tmp_path / "missing.pem"))
+
+
+class TestSSETransport:
+    """``_run_sse`` hands uvicorn the TLS files, and warns of plain HTTP off localhost."""
+
+    @pytest.fixture
+    def configs(self, server: GraphRAGMCPServer, monkeypatch) -> list[dict[str, Any]]:
+        import sys
+
+        seen: list[dict[str, Any]] = []
+
+        class Server:
+            def __init__(self, config: Any) -> None:
+                pass
+
+            async def serve(self) -> None:
+                pass
+
+        uvicorn = SimpleNamespace(Config=lambda app, **kw: seen.append(kw), Server=Server)
+        monkeypatch.setitem(sys.modules, "uvicorn", uvicorn)
+        monkeypatch.setattr(server, "_sse_app", lambda *a, **kw: "app")
+        return seen
+
+    @pytest.fixture
+    def tls(self, tmp_path) -> dict[str, str]:
+        (tmp_path / "cert.pem").write_text("cert")
+        (tmp_path / "key.pem").write_text("key")
+        return {
+            "ssl_certfile": str(tmp_path / "cert.pem"),
+            "ssl_keyfile": str(tmp_path / "key.pem"),
+        }
+
+    async def test_plain_http_off_localhost_warns(self, server, configs, caplog):
+        await server._run_sse(None, None, host="0.0.0.0", port=9000)
+        assert configs[0]["ssl_certfile"] is None and configs[0]["ssl_keyfile"] is None
+        assert "plain HTTP on '0.0.0.0'" in caplog.text
+        assert "--ssl-certfile" in caplog.text
+
+    async def test_https_off_localhost_does_not_warn(self, server, configs, tls, caplog):
+        await server._run_sse(None, None, host="0.0.0.0", port=9000, **tls)
+        assert configs == [{"host": "0.0.0.0", "port": 9000, "log_level": "info", **tls}]
+        assert "plain HTTP" not in caplog.text
+
+    async def test_plain_http_on_localhost_does_not_warn(self, server, configs, caplog):
+        await server._run_sse(None, None, host="127.0.0.1", port=9000)
+        assert configs and "plain HTTP" not in caplog.text
+
+    async def test_a_key_without_its_certificate_is_refused(self, server, configs, tls):
+        with pytest.raises(ValueError, match="without its certificate"):
+            await server._run_sse(None, None, host="0.0.0.0", ssl_keyfile=tls["ssl_keyfile"])
+        assert configs == []
+
 
 class TestCLI:
     def test_build_rag_uses_the_right_constructor_arguments(self, monkeypatch):
@@ -563,9 +976,30 @@ class TestCLI:
         assert rag == "RAG"
         assert isinstance(seen["llm"], providers.LiteLLM)
         assert seen["llm"].model_name == "openai/gpt-4o"
+        assert "reasoning_effort" not in seen["llm"]._extra
+        assert "allowed_openai_params" not in seen["llm"]._extra
         assert seen["embedder"].model_name == "text-embedding-3-small"
         assert seen["embedding_dimension"] == 3072
         assert seen["embedder"]._extra["dimensions"] == 3072
+
+    def test_build_rag_uses_luna_for_an_unconfigured_model(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import graphrag_sdk.api.main as api_main
+        from graphrag_sdk.mcp import __main__ as cli
+
+        seen: dict[str, Any] = {}
+        monkeypatch.delenv("GRAPHRAG_MODEL", raising=False)
+        monkeypatch.setattr(api_main, "GraphRAG", lambda **kw: seen.update(kw) or "RAG")
+
+        cli._build_rag()
+
+        llm = seen["llm"]
+        assert llm.model_name == "openai/gpt-6-luna"
+        params = llm._completion_kwargs("Return the grounded answer as JSON")
+        assert params["reasoning_effort"] == "none"
+        assert params["allowed_openai_params"] == ["reasoning_effort"]
+        assert params["temperature"] == 0.0
 
     def test_embedder_dimensions_are_left_to_the_model_by_default(self, monkeypatch):
         import graphrag_sdk.api.main as api_main
@@ -648,6 +1082,124 @@ class TestCLI:
         monkeypatch.setattr(cli.asyncio, "run", fake_run)
         cli.main()
         assert seen["read_only"] is expected
+
+    @pytest.mark.parametrize("from_env", [False, True])
+    def test_tls_files_reach_the_sse_server(self, monkeypatch, tmp_path, from_env):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+        cert.write_text("cert")
+        key.write_text("key")
+        seen: dict[str, Any] = {}
+
+        class FakeServer:
+            def __init__(self, rag: Any, **_: Any) -> None:
+                pass
+
+            async def run(self, transport: str, **kwargs: Any) -> None:
+                seen.update(kwargs, transport=transport)
+
+        class FakeRAG:
+            async def __aenter__(self) -> FakeRAG:
+                return self
+
+            async def __aexit__(self, *exc: Any) -> None:
+                pass
+
+        argv = ["--transport", "sse", "--host", "0.0.0.0", "--token", "t"]
+        if from_env:
+            monkeypatch.setenv("GRAPHRAG_MCP_SSL_CERTFILE", str(cert))
+            monkeypatch.setenv("GRAPHRAG_MCP_SSL_KEYFILE", str(key))
+        else:
+            argv += ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)]
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", FakeRAG)
+        monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
+        cli.main()
+        assert seen == {
+            "transport": "sse",
+            "host": "0.0.0.0",
+            "port": 8080,
+            "ssl_certfile": str(cert),
+            "ssl_keyfile": str(key),
+        }
+
+    def test_a_tls_key_without_its_certificate_stops_before_serving(self, monkeypatch, tmp_path):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        (tmp_path / "key.pem").write_text("key")
+        monkeypatch.delenv("GRAPHRAG_MCP_SSL_CERTFILE", raising=False)
+        monkeypatch.setattr(
+            "sys.argv",
+            ["graphrag-mcp", "--transport", "sse", "--ssl-keyfile", str(tmp_path / "key.pem")],
+        )
+        monkeypatch.setattr(cli, "_build_rag", lambda: pytest.fail("built the graph"))
+        with pytest.raises(SystemExit, match="without its certificate"):
+            cli.main()
+
+    @pytest.mark.parametrize(
+        ("env", "argv", "expected"),
+        [
+            ({}, [], {}),
+            (
+                {},
+                ["--max-connections", "5", "--max-concurrent-calls", "0"],
+                {"max_connections": 5, "max_concurrent_calls": None},
+            ),
+            ({"GRAPHRAG_MCP_MAX_CONNECTIONS": "7"}, [], {"max_connections": 7}),
+            (
+                {"GRAPHRAG_MCP_MAX_CONCURRENT_CALLS": "7"},
+                ["--max-concurrent-calls", "3"],
+                {"max_concurrent_calls": 3},
+            ),
+            (
+                {"GRAPHRAG_MCP_MAX_PENDING_MESSAGES": "9"},
+                ["--max-message-bytes", "1000"],
+                {"max_message_bytes": 1000, "max_pending_messages": 9},
+            ),
+            ({}, ["--max-pending-messages", "0"], {"max_pending_messages": None}),
+        ],
+    )
+    def test_limits_reach_the_server(self, monkeypatch, env, argv, expected):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        seen: dict[str, Any] = {}
+
+        class FakeServer:
+            def __init__(self, rag: Any, **kwargs: Any) -> None:
+                seen.update(kwargs)
+
+        for name in (
+            "GRAPHRAG_MCP_MAX_CONNECTIONS",
+            "GRAPHRAG_MCP_MAX_CONCURRENT_CALLS",
+            "GRAPHRAG_MCP_MAX_MESSAGE_BYTES",
+            "GRAPHRAG_MCP_MAX_PENDING_MESSAGES",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", lambda: "RAG")
+        monkeypatch.setattr("graphrag_sdk.mcp.server.GraphRAGMCPServer", FakeServer)
+        monkeypatch.setattr(cli.asyncio, "run", lambda coro: coro.close())
+        cli.main()
+        limits = {k: v for k, v in seen.items() if k.startswith(("max_c", "max_m", "max_p"))}
+        assert limits == expected
+
+    @pytest.mark.parametrize(
+        ("env", "argv"),
+        [({"GRAPHRAG_MCP_MAX_CONNECTIONS": "many"}, []), ({}, ["--max-concurrent-calls", "-1"])],
+    )
+    def test_a_bad_limit_stops_before_serving(self, monkeypatch, capsys, env, argv):
+        from graphrag_sdk.mcp import __main__ as cli
+
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr("sys.argv", ["graphrag-mcp", *argv])
+        monkeypatch.setattr(cli, "_build_rag", lambda: pytest.fail("built the graph"))
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert "max-con" in capsys.readouterr().err
 
 
 class TestSSESecurity:
@@ -742,6 +1294,251 @@ class TestSSEConnections:
             await asyncio.sleep(0.1)  # let the closed streams' handlers finish
         assert counted.toolkit.ledger.items == []
         assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
+
+    async def test_connections_past_the_limit_are_answered_503(self, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_connections=2)
+
+        async def stream(base: str) -> tuple[bytes, list[bytes], Any]:
+            host, port = base.removeprefix("http://").split(":")
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(f"GET /sse HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            await writer.drain()
+            status = (await reader.readline()).split()[1]
+            headers = []
+            while (line := await reader.readline()) not in (b"\r\n", b""):
+                headers.append(line.strip().lower())
+            return status, headers, writer
+
+        async def open_count(n: int) -> None:
+            for _ in range(200):
+                if server._open_connections == n:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"{server._open_connections} open, expected {n}")
+
+        async with self.serve(server) as base:
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                first, second, third = [await stream(base) for _ in range(3)]
+            assert [first[0], second[0], third[0]] == [b"200", b"200", b"503"]
+            assert b"retry-after: 5" in third[1]
+            assert "max_connections=2" in caplog.text
+            await open_count(2)
+            first[2].close()
+            await open_count(1)  # a closed connection frees its place
+            fourth = await stream(base)
+            assert fourth[0] == b"200"
+            for _, _, writer in (second, third, fourth):
+                writer.close()
+            await open_count(0)
+        assert not [r for r in caplog.records if r.exc_info or r.levelname == "ERROR"]
+
+    @staticmethod
+    async def post(
+        base: str,
+        parts: list[bytes],
+        *,
+        length: int | None = None,
+        chunked: bool = False,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[Any, Any]:
+        """Send a JSON message POST over a raw socket, its body in ``parts``
+        (announcing ``length`` bytes when given), ``headers`` replacing or
+        adding to its own; the reader and writer."""
+        host, port = base.removeprefix("http://").split(":")
+        reader, writer = await asyncio.open_connection(host, int(port))
+        sent = {"Host": f"{host}:{port}", "Content-Type": "application/json", **(headers or {})}
+        head = "POST /messages/ HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in sent.items())
+        if chunked:
+            head += "Transfer-Encoding: chunked\r\n"
+            body = b"".join(b"%x\r\n%s\r\n" % (len(p), p) for p in parts) + b"0\r\n\r\n"
+        else:
+            head += f"Content-Length: {sum(map(len, parts)) if length is None else length}\r\n"
+            body = b"".join(parts)
+        writer.write(head.encode() + b"\r\n" + body)
+        await writer.drain()
+        return reader, writer
+
+    @staticmethod
+    async def answer(reader: Any) -> tuple[bytes, list[bytes]]:
+        status = (await reader.readline()).split()[1]
+        headers = []
+        while (line := await reader.readline()) not in (b"\r\n", b""):
+            headers.append(line.strip().lower())
+        return status, headers
+
+    @pytest.fixture
+    def reached(self, monkeypatch) -> list[str]:
+        """The message POSTs that reached the MCP transport."""
+        from mcp.server.sse import SseServerTransport
+
+        calls: list[str] = []
+        original = SseServerTransport.handle_post_message
+
+        async def recording(transport: Any, scope: Any, receive: Any, send: Any) -> None:
+            calls.append(scope["method"])
+            await original(transport, scope, receive, send)
+
+        monkeypatch.setattr(SseServerTransport, "handle_post_message", recording)
+        return calls
+
+    async def test_an_oversized_message_is_refused_before_mcp_reads_it(self, reached, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_message_bytes=1000)
+        async with self.serve(server) as base:
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                declared, _ = await self.post(base, [b"x" * 2000])
+                assert (await self.answer(declared))[0] == b"413"
+                # No Content-Length: counted as the chunks arrive.
+                streamed, _ = await self.post(base, [b"x" * 600, b"x" * 600], chunked=True)
+                assert (await self.answer(streamed))[0] == b"413"
+            assert reached == []
+            assert "max_message_bytes=1000" in caplog.text
+            small, _ = await self.post(base, [b"{}"])  # beneath the limit: MCP answers it
+            assert (await self.answer(small))[0] == b"400"
+            assert reached == ["POST"]
+
+    @pytest.mark.parametrize(
+        ("headers", "status"),
+        [
+            ({"Host": "evil.example"}, b"421"),
+            ({"Origin": "http://evil.example"}, b"403"),
+            ({"Content-Type": "text/plain"}, b"400"),
+        ],
+    )
+    async def test_a_message_the_transport_refuses_is_answered_before_its_body(
+        self, reached, headers, status
+    ):
+        """A rebound Host or Origin, or a body that is not JSON, is refused
+        from its headers: it takes no place and none of its body is read."""
+        server = GraphRAGMCPServer(FakeRAG(), max_pending_messages=1)
+        async with self.serve(server) as base:
+            start = time.monotonic()
+            # 1 byte of 100 sent: the answer cannot wait for the rest.
+            refused, writer = await self.post(base, [b"{"], length=100, headers=headers)
+            assert (await self.answer(refused))[0] == status
+            assert time.monotonic() - start < 10 and server._message_limits.pending == 0
+            fine, _ = await self.post(base, [b"{}"])  # the one place is still free
+            assert (await self.answer(fine))[0] == b"400"  # MCP read it: no session
+            writer.close()
+        assert reached == ["POST"]
+
+    @pytest.mark.parametrize("limit", [6 * 2**20, None])
+    async def test_a_message_within_a_raised_limit_reaches_mcp(self, reached, limit):
+        """The transport's own cap (4 MiB in mcp 2.3) follows max_message_bytes."""
+        server = GraphRAGMCPServer(FakeRAG(), max_message_bytes=limit)
+        async with self.serve(server) as base:
+            big, writer = await self.post(base, [b"x" * (5 * 2**20)])
+            assert (await self.answer(big))[0] == b"400"  # MCP read it: no session
+            writer.close()
+        assert reached == ["POST"]
+
+    @pytest.mark.parametrize("method", ["GET", "PUT", "DELETE"])
+    async def test_only_a_post_is_allowed_on_the_message_endpoint(self, reached, method):
+        """Another method is 405 with Allow: POST, as the transport answers it,
+        not 400 from the header check made for a POST."""
+        server = GraphRAGMCPServer(FakeRAG())
+        async with self.serve(server) as base:
+            host, port = base.removeprefix("http://").split(":")
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(f"{method} /messages/ HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode())
+            await writer.drain()
+            status, headers = await self.answer(reader)
+            writer.close()
+        assert status == b"405" and b"allow: post" in headers
+        assert reached == []
+
+    async def test_a_body_sent_a_byte_at_a_time_takes_its_size_in_memory(self):
+        """A million one-byte pieces held as a list took 90 MiB for 1 MiB."""
+        import tracemalloc
+
+        from graphrag_sdk.mcp.server import _MessageLimits
+
+        size = 256 * 1024
+        got: list[int] = []
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            got.append(len((await receive())["body"]))
+            await send({"type": "http.response.start", "status": 202, "headers": []})
+            await send({"type": "http.response.body", "body": b""})
+
+        async def deliver(pieces: int) -> None:
+            limits = _MessageLimits(app, max_bytes=2**20, max_pending=4, read_seconds=60)
+            step = size // pieces
+            left = pieces
+
+            async def receive() -> dict[str, Any]:
+                nonlocal left
+                left -= 1
+                return {"type": "http.request", "body": b"x" * step, "more_body": left > 0}
+
+            async def send(message: Any) -> None:
+                pass
+
+            scope = {"type": "http", "method": "POST", "path": "/messages/", "headers": []}
+            await limits(scope, receive, send)
+
+        await deliver(1)  # imports and first-call state before the trace
+        if tracemalloc.is_tracing():
+            pytest.skip("a trace is already running")
+        tracemalloc.start()
+        try:
+            await deliver(size)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert got == [size, size]
+        assert peak < 4 * size  # 22 MiB as a list of the pieces
+
+    async def test_a_message_body_that_arrives_too_slowly_is_408(self, reached, monkeypatch):
+        from graphrag_sdk.mcp import server as mcp_server
+
+        monkeypatch.setattr(mcp_server, "MESSAGE_READ_SECONDS", 0.5)
+        server = GraphRAGMCPServer(FakeRAG())
+        async with self.serve(server) as base:
+            start = time.monotonic()
+            reader, writer = await self.post(base, [b"{"], length=100)  # 1 of 100 bytes
+            assert (await self.answer(reader))[0] == b"408"
+            assert time.monotonic() - start < 10
+            writer.close()
+        assert reached == []
+
+    async def test_messages_past_the_pending_limit_are_503(self, reached, caplog):
+        server = GraphRAGMCPServer(FakeRAG(), max_pending_messages=2)
+
+        async def pending(n: int) -> None:
+            for _ in range(200):
+                if server._message_limits.pending == n:
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError(f"{server._message_limits.pending} pending, expected {n}")
+
+        async with self.serve(server) as base:
+            # Two bodies that never finish hold both places.
+            slow = [await self.post(base, [b"{"], length=100) for _ in range(2)]
+            await pending(2)
+            with caplog.at_level("WARNING", logger="graphrag_sdk.mcp.server"):
+                third, _ = await self.post(base, [b"{}"])
+                status, headers = await self.answer(third)
+            assert status == b"503" and b"retry-after: 5" in headers
+            assert "max_pending_messages=2" in caplog.text
+            for _, writer in slow:
+                writer.close()
+            await pending(0)  # a client that leaves frees its place
+            fourth, _ = await self.post(base, [b"{}"])
+            assert (await self.answer(fourth))[0] == b"400"  # reached MCP
+        assert reached == ["POST"]
+
+    async def test_messages_within_the_limits_work(self, counted: GraphRAGMCPServer):
+        from mcp import Client
+        from mcp.client.sse import sse_client
+
+        counted._max_message_bytes = 4096
+        counted._max_pending_messages = 1
+        async with self.serve(counted) as base:
+            async with Client(sse_client(f"{base}/sse")) as client:
+                numbers = [
+                    json.loads(_text(await client.call_tool("status", {})))["n"] for _ in range(3)
+                ]
+            assert numbers == [1, 2, 3]  # each call's evidence is numbered after the last
 
     async def test_a_rejected_host_is_answered_without_a_traceback(self, server, caplog):
         async with self.serve(server) as base:

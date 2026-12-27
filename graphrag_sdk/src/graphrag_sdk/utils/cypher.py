@@ -52,3 +52,30 @@ def merge_key_value(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return ("list", tuple(merge_key_value(v) for v in value))
     return ("other", str(value))
+
+
+def not_a_vector(value: str) -> str:
+    """Cypher that is true when ``value`` holds no ``Vectorf32``.
+
+    True for a missing embedding and for one written as a list or string: a
+    client that reads ``properties(r)`` gets a vector back as a list, and
+    writing that back stores a list.
+    """
+    return f"typeOf({value}) <> 'Vectorf32'"
+
+
+def cosine_distance(value: str, query_param: str, missing: float) -> str:
+    """Cypher for the cosine distance from ``value`` to ``$query_param``.
+
+    ``missing`` when ``value`` is not a vector (see :func:`not_a_vector`):
+    ``vec.cosineDistance`` rejects a list or string, and one such row fails
+    the whole query. The guard is inside the call, not around it: the 4.x
+    engine evaluates every branch of a CASE, so
+    ``CASE WHEN <not a vector> THEN missing ELSE vec.cosineDistance(...) END``
+    still fails there (measured on 4.22.2; 6.0 skips the branch). A vector of
+    another dimension still fails: Cypher cannot read a vector's dimension.
+    """
+    return (
+        f"coalesce(vec.cosineDistance(CASE WHEN typeOf({value}) = 'Vectorf32' "
+        f"THEN {value} END, vecf32(${query_param})), {float(missing)})"
+    )

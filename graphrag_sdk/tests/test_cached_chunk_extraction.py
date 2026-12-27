@@ -114,6 +114,38 @@ class TestConstructor:
             CachedChunkExtraction(RecordingExtractor(), FakeGraphStore(), "   ")
 
 
+class TestPrepare:
+    async def test_prepares_the_inner_strategy(self):
+        class Preparing(RecordingExtractor):
+            prepared = 0
+
+            async def prepare(self) -> None:
+                self.prepared += 1
+
+        inner = Preparing()
+        await CachedChunkExtraction(inner, FakeGraphStore(), "doc").prepare()
+        assert inner.prepared == 1
+
+    async def test_an_inner_prepare_error_propagates(self):
+        class Broken(RecordingExtractor):
+            async def prepare(self) -> None:
+                raise RuntimeError("client not configured")
+
+        with pytest.raises(RuntimeError, match="client not configured"):
+            await CachedChunkExtraction(Broken(), FakeGraphStore(), "doc").prepare()
+
+    async def test_a_synchronous_inner_prepare_is_called(self):
+        class SyncDuck:
+            prepared = False
+
+            def prepare(self) -> None:
+                self.prepared = True
+
+        inner = SyncDuck()
+        await CachedChunkExtraction(inner, FakeGraphStore(), "doc").prepare()  # type: ignore[arg-type]
+        assert inner.prepared
+
+
 class TestSplit:
     async def test_all_chunks_cached_inner_never_called(self, ontology, ctx):
         store = FakeGraphStore(
@@ -271,6 +303,27 @@ class TestProvenanceRemap:
         node = next(n for n in result.nodes if n.id == "e1")
         assert set(node.properties["source_chunk_ids"]) == {"new-1", "new-2"}
 
+    async def test_duplicate_old_chunk_texts_are_extracted_again(self, ontology, ctx):
+        """Two identical old chunks may hold different extractions, so neither
+        can stand in for the other: a text hit must not drop one of them."""
+        store = FakeGraphStore(
+            chunk_texts=[("old-1", "same text"), ("old-2", "same text")],
+            entity_rows=[
+                ChunkEntityRow(chunk_id="old-1", entity_id="e1", label="Person", name="Alice"),
+                ChunkEntityRow(chunk_id="old-2", entity_id="e2", label="Person", name="Bob"),
+            ],
+        )
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1")
+
+        new_chunks = TextChunks(
+            chunks=[_chunk("same text", 0, "new-1"), _chunk("same text", 1, "new-2")]
+        )
+        await strategy.extract(new_chunks, ontology, ctx)
+
+        assert strategy.cached_chunk_count == 0
+        assert [[c.uid for c in call.chunks] for call in inner.calls] == [["new-1", "new-2"]]
+
 
 class TestRelationshipRebuild:
     async def test_relationships_reemitted_with_remapped_provenance(self, ontology, ctx):
@@ -318,6 +371,44 @@ class TestRelationshipRebuild:
         assert rel.properties["rel_type"] == "KNOWS"
         assert rel.properties["fact"] == "(A, KNOWS, B)"
         assert rel.properties["source_chunk_ids"] == ["new-1"]
+        assert "description_piece_count" not in rel.properties
+
+    async def test_joined_description_keeps_its_piece_count(self, ontology, ctx):
+        """A description a dedup merge joined is replayed with its piece
+        count. Written without it, the edge write clears the count, and the
+        next merge reads "A | B" as one piece and adds "B" again."""
+        store = FakeGraphStore(
+            chunk_texts=[("old-1", "alpha")],
+            entity_rows=[
+                ChunkEntityRow(
+                    chunk_id="old-1",
+                    entity_id=eid,
+                    label="Person",
+                    name=eid,
+                    source_chunk_ids=["old-1"],
+                )
+                for eid in ("a", "b")
+            ],
+            rel_rows=[
+                ChunkRelationshipRow(
+                    chunk_id="old-1",
+                    start_entity_id="a",
+                    end_entity_id="b",
+                    rel_type="KNOWS",
+                    description="met at work | old friends",
+                    description_piece_count=2,
+                )
+            ],
+        )
+        strategy = CachedChunkExtraction(RecordingExtractor(), store, "doc-1")
+
+        result = await strategy.extract(
+            TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx
+        )
+
+        (rel,) = result.relationships
+        assert rel.properties["description"] == "met at work | old friends"
+        assert rel.properties["description_piece_count"] == 2
 
     async def test_relationship_between_same_pair_deduped(self, ontology, ctx):
         """Two cached chunks supporting the same (a, b) edge produce ONE
@@ -643,8 +734,9 @@ class TestMerge:
         assert len(result.nodes) == 1
         node = result.nodes[0]
         assert node.properties["name"] == "Alice"
-        assert node.properties["descriptions"] == ["Old description", "New description"]
+        # One string holds both pieces; no list beside it.
         assert node.properties["description"] == "Old description | New description"
+        assert "descriptions" not in node.properties
         assert set(node.properties["source_chunk_ids"]) == {"new-1", "new-2"}  # union
         assert {m.chunk_id for m in result.mentions} == {"new-1", "new-2"}
 
@@ -658,9 +750,10 @@ class TestMerge:
         assert CachedChunkExtraction._usable_chunks(["old", "kept"], rows, []) == {"kept"}
 
     def test_a_fresh_description_is_added_to_a_cached_list(self):
-        """A cached part hands a ``descriptions`` list, which the store reads
-        before ``description``: overlaid, the fresh description never reached
-        the node."""
+        """A cached part from a graph an earlier version wrote can hand a
+        ``descriptions`` list, which the store reads before ``description``:
+        overlaid, the fresh description never reached the node. The merge
+        keeps every piece in the one string and drops the list."""
         cached = GraphData(
             nodes=[
                 GraphNode(
@@ -674,8 +767,8 @@ class TestMerge:
             nodes=[GraphNode(id="e1", label="Person", properties={"description": "Investor"})]
         )
         (node,) = CachedChunkExtraction._merge([cached, fresh]).nodes
-        assert node.properties["descriptions"] == ["CEO", "Founder", "Investor"]
         assert node.properties["description"] == "CEO | Founder | Investor"
+        assert "descriptions" not in node.properties
 
     async def test_extracted_entities_and_relations_pass_through(self, ontology, ctx):
         from graphrag_sdk.core.models import ExtractedEntity
@@ -741,10 +834,10 @@ class TestGraphStoreCacheAccessors:
         assert row.entity_id == "alice__person"
         assert row.label == "Person"  # __Entity__ filtered out
         assert row.source_chunk_ids == ["c1", "x"]
-        # What this chunk's own edge holds — not the entity's description —
-        # each description whole, never split on the " | " inside one.
+        # What this chunk's own edge holds — not the entity's description.
+        # An earlier version's list: each item one piece, its "|" made " ¦ ".
         assert row.description == "Engineer | Founder | Acme" and row.spans == [3, 8]
-        assert row.descriptions == ["Engineer", "Founder | Acme"]
+        assert row.descriptions == ["Engineer", "Founder \u00a6 Acme"]
         # An earlier version wrote this edge: it never recorded what the chunk said.
         assert row.recorded is False
         assert "said_version" in mock_connection.query.call_args[0][0]
@@ -777,8 +870,8 @@ class TestGraphStoreCacheAccessors:
                 result_set=[
                     # Edge supported by c1 and an out-of-batch chunk: one row
                     # per matching cid, foreign provenance ignored.
-                    ["a", "b", "KNOWS", "desc", "fact", "A", "B", ["c1", "other"]],
-                    [None, "b", "KNOWS", None, None, None, None, ["c1"]],  # skipped
+                    ["a", "b", "KNOWS", "desc | more", "fact", "A", "B", ["c1", "other"], 2],
+                    [None, "b", "KNOWS", None, None, None, None, ["c1"], None],  # skipped
                 ]
             )
         )
@@ -787,8 +880,10 @@ class TestGraphStoreCacheAccessors:
         assert rows[0].chunk_id == "c1"
         assert rows[0].start_entity_id == "a"
         assert rows[0].rel_type == "KNOWS"
+        assert rows[0].description_piece_count == 2
         cypher = mock_connection.query.call_args[0][0]
         assert "RELATES" in cypher and "source_chunk_ids" in cypher
+        assert "r.description_piece_count" in cypher
         # Single edge scan per batch — no per-chunk UNWIND re-scan.
         assert "UNWIND" not in cypher
 
@@ -798,7 +893,8 @@ class TestGraphStoreCacheAccessors:
         mock_connection.query = AsyncMock(
             return_value=MagicMock(
                 result_set=[
-                    ["a", "b", "KNOWS", None, None, None, None, ["c1", "c2", "foreign"]],
+                    # A count that is not a number is not trusted.
+                    ["a", "b", "KNOWS", None, None, None, None, ["c1", "c2", "foreign"], "2"],
                 ]
             )
         )
@@ -807,6 +903,7 @@ class TestGraphStoreCacheAccessors:
             ("c1", "a", "b"),
             ("c2", "a", "b"),
         }
+        assert {r.description_piece_count for r in rows} == {None}
 
     async def test_scalar_where_list_expected_treated_as_empty(self, graph_store, mock_connection):
         """Tampered graphs may hold a scalar where a list is expected —
@@ -830,8 +927,8 @@ class TestGraphStoreCacheAccessors:
         mock_connection.query = AsyncMock(
             return_value=MagicMock(
                 result_set=[
-                    ["a", "b", "KNOWS", None, None, None, None, "c1"],  # scalar → skipped
-                    ["a", "b", "KNOWS", None, None, None, None, ["c1"]],
+                    ["a", "b", "KNOWS", None, None, None, None, "c1", None],  # scalar → skipped
+                    ["a", "b", "KNOWS", None, None, None, None, ["c1"], None],
                 ]
             )
         )
@@ -1439,6 +1536,37 @@ class TestRelationshipMergeUnion:
         assert props["fact"] == "corrected fact", "fresh extraction must win on properties"
         assert props["source_chunk_ids"] == ["newA", "newB"], "both provenances must survive"
 
+    def test_fresh_description_brings_its_own_piece_count(self):
+        """A cached joined description carries its piece count. A fresh
+        description replacing it brings its own (none for one piece); kept,
+        the cached count would split the fresh text at ``|``. A fresh part
+        without a description leaves the cached text and count."""
+
+        def rel(**props):
+            return GraphData(
+                nodes=[],
+                relationships=[
+                    GraphRelationship(
+                        start_node_id="alice",
+                        end_node_id="acme",
+                        type="RELATES",
+                        properties={"rel_type": "LEADS", **props},
+                    )
+                ],
+            )
+
+        cached = rel(description="A | B", description_piece_count=2, source_chunk_ids=["n1"])
+
+        (replaced,) = CachedChunkExtraction._merge(
+            [cached, rel(description="CEO | founder", source_chunk_ids=["n2"])]
+        ).relationships
+        assert replaced.properties["description"] == "CEO | founder"
+        assert "description_piece_count" not in replaced.properties
+
+        (kept,) = CachedChunkExtraction._merge([cached, rel(source_chunk_ids=["n2"])]).relationships
+        assert kept.properties["description"] == "A | B"
+        assert kept.properties["description_piece_count"] == 2
+
     def test_different_edge_types_stay_separate(self):
         a = GraphData(
             nodes=[],
@@ -1655,3 +1783,42 @@ class TestPerChunkFallbackScope:
         assert strategy.cached_chunk_count == 0, "both chunks must fall back"
         assert strategy.extracted_chunk_count == 2
         assert sorted(c.uid for c in inner.calls[0].chunks) == ["new-1", "new-2"]
+
+
+class TestIncompleteStoredDocument:
+    async def test_document_without_hash_is_extracted_again(self, ontology, ctx):
+        """CodeRabbit on #489: an ingest whose chunk extraction failed keeps the
+        chunk but withholds the content_hash. That chunk has no mention rows,
+        like a chunk that succeeded with no entities, so reusing it would report
+        no failure and the update cutover would stamp the hash."""
+        store = FakeGraphStore(
+            chunk_texts=[("old-1", "alpha")],
+            entity_rows=[
+                ChunkEntityRow(
+                    chunk_id="old-1",
+                    entity_id="alice__person",
+                    label="Person",
+                    name="Alice",
+                    type="Person",
+                    source_chunk_ids=["old-1"],
+                ),
+            ],
+        )
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1", reuse_stored_chunks=False)
+
+        await strategy.extract(TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx)
+
+        assert len(inner.calls) == 1
+        assert [c.uid for c in inner.calls[0].chunks] == ["new-1"]
+        assert (strategy.cached_chunk_count, strategy.extracted_chunk_count) == (0, 1)
+
+    async def test_reuse_stays_on_by_default(self, ontology, ctx):
+        store = FakeGraphStore(chunk_texts=[("old-1", "alpha")])
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1")
+
+        await strategy.extract(TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx)
+
+        assert inner.calls == []
+        assert strategy.cached_chunk_count == 1

@@ -11,6 +11,7 @@ Strategies under test:
 from __future__ import annotations
 
 import pytest
+import tiktoken
 
 from graphrag_sdk.core.models import LLMResponse
 from graphrag_sdk.core.providers import LLMBatchItem, LLMInterface
@@ -46,15 +47,18 @@ SAMPLE_TEXT = (
 class _ContextualMockLLM(LLMInterface):
     """Minimal LLM that satisfies ContextualChunking's abatch_invoke requirement."""
 
-    def __init__(self) -> None:
+    def __init__(self, content: str = "[context summary]") -> None:
         super().__init__(model_name="mock-contextual")
+        self.prompts: list[str] = []
+        self.content = content
 
     def invoke(self, prompt: str, **kwargs) -> LLMResponse:
-        return LLMResponse(content="[context summary]")
+        return LLMResponse(content=self.content)
 
     async def abatch_invoke(self, prompts: list[str], **kwargs) -> list[LLMBatchItem]:
+        self.prompts = list(prompts)
         return [
-            LLMBatchItem(index=i, response=LLMResponse(content="[context summary]"))
+            LLMBatchItem(index=i, response=LLMResponse(content=self.content))
             for i in range(len(prompts))
         ]
 
@@ -169,6 +173,21 @@ class TestSentenceTokenCapChunking:
         )
         assert len(small.chunks) >= len(large.chunks)
 
+    @pytest.mark.parametrize("marker", ["<|endoftext|>", "<|fim_prefix|>"])
+    async def test_special_token_text_counted_as_ordinary(self, ctx, marker):
+        """A literal special-token string in the source is ordinary text.
+
+        tiktoken's default encode() raises ValueError for it.
+        """
+        text = f"GPT-2 marks document boundaries with the token {marker}."
+        chunker = SentenceTokenCapChunking(max_tokens=512, overlap_sentences=0)
+        result = await chunker.chunk(text, ctx)
+        assert len(result.chunks) == 1
+        chunk = result.chunks[0]
+        assert marker in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
+
 
 # ---------------------------------------------------------------------------
 # 3. ContextualChunking
@@ -191,6 +210,43 @@ class TestContextualChunking:
         result = await chunker.chunk(SAMPLE_TEXT, ctx)
         for i, chunk in enumerate(result.chunks):
             assert chunk.index == i
+
+    async def test_truncated_reference_does_not_cut_a_character(self, ctx):
+        """A cut that lands inside a character must not leave U+FFFD in the prompt (#472 item 3)."""
+        llm = _ContextualMockLLM()
+        document = "hello " * 40 + "\u6f22 tail"
+        enc = tiktoken.get_encoding("cl100k_base")
+        tokens = enc.encode(document)
+        cut = next(n for n in range(1, len(tokens)) if "\ufffd" in enc.decode(tokens[:n]))
+
+        chunker = ContextualChunking(llm=llm, max_tokens=512, max_document_tokens=cut)
+        await chunker.chunk(document, ctx)
+
+        assert llm.prompts
+        assert "\ufffd" not in llm.prompts[0]
+
+    @pytest.mark.parametrize(
+        "document",
+        [
+            "A {chunk_text} B",
+            "A {full_document} B",
+            "{chunk_text}{full_document} {{chunk_text}} {0} {} %s",
+        ],
+    )
+    async def test_literal_placeholders_in_source_are_not_substituted(self, ctx, document):
+        """Placeholder-like text in the document or chunk must reach the LLM verbatim (#429)."""
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm, base_chunker=FixedSizeChunking(chunk_size=8, chunk_overlap=2)
+        )
+        result = await chunker.chunk(document, ctx)
+
+        assert len(llm.prompts) == len(result.chunks) >= 2
+        for prompt, chunk in zip(llm.prompts, result.chunks):
+            doc_section = prompt.split("<document>\n", 1)[1].split("\n</document>", 1)[0]
+            chunk_section = prompt.split("<chunk>\n", 1)[1].split("\n</chunk>", 1)[0]
+            assert doc_section == document
+            assert chunk_section == chunk.metadata["original_chunk"]
 
     async def test_context_prefix_prepended(self, ctx):
         chunker = ContextualChunking(llm=_ContextualMockLLM(), max_tokens=200, overlap_sentences=1)
@@ -240,8 +296,8 @@ class TestContextualChunking:
     def test_raises_on_conflicting_kwargs(self):
         """Passing shorthand kwargs alongside base_chunker must raise TypeError.
 
-        The parameters max_tokens, overlap_sentences, and encoding_name are
-        only meaningful when ContextualChunking builds the default base chunker.
+        The parameters max_tokens and overlap_sentences are only meaningful
+        when ContextualChunking builds the default base chunker.
         Accepting them silently when base_chunker is supplied would mislead
         callers into believing those values take effect.
         """
@@ -251,6 +307,112 @@ class TestContextualChunking:
                 base_chunker=StructuralChunking(max_tokens=256),
                 max_tokens=512,  # dead — should blow up
             )
+
+
+    async def test_document_limit_inherits_base_chunker_encoding(self, ctx):
+        """max_document_tokens must be counted with the base chunker's encoding.
+
+        Regression (#445): with a custom base chunker the document limit was
+        always counted with cl100k_base. "cly" is one cl100k_base token but
+        two r50k_base tokens ("c" + "ly"), so an r50k_base sentence chunker
+        with max_document_tokens=1 must truncate the document in the prompt
+        to "c" instead of sending it whole. r50k_base exists across the
+        whole supported tiktoken range (>=0.5,<1.0), unlike o200k_base.
+        """
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm,
+            base_chunker=SentenceTokenCapChunking(encoding_name="r50k_base"),
+            max_document_tokens=1,
+        )
+        assert chunker.encoding_name == "r50k_base"
+        result = await chunker.chunk("cly", ctx)
+        assert len(result.chunks) == 1
+        document_section = llm.prompts[0].split("<document>\n")[1].split("\n</document>")[0]
+        assert document_section == "c"
+
+    async def test_document_limit_explicit_encoding_overrides_base(self, ctx):
+        """encoding_name may accompany a custom base chunker as an override.
+
+        Base chunkers without a tokenizer (here FixedSizeChunking) otherwise
+        have no way to select the encoding used for the document limit.
+        """
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm,
+            base_chunker=FixedSizeChunking(chunk_size=100, chunk_overlap=0),
+            encoding_name="r50k_base",
+            max_document_tokens=1,
+        )
+        assert chunker.encoding_name == "r50k_base"
+        await chunker.chunk("cly", ctx)
+        document_section = llm.prompts[0].split("<document>\n")[1].split("\n</document>")[0]
+        assert document_section == "c"
+
+    async def test_unsupported_inherited_encoding_falls_back(self, ctx):
+        """A non-tiktoken base encoding_name must not break chunking.
+
+        A custom base chunker may carry an ``encoding_name`` that means
+        something else to it (e.g. "utf-8" for byte counting). Inheriting
+        that value verbatim would make tiktoken raise ValueError, although
+        the same setup worked before encoding inheritance existed. The
+        document limit must fall back to cl100k_base instead.
+        """
+        base_chunker = FixedSizeChunking(chunk_size=100, chunk_overlap=0)
+        base_chunker.encoding_name = "utf-8"
+        llm = _ContextualMockLLM()
+        chunker = ContextualChunking(
+            llm=llm, base_chunker=base_chunker, max_document_tokens=1
+        )
+        assert chunker.encoding_name == "cl100k_base"
+        result = await chunker.chunk("hello world", ctx)
+        assert len(result.chunks) == 1
+        # The 1-token limit must actually truncate via the fallback
+        # encoding: "hello" is the first cl100k_base token.
+        document_section = llm.prompts[0].split("<document>\n")[1].split("\n</document>")[0]
+        assert document_section == "hello"
+
+    def test_inherited_encoding_validated_without_loading_tokenizer(self, monkeypatch):
+        """Construction must not load the inherited tokenizer.
+
+        With an empty tiktoken cache and no network, loading the BPE data
+        during __init__ raises before chunking starts. The inherited name
+        must be validated without calling get_encoding().
+        """
+        def _no_load(name):
+            raise AssertionError(f"tokenizer loaded during construction: {name}")
+
+        monkeypatch.setattr(
+            "graphrag_sdk.ingestion.chunking_strategies"
+            ".contextual_chunking.tiktoken.get_encoding",
+            _no_load,
+        )
+        base_chunker = FixedSizeChunking(chunk_size=100, chunk_overlap=0)
+        base_chunker.encoding_name = "r50k_base"
+        chunker = ContextualChunking(llm=_ContextualMockLLM(), base_chunker=base_chunker)
+        assert chunker.encoding_name == "r50k_base"
+
+        base_chunker.encoding_name = "utf-8"
+        chunker = ContextualChunking(llm=_ContextualMockLLM(), base_chunker=base_chunker)
+        assert chunker.encoding_name == "cl100k_base"
+
+    async def test_special_token_in_llm_context_counted_as_ordinary_text(self, ctx):
+        """A literal special-token string in LLM output must not raise.
+
+        Counting enriched text with the default encode() raises ValueError
+        when the context contains e.g. "<|endoftext|>" (cl100k_base) or
+        "<|start|>" (o200k_harmony); it is ordinary input for counting.
+        """
+        chunker = ContextualChunking(
+            llm=_ContextualMockLLM(content="<|endoftext|> context"),
+            max_tokens=512,
+        )
+        result = await chunker.chunk("hello world", ctx)
+        assert len(result.chunks) == 1
+        chunk = result.chunks[0]
+        assert "<|endoftext|>" in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +435,15 @@ class TestCallableChunking:
         chunker = CallableChunking(async_split)
         result = await chunker.chunk(SAMPLE_TEXT, ctx)
         assert len(result.chunks) >= 1
+
+    async def test_async_callable_object(self, ctx):
+        class AsyncSplitter:
+            async def __call__(self, text: str) -> list[str]:
+                return text.split(". ")
+
+        chunker = CallableChunking(AsyncSplitter())
+        result = await chunker.chunk(SAMPLE_TEXT, ctx)
+        assert len(result.chunks) == len(SAMPLE_TEXT.split(". "))
 
     async def test_empty_input(self, ctx):
         chunker = CallableChunking(lambda text: text.split("\n\n"))
@@ -386,6 +557,67 @@ class TestStructuralChunking:
                 fallback_chunker=FixedSizeChunking(chunk_size=200),
                 overlap_sentences=5,
             )
+
+    async def test_grouping_uses_the_fallback_token_cap(self, ctx):
+        from graphrag_sdk.core.models import DocumentElement, DocumentInfo, DocumentOutput
+        from graphrag_sdk.ingestion.chunking_strategies.sentence_token_cap import (
+            SentenceTokenCapChunking,
+        )
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+
+        doc = DocumentOutput(
+            text="Hello.\n\nWorld.",
+            document_info=DocumentInfo(path="test.md"),
+            elements=[
+                DocumentElement(type="paragraph", content="Hello."),
+                DocumentElement(type="paragraph", content="World."),
+            ],
+        )
+        fallback = SentenceTokenCapChunking(
+            max_tokens=2, overlap_sentences=0, encoding_name="p50k_base"
+        )
+        chunker = StructuralChunking(fallback_chunker=fallback)
+        result = await chunker.chunk_document(doc, ctx)
+
+        assert [c.text for c in result.chunks] == ["Hello.", "World."]
+        assert all(c.metadata["token_count"] <= 2 for c in result.chunks)
+        assert chunker.encoding_name == "p50k_base"
+
+    def test_fallback_without_a_token_cap_keeps_the_defaults(self):
+        from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+
+        chunker = StructuralChunking(fallback_chunker=FixedSizeChunking(chunk_size=200))
+        assert (chunker.max_tokens, chunker.encoding_name) == (384, "cl100k_base")
+
+    @pytest.mark.parametrize(
+        ("cap", "error"),
+        [("512", TypeError), (True, TypeError), (2.5, TypeError), (0, ValueError)],
+    )
+    def test_fallback_token_cap_must_be_a_positive_int(self, cap, error):
+        from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+
+        fallback = FixedSizeChunking(chunk_size=200)
+        fallback.max_tokens = cap
+        with pytest.raises(error, match="fallback chunker's 'max_tokens'"):
+            StructuralChunking(fallback_chunker=fallback)
+
+    def test_fallback_encoding_unknown_to_tiktoken_is_not_used(self):
+        from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+
+        fallback = FixedSizeChunking(chunk_size=200)
+        fallback.encoding_name = "utf-8"
+        assert StructuralChunking(fallback_chunker=fallback).encoding_name == "cl100k_base"
 
     async def test_no_elements_fallback(self, ctx):
         from graphrag_sdk.core.models import DocumentInfo, DocumentOutput
@@ -517,3 +749,47 @@ class TestStructuralChunking:
         for chunk in result.chunks:
             assert "breadcrumbs" in chunk.metadata
             assert chunk.metadata["breadcrumbs"] == ["Chapter", "Section"]
+
+    async def test_special_token_text_counted_as_ordinary(self, ctx):
+        """A literal special-token string in an element must not raise."""
+        from graphrag_sdk.core.models import DocumentElement, DocumentInfo, DocumentOutput
+
+        content = "GPT-2 marks document boundaries with the token <|endoftext|>."
+        doc = DocumentOutput(
+            text=content,
+            document_info=DocumentInfo(path="test.md"),
+            elements=[DocumentElement(type="paragraph", content=content, breadcrumbs=["H1"])],
+        )
+
+        result = await StructuralChunking(max_tokens=100).chunk_document(doc, ctx)
+
+        assert len(result.chunks) == 1
+        chunk = result.chunks[0]
+        assert "<|endoftext|>" in chunk.text
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert chunk.metadata["token_count"] == len(enc.encode_ordinary(chunk.text))
+
+    async def test_special_token_text_counted_in_oversized_fallback(self, ctx):
+        """The oversized-element path re-counts each prefixed fallback chunk."""
+        from graphrag_sdk.core.models import DocumentElement, DocumentInfo, DocumentOutput
+
+        content = "Word. " * 50 + "Then <|endoftext|> follows."
+        doc = DocumentOutput(
+            text=content,
+            document_info=DocumentInfo(path="test.md"),
+            elements=[DocumentElement(type="paragraph", content=content, breadcrumbs=["H1"])],
+        )
+
+        result = await StructuralChunking(max_tokens=10).chunk_document(doc, ctx)
+
+        assert len(result.chunks) > 1
+        assert any("<|endoftext|>" in chunk.text for chunk in result.chunks)
+
+    async def test_special_token_text_in_plain_text_fallback(self, ctx):
+        """Without elements, chunk() delegates to the sentence chunker."""
+        text = "GPT-2 marks document boundaries with the token <|endoftext|>."
+
+        result = await StructuralChunking(max_tokens=100).chunk(text, ctx)
+
+        assert len(result.chunks) == 1
+        assert "<|endoftext|>" in result.chunks[0].text

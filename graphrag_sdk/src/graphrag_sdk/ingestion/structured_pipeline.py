@@ -238,6 +238,44 @@ def _collapse_same_key_references(
     return [reference for reference in references if reference.id not in remap]
 
 
+def _fact_name(node_id: str, label: str, name: str | None, key: str) -> str:
+    """What an entity is called in an edge's ``fact``: its name, or its key
+    when it has none. An entity keyed rather than named shares its name with
+    another, so the key is added to tell the two apart."""
+    if not name:
+        return key or node_id
+    if key and compute_entity_id(name, label) != node_id:
+        return f"{name} ({key})"
+    return name
+
+
+def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, str]]) -> None:
+    """Write each table edge's ``fact`` from the entities it ends up joining.
+
+    Run once every endpoint is final, so a link resolved onto a row of this
+    batch or a node already in the graph is named by that entity, not by the
+    key the row carried. A name a row's edges give to entities of two labels —
+    an Organization and a Location both called Paris — is qualified by label,
+    or the two edges would share one text and one vector.
+    """
+    by_row: dict[str, list[GraphRelationship]] = {}
+    for edge in edges:
+        if edge.type == "RELATES":
+            by_row.setdefault(edge.properties["source_chunk_ids"][0], []).append(edge)
+    for row_edges in by_row.values():
+        labels: dict[str, set[str]] = {}
+        for edge in row_edges:
+            for node_id in (edge.start_node_id, edge.end_node_id):
+                name, label = names.get(node_id, (node_id, ""))
+                labels.setdefault(name, set()).add(label)
+        for edge in row_edges:
+            ends = []
+            for node_id in (edge.start_node_id, edge.end_node_id):
+                name, label = names.get(node_id, (node_id, ""))
+                ends.append(f"{name} ({label})" if len(labels[name]) > 1 else name)
+            edge.properties["fact"] = f"({ends[0]}, {edge.properties['rel_type']}, {ends[1]})"
+
+
 def _walk_records(
     batch: RecordBatch,
     mapping: RecordMapping,
@@ -923,7 +961,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             await self._build_lexical_graph(doc_info, chunks, ctx, link_sequential=False)
             await self._mark_content_hash(doc_info.uid, result.content_hash)
             return result
-        nodes, references, edges, keyed = self._map_records(batch, mapping, doc_info, result)
+        nodes, references, edges, keyed, names = self._map_records(batch, mapping, doc_info, result)
 
         # A foreign key arriving AFTER its target's source must attach to the real
         # node, not raise a placeholder beside it. Look every reference up by its
@@ -972,10 +1010,30 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 ", ".join(f"{label}:{key}" for label, key in result.references_ambiguous),
             )
         if resolved:
+            # The edge now names the node it lands on, as that node is called;
+            # what the row called it is the fallback for a node with no name.
+            for label, refs in by_label.items():
+                targets = [resolved[r.id] for r in refs if r.id in resolved]
+                found_names = await self.graph_store.entity_names(label, targets)
+                for reference in refs:
+                    target = resolved.get(reference.id)
+                    if not target:
+                        continue
+                    name, key = found_names.get(target, (None, None))
+                    if name:
+                        names[target] = (
+                            _fact_name(
+                                target, label, name, key or reference.properties["entity_key"]
+                            ),
+                            label,
+                        )
+                    elif reference.id in names:
+                        names[target] = names[reference.id]
             references = [r._replace(id=resolved.get(r.id, r.id)) for r in references]
             for edge in edges:
                 edge.start_node_id = resolved.get(edge.start_node_id, edge.start_node_id)
                 edge.end_node_id = resolved.get(edge.end_node_id, edge.end_node_id)
+        _set_edge_facts(edges, names)
 
         # The other direction: a placeholder this source's rows now name, or a row
         # whose name changed since the last export. Both carry the key; both are
@@ -1044,7 +1102,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         blank: dict[tuple[str, str], list[str]] = {}
         for node in nodes:
             for prop, value in node.properties.items():
-                if value is None:
+                if value is None or (
+                    isinstance(value, list)
+                    and not any(isinstance(item, str | int | float | bool) for item in value)
+                ):
                     blank.setdefault((node.label, prop), []).append(node.id)
         removed = 0
         for (label, prop), ids in blank.items():
@@ -1152,8 +1213,13 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         list[ReferenceNode],
         list[GraphRelationship],
         dict[tuple[str, str], list[tuple[str, str]]],
+        dict[str, tuple[str, str]],
     ]:
         """Second pass: declared columns become nodes and edges.
+
+        Edge ``fact`` texts are left to the caller: an endpoint may still move
+        onto a node already in the graph. The last item names every endpoint,
+        ``node_id -> (fact name, label)``, for ``_set_edge_facts``.
 
         This is why RecordBatch hands over a factory. A one-shot iterator is
         empty by the time this pass runs, and nothing raises.
@@ -1161,7 +1227,6 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # Normalised once per source rather than once per record: for a large
         # table the difference is millions of redundant dict builds.
         node_columns = {node.handle: node.typed_properties for node in mapping.nodes}
-        labels = {node.handle: node.label for node in mapping.nodes}
         edge_columns = {
             (edge.type, edge.source, edge.target): edge.typed_properties for edge in mapping.edges
         }
@@ -1172,6 +1237,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # node, so run() can point placeholders and renamed rows at the id the
         # name now gives them — and only rows this table wrote.
         keyed: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        # node_id -> (rank, fact name, label). A row names its entity better
+        # than a reference does, and a named reference better than a bare key.
+        names: dict[str, tuple[int, str, str]] = {}
 
         # An entity's id comes from its NAME — the same derivation a prose mention
         # gets — so a row and a document describing one thing land on one node
@@ -1182,9 +1250,6 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
 
         for _index, record, _record_key, chunk_uid in _walk_records(batch, mapping, doc_info.uid):
             ids: dict[str, str] = {}
-            # What each endpoint is called in an edge's `fact`, so the text
-            # (and the vector built from it) differs row to row.
-            fact_names: dict[str, str] = {}
 
             for node in mapping.nodes:
                 # Stripped, as the row key already is in _walk_records: the id
@@ -1196,20 +1261,18 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     continue
                 display = cell_text(record, node.name)
                 node_id = compute_entity_id(display, node.label) if display else ""
-                shared_name = node_id in ambiguous
-                if not node_id or shared_name:
+                if not node_id or node_id in ambiguous:
                     node_id = compute_entity_id(raw_key, node.label)
                 if not node_id:
                     continue
                 ids[node.handle] = node_id
-                # An ambiguous name is shared by several rows, so the key is
-                # what tells them apart.
-                if not display:
-                    fact_names[node.handle] = raw_key
-                elif shared_name:
-                    fact_names[node.handle] = f"{display} ({raw_key})"
-                else:
-                    fact_names[node.handle] = display
+                rank = 0 if not node.reference else 1 if display else 2
+                if rank < names.get(node_id, (3,))[0]:
+                    names[node_id] = (
+                        rank,
+                        _fact_name(node_id, node.label, display, raw_key),
+                        node.label,
+                    )
                 if node.reference:
                     # A record that denormalises the referenced entity's name
                     # ("org_id" plus "org_name") can label the stub properly.
@@ -1263,14 +1326,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     # A self loop means both aliases resolved to the same entity,
                     # which is a fact about the data, not an edge worth writing.
                     continue
-                source_name, target_name = fact_names[edge.source], fact_names[edge.target]
-                if source_name == target_name and labels[edge.source] != labels[edge.target]:
-                    # "(Paris, WORKS_AT, Paris)" reads as a self loop.
-                    source_name = f"{source_name} ({labels[edge.source]})"
-                    target_name = f"{target_name} ({labels[edge.target]})"
                 properties: dict[str, Any] = {
                     "rel_type": edge.type,
-                    "fact": f"({source_name}, {edge.type}, {target_name})",
                     "source_chunk_ids": [chunk_uid],
                 }
                 for prop, column in edge_columns[(edge.type, edge.source, edge.target)].items():
@@ -1291,7 +1348,13 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 result.edges += 1
 
         references = _collapse_same_key_references(references, edges, keyed)
-        return nodes, references, edges, keyed
+        return (
+            nodes,
+            references,
+            edges,
+            keyed,
+            {node_id: (name, label) for node_id, (_, name, label) in names.items()},
+        )
 
     @staticmethod
     def _node_properties(
