@@ -709,8 +709,9 @@ async def test_a_merge_adds_each_description_of_a_shared_chunk_once_and_whole(gr
         ("パリ", "バリ"),
         ("कमल", "कमला"),
         ("มานี", "มานิ"),
+        ("ド#", "ド"),
     ],
-    ids=["version", "date", "ja", "hi", "th"],
+    ids=["version", "date", "ja", "hi", "th", "ja-glued-symbol"],
 )
 async def test_distinct_names_are_not_merged_by_the_name_rule(graph, names):
     """A dot between digits is a decimal point or a date separator, not an

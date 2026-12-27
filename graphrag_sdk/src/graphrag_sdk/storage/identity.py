@@ -125,14 +125,19 @@ _JOINERS = re.compile(r"['’ʼ]")
 # Read aloud the same way, written either way.
 _SYMBOL_WORDS = {"&": " and ", "+": " and ", "@": " at "}
 
+# Every combining mark. Python's \w leaves out most of them, the vowel signs of
+# Hindi, Thai and Bengali included, so the patterns below have to name them.
+_MARKS = "".join(ch for ch in map(chr, range(0x20000)) if unicodedata.category(ch)[0] == "M")
+
 # A symbol glued to the end of a word is part of the name, not punctuation
 # between names: C# is not C, A+ is not A, C++ is neither. Splitting on it gave
 # all of them the key of the bare letter and merged three languages into one
-# node. Read aloud as the word, so "C sharp" and "C#" still agree.
+# node. Read aloud as the word, so "C sharp" and "C#" still agree. A word may end
+# in a mark that _fold keeps: "ド#" is not "ド".
 _GLUED_SYMBOLS = (
-    (re.compile(r"(?<=\w)\+\+(?!\w)"), " plus plus"),
-    (re.compile(r"(?<=\w)\+(?!\w)"), " plus"),
-    (re.compile(r"(?<=\w)#(?!\w)"), " sharp"),
+    (re.compile(rf"(?<=[\w{_MARKS}])\+\+(?!\w)"), " plus plus"),
+    (re.compile(rf"(?<=[\w{_MARKS}])\+(?!\w)"), " plus"),
+    (re.compile(rf"(?<=[\w{_MARKS}])#(?!\w)"), " sharp"),
 )
 
 
@@ -155,10 +160,6 @@ def _uninvert(text: str) -> str:
         return text
     return f"{tail} {head}"
 
-
-# Every combining mark. Python's \w leaves out most of them, the vowel signs of
-# Hindi, Thai and Bengali included, so the two patterns below have to name them.
-_MARKS = "".join(ch for ch in map(chr, range(0x20000)) if unicodedata.category(ch)[0] == "M")
 
 # A dot after a letter, before a word character or closing a word, is an
 # abbreviation mark and not a separator: split on it, "A.I." becomes the single

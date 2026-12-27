@@ -401,6 +401,8 @@ _ONE_THING = [
     ("葛\U000e0100城市", "葛城市"),
     # A dot after a vowel sign is an abbreviation mark too.
     ("बी.जे.पी.", "बीजेपी"),
+    # A glued symbol after a kept mark is still read aloud.
+    ("ド Sharp", "ド#"),
 ]
 
 # Pairs that are two things. A merge deletes a node and cannot be undone, so
@@ -449,6 +451,10 @@ _TWO_THINGS = [
     ("कमल", "कमला"),
     ("มานี", "มานิ"),
     ("কাল", "কালী"),
+    # A symbol glued after a kept mark is part of the name, as in C# and C.
+    ("ド#", "ド"),
+    ("सी#", "सी"),
+    ("ド+", "ド&"),
 ]
 
 # A parent and its subsidiary, separated only by a word that also marks a legal
