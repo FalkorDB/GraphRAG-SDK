@@ -445,7 +445,12 @@ class TestReadTools:
 
         async def triples(store, ids, *, hops, cap):
             return [
-                {"source": "Alice", "type": "WORKS_AT", "target": "Acme", "fact": "Engineer since 2020"}
+                {
+                    "source": "Alice",
+                    "type": "WORKS_AT",
+                    "target": "Acme",
+                    "fact": "Engineer since 2020",
+                }
             ]
 
         monkeypatch.setattr(ops, "enrich_entities", enrich)
@@ -454,6 +459,40 @@ class TestReadTools:
         result = await toolkit.retrieve("Where does Alice work?")
         assert [r.fact for r in result.relations] == ["Engineer since 2020"]
         assert [f.text for f in result.facts] == ["Alice —[WORKS_AT]→ Acme: CEO since 2023"]
+
+    async def test_an_edge_with_table_values_found_both_ways_is_shown_once(
+        self, toolkit, rag, monkeypatch
+    ):
+        # The walk writes values as "evidence; k: v", a vector fact as
+        # "evidence [k: v]"; both are one edge. Other values are another edge.
+        rag.retrieve_result = RetrieverResult(
+            items=[],
+            metadata={
+                "provenance": {
+                    "entities": [{"id": "a", "name": "Alice"}],
+                    "facts": [
+                        "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2020; employees__salary: 120]",
+                        "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2023]",
+                    ],
+                }
+            },
+        )
+
+        async def enrich(store, ids):
+            return {}
+
+        async def triples(store, ids, *, hops, cap):
+            fact = "Engineer; employees__since: 2020; employees__salary: 120"
+            return [{"source": "Alice", "type": "WORKS_AT", "target": "Acme", "fact": fact}]
+
+        monkeypatch.setattr(ops, "enrich_entities", enrich)
+        monkeypatch.setattr(ops, "expand_triples", triples)
+        monkeypatch.setattr(ops, "chunk_documents", lambda *a, **k: _const({}))
+        result = await toolkit.retrieve("Where does Alice work?")
+        assert len(result.relations) == 1
+        assert [f.text for f in result.facts] == [
+            "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2023]"
+        ]
 
     async def test_retrieve_nothing_found_hint(self, toolkit, monkeypatch):
         async def none(*a, **k):

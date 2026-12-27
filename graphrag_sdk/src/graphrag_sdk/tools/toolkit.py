@@ -284,6 +284,8 @@ def _label_error(label: str, *, entity: bool) -> ToolError | None:
 
 
 _FACT_RE = re.compile(r"^(.+?) —\[([^\]]+)\]→ (.+?)(?:: (.*))?$", re.S)
+# A fact line's trailing edge values, ``evidence [table__col: value; ...]``.
+_FACT_VALUES_RE = re.compile(r"^(.*?)\s*\[([^\[\]:]*__[^\[\]:]*: [^\[\]]*)\]$", re.S)
 
 
 def _short_fact(raw: str) -> tuple[str, tuple[str, str, str, str] | None]:
@@ -301,7 +303,12 @@ def _short_fact(raw: str) -> tuple[str, tuple[str, str, str, str] | None]:
     src, rel_type, tgt, rest = m.group(1), m.group(2), m.group(3), m.group(4) or ""
     body = ops.fact_body(rest, rel_type)
     text = f"{src} —[{rel_type}]→ {tgt}" + (f": {body}" if body else "")
-    return text, (src.lower(), rel_type, tgt.lower(), body.strip())
+    # The walk writes an edge's values as ``evidence; k: v``, so the key
+    # does too: the same edge found both ways is then shown once.
+    said = body.strip()
+    if values := _FACT_VALUES_RE.match(said):
+        said = "; ".join(p for p in (values.group(1).strip(), values.group(2)) if p)
+    return text, (src.lower(), rel_type, tgt.lower(), said)
 
 
 _PATTERN_HINT_RELATIONS = 6
