@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import threading
 import time
 
 import pytest
@@ -142,3 +145,91 @@ class TestTracer:
         assert root.name == "L1"
         assert root.children[0].name == "L2"
         assert root.children[0].children[0].name == "L3"
+
+
+class TestConcurrentTracing:
+    """A span's parent is the span of its own thread or task (#472 item 11)."""
+
+    def test_threads_do_not_share_the_active_span(self):
+        t = Tracer()
+        a_open, b_open, child_done = threading.Event(), threading.Event(), threading.Event()
+        errors: list[BaseException] = []
+
+        def open_a() -> None:
+            try:
+                with t.span("a"):
+                    a_open.set()
+                    assert b_open.wait(timeout=5)
+                    with t.span("a.child"):
+                        pass
+                    child_done.set()
+            except BaseException as exc:  # surfaced by the assertion below
+                errors.append(exc)
+
+        def open_b() -> None:
+            try:
+                with t.span("b"):
+                    b_open.set()
+                    assert child_done.wait(timeout=5)
+            except BaseException as exc:  # surfaced by the assertion below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_a), threading.Thread(target=open_b)]
+        for thread in threads:
+            thread.start()
+        assert a_open.wait(timeout=5)
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+        assert not errors
+        roots = {span.name: span for span in t.completed_spans}
+        assert set(roots) == {"a", "b"}
+        assert [child.name for child in roots["a"].children] == ["a.child"]
+        assert roots["b"].children == []
+
+    async def test_tasks_do_not_share_the_active_span(self):
+        t = Tracer()
+        b_open = asyncio.Event()
+
+        async def open_a() -> None:
+            with t.span("a"):
+                await b_open.wait()
+                with t.span("a.child"):
+                    pass
+
+        async def open_b() -> None:
+            with t.span("b"):
+                b_open.set()
+                await asyncio.sleep(0.01)
+
+        await asyncio.gather(open_a(), open_b())
+
+        roots = {span.name: span for span in t.completed_spans}
+        assert set(roots) == {"a", "b"}
+        assert [child.name for child in roots["a"].children] == ["a.child"]
+        assert roots["b"].children == []
+
+    async def test_span_closed_in_another_task_is_recorded(self):
+        t = Tracer()
+        cm = t.span("handoff")
+
+        async def open_span() -> None:
+            cm.__enter__()
+
+        async def close_span() -> None:
+            cm.__exit__(None, None, None)
+
+        await asyncio.create_task(open_span())
+        await asyncio.create_task(close_span())
+
+        with t.span("after"):
+            pass
+
+        assert [span.name for span in t.completed_spans] == ["handoff", "after"]
+
+    def test_reset_does_not_grow_the_context(self):
+        before = len(contextvars.copy_context())
+        for _ in range(100):
+            Tracer().reset()
+        assert len(contextvars.copy_context()) <= before + 1

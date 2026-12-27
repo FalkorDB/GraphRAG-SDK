@@ -475,6 +475,114 @@ class TestReadTools:
         assert toolkit.ledger.get(result.chunks[0].n).source == "/docs/a.txt"
         assert "[a.txt]" in result.to_llm_text()  # the path's last part
 
+    async def test_a_fact_with_its_own_evidence_survives_a_matching_relation(
+        self, toolkit, rag, monkeypatch
+    ):
+        # #458: the walked relation and the vector fact share a triple but say
+        # different things, so both stay available as evidence.
+        rag.retrieve_result = RetrieverResult(
+            items=[],
+            metadata={
+                "provenance": {
+                    "entities": [{"id": "a", "name": "Alice"}],
+                    "facts": [
+                        "Alice —[WORKS_AT]→ Acme: (Alice, WORKS_AT, Acme): CEO since 2023",
+                        "Alice —[WORKS_AT]→ Acme: (Alice, WORKS_AT, Acme): CEO since 2023",
+                    ],
+                }
+            },
+        )
+
+        async def enrich(store, ids):
+            return {}
+
+        async def triples(store, ids, *, hops, cap):
+            return [
+                {
+                    "source": "Alice",
+                    "type": "WORKS_AT",
+                    "target": "Acme",
+                    "fact": "Engineer since 2020",
+                }
+            ]
+
+        monkeypatch.setattr(ops, "enrich_entities", enrich)
+        monkeypatch.setattr(ops, "expand_triples", triples)
+        monkeypatch.setattr(ops, "chunk_documents", lambda *a, **k: _const({}))
+        result = await toolkit.retrieve("Where does Alice work?")
+        assert [r.fact for r in result.relations] == ["Engineer since 2020"]
+        assert [f.text for f in result.facts] == ["Alice —[WORKS_AT]→ Acme: CEO since 2023"]
+
+    async def test_an_edge_with_table_values_found_both_ways_is_shown_once(
+        self, toolkit, rag, monkeypatch
+    ):
+        # The walk writes values as "evidence; k: v", a vector fact as
+        # "evidence [k: v]"; both are one edge. Other values are another edge.
+        rag.retrieve_result = RetrieverResult(
+            items=[],
+            metadata={
+                "provenance": {
+                    "entities": [{"id": "a", "name": "Alice"}],
+                    "facts": [
+                        "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2020; employees__salary: 120]",
+                        "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2023]",
+                    ],
+                }
+            },
+        )
+
+        async def enrich(store, ids):
+            return {}
+
+        async def triples(store, ids, *, hops, cap):
+            fact = "Engineer; employees__since: 2020; employees__salary: 120"
+            return [{"source": "Alice", "type": "WORKS_AT", "target": "Acme", "fact": fact}]
+
+        monkeypatch.setattr(ops, "enrich_entities", enrich)
+        monkeypatch.setattr(ops, "expand_triples", triples)
+        monkeypatch.setattr(ops, "chunk_documents", lambda *a, **k: _const({}))
+        result = await toolkit.retrieve("Where does Alice work?")
+        assert len(result.relations) == 1
+        assert [f.text for f in result.facts] == [
+            "Alice —[WORKS_AT]→ Acme: Engineer [employees__since: 2023]"
+        ]
+
+    async def test_an_unparsable_fact_line_is_shown_once(self, toolkit, rag, monkeypatch):
+        # A type holding "]" leaves the line without a key; identical lines
+        # still collapse, a different one stays.
+        rag.retrieve_result = RetrieverResult(
+            items=[],
+            metadata={
+                "provenance": {
+                    "entities": [{"id": "a", "name": "Alice"}],
+                    "facts": [
+                        "Alice —[WORKS]AT]→ Acme: Engineer",
+                        "Alice —[WORKS]AT]→ Acme: Engineer",
+                        "Alice —[WORKS]AT]→ Acme: CEO",
+                    ],
+                }
+            },
+        )
+        monkeypatch.setattr(ops, "enrich_entities", lambda *a, **k: _const({}))
+        monkeypatch.setattr(ops, "expand_triples", lambda *a, **k: _const([]))
+        monkeypatch.setattr(ops, "chunk_documents", lambda *a, **k: _const({}))
+        result = await toolkit.retrieve("Where does Alice work?")
+        assert [f.text for f in result.facts] == [
+            "Alice —[WORKS]AT]→ Acme: Engineer",
+            "Alice —[WORKS]AT]→ Acme: CEO",
+        ]
+
+    def test_a_long_fact_key_takes_linear_time(self):
+        import time
+
+        from graphrag_sdk.tools.toolkit import _short_fact
+
+        raw = "Alice —[WORKS_AT]→ Acme: Engineer" + " " * 100_000 + "since 2020"
+        started = time.perf_counter()
+        _, key = _short_fact(raw)
+        assert time.perf_counter() - started < 0.5
+        assert key is not None and key[3].endswith("since 2020")
+
     async def test_retrieve_nothing_found_hint(self, toolkit, monkeypatch):
         async def none(*a, **k):
             return {}

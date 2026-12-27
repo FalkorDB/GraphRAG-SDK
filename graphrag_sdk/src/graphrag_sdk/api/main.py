@@ -58,6 +58,7 @@ from graphrag_sdk.core.models import (
     Ontology,
     RagResult,
     RetrieverResult,
+    TextChunks,
     UpdateResult,
     ensure_no_pending_marker,
     reject_reserved_labels,
@@ -273,6 +274,30 @@ def _strip_and_load_json(text: str) -> Any:
     a parser-corrupted chunk would be permanently skipped on every rerun.
     """
     return json.loads(_strip_markdown_fences(text))
+
+
+def _backfill_field(payload: Any, key: str, expected: type) -> Any:
+    """Return ``payload[key]`` for a backfill response.
+
+    ``payload.get(key, [])`` only covers a missing key: a model that answers
+    ``{"entities": null}`` hands ``None`` to the merge, which then fails with
+    a bare ``TypeError``. A missing key, or a response that is not a JSON
+    object, still reads as the empty default. A key that is present but not
+    of ``expected`` type (null, a number, a string) raises ``ValueError`` so
+    the :py:class:`BackfillExecutor` lands the chunk in ``failed_chunks`` and
+    leaves it unmarked for a retry, instead of failing later inside the merge.
+    """
+    if not isinstance(payload, dict):
+        return expected()
+    if key not in payload:
+        return expected()
+    value = payload[key]
+    if not isinstance(value, expected):
+        raise ValueError(
+            f"backfill response field {key!r} is {type(value).__name__}, "
+            f"expected {expected.__name__}"
+        )
+    return value
 
 
 _QUESTION_REWRITE_PROMPT = (
@@ -1754,7 +1779,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> dict[str, Any]:
             payload = _strip_and_load_json(text)
-            return payload.get("results", {}) if isinstance(payload, dict) else {}
+            return _backfill_field(payload, "results", dict)
 
         async def _merge(parsed: dict[str, Any], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = dropped = 0
@@ -1901,7 +1926,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("entities", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "entities", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -2094,7 +2119,7 @@ class GraphRAG:
 
         def _parse(text: str, _ctx: ChunkContext) -> list[dict[str, Any]]:
             payload = _strip_and_load_json(text)
-            return payload.get("links", []) if isinstance(payload, dict) else []
+            return _backfill_field(payload, "links", list)
 
         async def _merge(parsed: list[dict[str, Any]], ctx: ChunkContext) -> BackfillMergeStats:
             filled = skipped = 0
@@ -4602,6 +4627,14 @@ class GraphRAG:
         the document is promoted without one, so the next ``ingest()`` or
         ``update()`` re-runs and repairs it instead of skipping.
 
+        If extraction itself came back incomplete (a chunk's entity or
+        relationship step failed, or a model response had a malformed
+        ``entities`` / ``relationships`` field), ``update()`` raises
+        ``ExtractionError`` before anything but the pending Document and Chunk
+        nodes is written: the pending copy is dropped and the live document
+        keeps its chunks and relationship facts, so the same text can be
+        updated again.
+
         State-machine cutover (crash-safe). Columns:
         ``pend`` = pending Document exists;
         ``r2c`` = ``ready_to_commit`` marker on the pending;
@@ -4674,7 +4707,10 @@ class GraphRAG:
                 chunk whose mention edges an earlier SDK version wrote:
                 those never recorded what the chunk said, so it is
                 extracted again, as is text that more than one stored
-                chunk of this document holds. Cache effectiveness is
+                chunk of this document holds. When the stored document
+                has no content hash (its last ingest or update was
+                incomplete, or it predates SDK 1.1), nothing is reused
+                and every chunk is extracted again. Cache effectiveness is
                 reported in ``UpdateResult.metadata["cache_stats"]``
                 (``cached_chunks`` / ``extracted_chunks``). A document
                 whose last write was incomplete (no ``content_hash``:
@@ -5047,22 +5083,14 @@ class GraphRAG:
 
         active_extractor = extractor or self._default_extractor()
         cache_wrapper: CachedChunkExtraction | None = None
-        # No content_hash: the last ingest or update of this document left
-        # incomplete writes (a chunk whose extraction or relations failed, a
-        # dropped edge) and promised a full re-run. The cache rebuilds
-        # unchanged chunks from what is stored, so it would carry the gap
-        # forward and this update would record the hash over it.
-        cache_bypassed = cache_unchanged_chunks and not existing.content_hash
-        if cache_bypassed:
-            ctx.log(
-                f"update: '{resolved_id}' has no content_hash (its last write was "
-                "incomplete); extracting every chunk instead of using the cache"
-            )
-        elif cache_unchanged_chunks:
+        if cache_unchanged_chunks:
             cache_wrapper = CachedChunkExtraction(
                 inner=active_extractor,
                 graph_store=self._graph_store,
                 document_id=resolved_id,
+                # No stored hash means the last run of this document was
+                # incomplete; re-extract every chunk instead of reusing it.
+                reuse_stored_chunks=bool(existing.content_hash),
             )
             active_extractor = cache_wrapper
 
@@ -5086,8 +5114,21 @@ class GraphRAG:
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
+            if not pipeline_result.chunks_indexed and not loaded_text.lstrip("\ufeff").strip():
+                # Empty text (an empty file) chunks to nothing and writes no
+                # Document, so write the pending one: the cutover then
+                # replaces the old content with an empty document. Non-empty
+                # text with no chunks (a chunker that dropped every passage)
+                # still fails the commit and keeps the old content.
+                await pipeline._build_lexical_graph(
+                    pipeline_result.document_info, TextChunks(), ctx
+                )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
+            # An incomplete extraction lands here too: the pipeline raises it
+            # right after extraction, before any entity or relationship is
+            # written, so dropping the pending Document and Chunk nodes leaves
+            # the graph as it was and the live document intact.
             # cleanup_pending_documents only removes pendings WITHOUT the
             # commit marker, so this is safe even under racing retries.
             try:
@@ -5101,11 +5142,6 @@ class GraphRAG:
             result_metadata["cache_stats"] = {
                 "cached_chunks": cache_wrapper.cached_chunk_count,
                 "extracted_chunks": cache_wrapper.extracted_chunk_count,
-            }
-        elif cache_bypassed:
-            result_metadata["cache_stats"] = {
-                "cached_chunks": 0,
-                "extracted_chunks": pipeline_result.chunks_indexed,
             }
         given = {"chunker": chunker, "extractor": extractor, "resolver": resolver}
         defaulted = [name for name, value in given.items() if value is None]

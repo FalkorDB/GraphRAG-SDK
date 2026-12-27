@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import BaseModel
 
-from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
+from graphrag_sdk.core.exceptions import EmbeddingError, EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import LLMResponse
 from graphrag_sdk.core.providers import (
     Embedder,
@@ -389,6 +389,28 @@ class TestAbatchInvoke:
         assert all(r.ok for r in results)
         assert peak_concurrent <= 2
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [0, -1])
+    async def test_rejects_non_positive_max_concurrency(self, bad):
+        calls = 0
+
+        class CountingLLM(LLMInterface):
+            def __init__(self) -> None:
+                super().__init__(model_name="counting", max_concurrency=3)
+
+            def invoke(self, prompt: str, **kwargs: Any) -> LLMResponse:
+                return LLMResponse(content="ok")
+
+            async def ainvoke(self, prompt, *, max_retries=3, **kwargs):
+                nonlocal calls
+                calls += 1
+                return LLMResponse(content="ok")
+
+        llm = CountingLLM()
+        with pytest.raises(ValueError, match="max_concurrency"):
+            await llm.abatch_invoke(["a", "b", "c"], max_concurrency=bad)
+        assert calls == 0
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Helpers for built-in provider tests
@@ -671,6 +693,10 @@ _MAX_TOKENS_REJECTED = (
     "litellm.BadRequestError: OpenAIException - Unsupported parameter: 'max_tokens' "
     "is not supported with this model. Use 'max_completion_tokens' instead."
 )
+_TEMPERATURE_DEPRECATED = (
+    'litellm.BadRequestError: AnthropicException - {"type":"error","error":'
+    '{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}'
+)
 
 
 class TestRejectedParams:
@@ -682,6 +708,29 @@ class TestRejectedParams:
         assert rejected_params(_Rejected(_MAX_TOKENS_REJECTED)) == {"max_tokens"}
         assert rejected_params(
             _Rejected("O-series models don't support temperature=0.0. Only temperature=1")
+        ) == {"temperature"}
+
+    def test_reads_a_deprecated_temperature(self):
+        """Newer Claude models word the rejection as a deprecation."""
+        from graphrag_sdk.core.providers._sampling import rejected_params
+
+        assert rejected_params(_Rejected(_TEMPERATURE_DEPRECATED)) == {"temperature"}
+
+    def test_a_deprecation_of_something_else_names_nothing(self):
+        """Only "is deprecated" right after ``temperature`` counts: a deprecated
+        model, or another parameter beside a deprecated temperature, does not."""
+        from graphrag_sdk.core.providers._sampling import rejected_params
+
+        assert (
+            rejected_params(
+                _Rejected(
+                    "The model `claude-3-sonnet` is deprecated; temperature and max_tokens are fine"
+                )
+            )
+            == set()
+        )
+        assert rejected_params(
+            _Rejected("`temperature` is deprecated for this model; max_tokens must be <= 32000")
         ) == {"temperature"}
 
     def test_other_failures_name_nothing(self):
@@ -749,6 +798,15 @@ class TestSamplingParams:
         assert "temperature" not in router._build_create_kwargs(msgs, extra={})
         kw = router._build_create_kwargs(msgs, extra={"reasoning_effort": "none"})
         assert kw["temperature"] == 0.0
+
+    def test_a_callers_max_completion_tokens_is_not_sent_beside_the_default(self):
+        """A per-call cap in the newer spelling must not arrive with the
+        instance's default in the older one: two caps leave the provider to
+        pick one, and the caller's is the one that should count."""
+        chat = LiteLLM(model="openai/gpt-4o", max_tokens=100)
+        kw = chat._completion_kwargs("hi", max_completion_tokens=50)
+        assert kw["max_completion_tokens"] == 50
+        assert "max_tokens" not in kw
 
     def test_a_callers_max_tokens_none_means_no_cap(self):
         """An explicit ``max_tokens=None`` overrides the instance cap rather
@@ -828,6 +886,38 @@ class TestLiteLLMLearnsRejectedParams:
         assert "temperature" not in last
         assert "max_tokens" not in last
         assert last["max_completion_tokens"] == 300
+
+    def test_invoke_drops_a_deprecated_temperature(self):
+        mock_litellm = MagicMock()
+        mock_litellm.completion.side_effect = [
+            _Rejected(_TEMPERATURE_DEPRECATED),
+            _mock_litellm_completion_response("ok"),
+        ]
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            llm = LiteLLM(model="anthropic/claude-opus-4-9")
+            assert llm.invoke("hi").content == "ok"
+
+        sent = [c.kwargs for c in mock_litellm.completion.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
+
+    @pytest.mark.asyncio
+    async def test_ainvoke_drops_a_deprecated_temperature(self):
+        mock_litellm = MagicMock()
+        mock_litellm.acompletion = AsyncMock(
+            side_effect=[
+                _Rejected(_TEMPERATURE_DEPRECATED),
+                _mock_litellm_completion_response("ok"),
+            ]
+        )
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            llm = LiteLLM(model="anthropic/claude-opus-4-9")
+            result = await llm.ainvoke("hi", max_retries=1)
+
+        assert result.content == "ok"
+        sent = [c.kwargs for c in mock_litellm.acompletion.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
 
     @pytest.mark.asyncio
     async def test_ainvoke_messages_learns_too(self):
@@ -925,6 +1015,38 @@ class TestOpenRouterLearnsRejectedParams:
         assert sent[0]["temperature"] == 0.0
         assert "temperature" not in sent[1]
 
+    def test_invoke_drops_a_deprecated_temperature(self):
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [
+            _Rejected(_TEMPERATURE_DEPRECATED),
+            _mock_openai_completion_response("ok"),
+        ]
+        mock_openai.OpenAI.return_value = mock_client
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            llm = OpenRouterLLM(model="anthropic/claude-opus-4.7", api_key="test")
+            assert llm.invoke("hi").content == "ok"
+
+        sent = [c.kwargs for c in mock_client.chat.completions.create.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
+
+    def test_invoke_raises_a_deprecated_model_without_sending_again(self):
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        error = _Rejected(
+            "The model `claude-3-sonnet` is deprecated; temperature is still supported"
+        )
+        mock_client.chat.completions.create.side_effect = [error]
+        mock_openai.OpenAI.return_value = mock_client
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            llm = OpenRouterLLM(model="anthropic/claude-3-sonnet", api_key="test")
+            with pytest.raises(_Rejected) as caught:
+                llm.invoke("hi")
+
+        assert caught.value is error
+        assert mock_client.chat.completions.create.call_count == 1
+
     @pytest.mark.asyncio
     async def test_ainvoke_renames_a_rejected_max_tokens(self):
         mock_openai = MagicMock()
@@ -987,6 +1109,26 @@ class TestLiteLLMEmbedder:
         assert result == vec
         mock_litellm.embedding.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_query_without_a_vector_raises_embedding_error(self):
+        """An empty single-text response is EmbeddingError; a null index is still used."""
+        empty = _mock_litellm_embedding_response([])
+        null_index = _mock_litellm_embedding_response([[0.4, 0.5]])
+        null_index.data[0]["index"] = None
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.return_value = empty
+        mock_litellm.aembedding = AsyncMock(return_value=empty)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                embedder.embed_query("hello")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                await embedder.aembed_query("hello")
+            mock_litellm.embedding.return_value = null_index
+            mock_litellm.aembedding = AsyncMock(return_value=null_index)
+            assert embedder.embed_query("hello") == [0.4, 0.5]
+            assert await embedder.aembed_query("hello") == [0.4, 0.5]
+
     def test_embed_documents_batching(self):
         mock_litellm = MagicMock()
         batch1_vecs = [[0.1, 0.2], [0.3, 0.4]]
@@ -1001,6 +1143,132 @@ class TestLiteLLMEmbedder:
 
         assert len(result) == 3
         assert result == batch1_vecs + batch2_vecs
+        assert mock_litellm.embedding.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_partial_batch_is_not_shifted_onto_other_texts(self):
+        """Only index 1 comes back for two texts: it must stay with the second."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_litellm_embedding_response([vectors[t] for t in texts])
+            if len(texts) > 1:
+                reply.data = reply.data[1:]
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_indices_in_full_length_batch_are_retried(self):
+        """Index 0 twice for two texts: the length matches, the pairing does not."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_litellm_embedding_response([vectors[t] for t in texts])
+            if len(texts) > 1:
+                reply.data = [reply.data[0], reply.data[0]]
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+
+    @pytest.mark.asyncio
+    async def test_text_with_no_vector_on_its_own_is_left_empty(self):
+        """The second text gets no vector even alone: it keeps an empty slot."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_litellm_embedding_response([vectors[t] for t in texts])
+            reply.data = [d for d, t in zip(reply.data, texts) if t != "second"]
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], []]
+
+    @pytest.mark.asyncio
+    async def test_mixed_cache_hit_is_retried_without_reading_the_cache(self):
+        """Cached and fresh vectors numbered separately give repeated indices."""
+
+        def response(**kwargs):
+            reply = _mock_litellm_embedding_response([[0.1], [0.2]])
+            if not kwargs.get("cache", {}).get("no-cache"):
+                reply.data[1]["index"] = 0
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+        assert mock_litellm.embedding.call_count == 2
+        assert mock_litellm.aembedding.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_null_vector_is_not_stored(self):
+        """A null vector fails the batch; the text alone keeps an empty slot."""
+        vectors = {"first": [0.1], "second": None}
+
+        def response(**kwargs):
+            return _mock_litellm_embedding_response([vectors[t] for t in kwargs["input"]])
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], []]
+
+    @pytest.mark.asyncio
+    async def test_null_index_from_cache_is_retried_without_reading_the_cache(self):
+        """A null index is rejected like other bad indices, so the cache is bypassed."""
+
+        def response(**kwargs):
+            reply = _mock_litellm_embedding_response([[0.1], [0.2]][: len(kwargs["input"])])
+            if not kwargs.get("cache", {}).get("no-cache"):
+                reply.data[0]["index"] = None
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
         assert mock_litellm.embedding.call_count == 2
 
     def test_embed_documents_empty(self):
@@ -1163,6 +1431,89 @@ class TestOpenRouterLLM:
 
 
 class TestOpenRouterEmbedder:
+    @pytest.mark.asyncio
+    async def test_partial_batch_is_not_shifted_onto_other_texts(self):
+        """Only index 1 comes back for two texts: it must stay with the second."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_openai_embedding_response([vectors[t] for t in texts])
+            if len(texts) > 1:
+                reply.data = reply.data[1:]
+            return reply
+
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value.embeddings.create.side_effect = response
+        mock_openai.AsyncOpenAI.return_value.embeddings.create = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-3-small", api_key="k")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_indices_in_full_length_batch_are_retried(self):
+        """Index 0 twice for two texts: the length matches, the pairing does not."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_openai_embedding_response([vectors[t] for t in texts])
+            if len(texts) > 1:
+                reply.data = [reply.data[0], reply.data[0]]
+            return reply
+
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value.embeddings.create.side_effect = response
+        mock_openai.AsyncOpenAI.return_value.embeddings.create = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-3-small", api_key="k")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+
+    @pytest.mark.asyncio
+    async def test_text_with_no_vector_on_its_own_is_left_empty(self):
+        """The second text gets no vector even alone: it keeps an empty slot."""
+        vectors = {"first": [0.1], "second": [0.2]}
+
+        def response(**kwargs):
+            texts = kwargs["input"]
+            reply = _mock_openai_embedding_response([vectors[t] for t in texts])
+            reply.data = [d for d, t in zip(reply.data, texts) if t != "second"]
+            return reply
+
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value.embeddings.create.side_effect = response
+        mock_openai.AsyncOpenAI.return_value.embeddings.create = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-3-small", api_key="k")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], []]
+
+    @pytest.mark.asyncio
+    async def test_null_vector_is_not_stored(self):
+        """A null vector fails the batch; the text alone keeps an empty slot."""
+        vectors = {"first": [0.1], "second": None}
+
+        def response(**kwargs):
+            return _mock_openai_embedding_response([vectors[t] for t in kwargs["input"]])
+
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value.embeddings.create.side_effect = response
+        mock_openai.AsyncOpenAI.return_value.embeddings.create = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-3-small", api_key="k")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], []]
+
     @pytest.mark.parametrize("bad", [0, -1])
     def test_rejects_non_positive_batch_size(self, bad):
         with pytest.raises(ValueError, match="batch_size"):
@@ -1179,6 +1530,30 @@ class TestOpenRouterEmbedder:
             result = embedder.embed_query("hello")
 
         assert result == vec
+
+    @pytest.mark.asyncio
+    async def test_query_without_a_vector_raises_embedding_error(self):
+        """An empty single-text response is EmbeddingError; a null index is still used."""
+        empty = _mock_openai_embedding_response([])
+        null_index = _mock_openai_embedding_response([[0.4, 0.5]])
+        null_index.data[0].index = None
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_async = MagicMock()
+        mock_client.embeddings.create.return_value = empty
+        mock_async.embeddings.create = AsyncMock(return_value=empty)
+        mock_openai.OpenAI.return_value = mock_client
+        mock_openai.AsyncOpenAI.return_value = mock_async
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-ada-002", api_key="k")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                embedder.embed_query("hello")
+            with pytest.raises(EmbeddingError, match="one vector per input"):
+                await embedder.aembed_query("hello")
+            mock_client.embeddings.create.return_value = null_index
+            mock_async.embeddings.create = AsyncMock(return_value=null_index)
+            assert embedder.embed_query("hello") == [0.4, 0.5]
+            assert await embedder.aembed_query("hello") == [0.4, 0.5]
 
     def test_embed_documents_batching(self):
         mock_openai = MagicMock()
@@ -1238,3 +1613,28 @@ class TestOpenRouterEmbedder:
             embedder = OpenRouterEmbedder(model="text-embedding-ada-002", api_key="k")
             with pytest.raises(ImportError, match="pip install graphrag-sdk\\[openrouter\\]"):
                 embedder.embed_query("test")
+
+
+class TestVectorsInInputOrder:
+    @pytest.mark.parametrize(
+        "indexed",
+        [[(None, [0.1]), (1, [0.2])], [(0, [0.1]), (1, None)]],
+        ids=["null-index", "null-vector"],
+    )
+    def test_null_index_or_vector_is_a_transient_embedding_error(self, indexed):
+        from graphrag_sdk.core.providers._retry import (
+            is_transient_embedding_error,
+            vectors_in_input_order,
+        )
+
+        with pytest.raises(EmbeddingError) as excinfo:
+            vectors_in_input_order(indexed, 2)
+        assert is_transient_embedding_error(excinfo.value)
+
+    def test_response_error_is_transient_even_with_an_auth_code_in_the_message(self):
+        from graphrag_sdk.core.providers._retry import (
+            EmbeddingResponseError,
+            is_transient_embedding_error,
+        )
+
+        assert is_transient_embedding_error(EmbeddingResponseError("expected 401, got 400"))

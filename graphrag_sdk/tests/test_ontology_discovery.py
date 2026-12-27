@@ -1515,25 +1515,34 @@ def _mock_urlopen_fixture(*args, **kwargs):
     return io.BytesIO(_SCHEMA_ORG_FIXTURE)
 
 
+# The two vocabularies DBpedia types an entity with. A bare name in the
+# fixtures below is a ``dbo:`` type.
+_TYPE_PREFIXES = {
+    "dbo": "http://dbpedia.org/ontology/",
+    "schema": "http://schema.org/",
+}
+
+
 # DBpedia SPARQL result fixture for ``link_entity``.
 # Real Spotlight/SPARQL responses use this exact JSON shape.
-def _dbpedia_sparql_fixture(types: list[str]) -> bytes:
-    """Synthesise a SPARQL-results JSON payload for the given dbo: types."""
+def _dbpedia_sparql_fixture(types: list[str], query: str) -> bytes:
+    """Synthesise a SPARQL-results JSON payload for the given types.
+
+    Like the endpoint, it leaves out the vocabularies ``query`` filters out.
+    """
+    uris = []
+    for t in types:
+        vocabulary, _, local = t.rpartition(":")
+        prefix = _TYPE_PREFIXES[vocabulary or "dbo"]
+        if f'"{prefix}"' in query:
+            uris.append(f"{prefix}{local}")
     return json.dumps(
         {
             "head": {"link": [], "vars": ["type"]},
             "results": {
                 "distinct": False,
                 "ordered": True,
-                "bindings": [
-                    {
-                        "type": {
-                            "type": "uri",
-                            "value": f"http://dbpedia.org/ontology/{t}",
-                        }
-                    }
-                    for t in types
-                ],
+                "bindings": [{"type": {"type": "uri", "value": uri}} for uri in uris],
             },
         }
     ).encode("utf-8")
@@ -1569,7 +1578,7 @@ def _make_mock_urlopen(*, sparql_types_for: dict[str, list[str]] | None = None):
                     name = candidate
                     break
             types = sparql_types_for.get(name or "", []) if name else []
-            return io.BytesIO(_dbpedia_sparql_fixture(types))
+            return io.BytesIO(_dbpedia_sparql_fixture(types, decoded))
         raise ValueError(f"unexpected URL in mock urlopen: {url}")
 
     return _mock
@@ -1595,7 +1604,8 @@ class TestDBpediaCatalog:
         mock = _make_mock_urlopen(
             sparql_types_for={
                 "Albert Einstein": ["Person", "Scientist"],
-                "Acme": ["Organization"],
+                "Apple Inc.": ["schema:Organization", "Company", "Agent", "Organisation"],
+                "Lake Superior": ["schema:Place", "Place", "Lake"],
             }
         )
         cache_path = tmp_path / "schema_org.json"
@@ -1606,6 +1616,14 @@ class TestDBpediaCatalog:
         """SPARQL response is parsed into local-name types."""
         types = catalog.link_entity("Albert Einstein")
         assert types == ["Person", "Scientist"]
+
+    def test_link_entity_returns_the_schema_org_name_of_a_type(self, catalog) -> None:
+        """DBpedia spells it ``Organisation``, which Schema.org does not have."""
+        types = catalog.link_entity("Apple Inc.")
+        assert [t for t in types if catalog.lookup(t)] == ["Organization"]
+
+    def test_link_entity_lists_a_name_both_vocabularies_use_once(self, catalog) -> None:
+        assert catalog.link_entity("Lake Superior") == ["Place", "Lake"]
 
     def test_link_entity_empty_string_short_circuits(self, catalog) -> None:
         assert catalog.link_entity("") == []
@@ -1685,6 +1703,43 @@ class TestDBpediaCatalog:
             again = cat.link_entity("Einstein")
             again.clear()
             assert cat.link_entity("Einstein") == ["Person"]
+
+    def test_link_entity_asks_again_after_a_failed_lookup(self, tmp_path) -> None:
+        """A failed request says nothing about the name, so it is not cached as a miss."""
+        from unittest.mock import MagicMock, patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        answer = _make_mock_urlopen(sparql_types_for={"Einstein": ["Person"]})
+        responses = iter([TimeoutError("timed out"), answer])
+
+        def flaky(*args, **kwargs):
+            response = next(responses)
+            if isinstance(response, Exception):
+                raise response
+            return response(*args, **kwargs)
+
+        spy = MagicMock(side_effect=flaky)
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=spy):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            assert cat.link_entity("Einstein") == []
+            assert cat.link_entity("Einstein") == ["Person"]
+            # The answer is cached as usual.
+            assert cat.link_entity("Einstein") == ["Person"]
+        assert spy.call_count == 2
+
+    def test_link_entity_caches_a_name_dbpedia_does_not_know(self, tmp_path) -> None:
+        """An empty answer is an answer: it is cached like any other."""
+        from unittest.mock import MagicMock, patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        spy = MagicMock(side_effect=_make_mock_urlopen())
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=spy):
+            cat = DBpediaCatalog(cache_path=tmp_path / "so.json")
+            assert cat.link_entity("Someone Not In KB") == []
+            assert cat.link_entity("Someone Not In KB") == []
+        assert spy.call_count == 1
 
     def test_lookup_returns_schema_org_provenance(self, catalog) -> None:
         """Person comes from Schema.org's JSON-LD vocabulary."""
@@ -1856,6 +1911,66 @@ class TestDiscoverGrounded:
         assert "BORN_IN" not in rel_labels
 
     @pytest.mark.asyncio
+    async def test_catalog_lookups_respect_concurrency(self, tmp_path: Path) -> None:
+        """concurrency=1 must cap in-flight catalog lookups, not just the trim (#472 item 9)."""
+        import asyncio
+        import threading
+
+        from graphrag_sdk.discovery.catalog import Catalog
+        from graphrag_sdk.discovery.pipeline import discover_grounded
+
+        lock = threading.Lock()
+        release = threading.Event()
+        in_flight = 0
+        peak = 0
+
+        class _BlockingCatalog(Catalog):
+            def link_entity(self, name: str):
+                return {"Alice": ["Person"], "Acme": ["Organization"]}.get(name, [])
+
+            def lookup(self, type_name: str):
+                nonlocal in_flight, peak
+                with lock:
+                    in_flight += 1
+                    peak = max(peak, in_flight)
+                    (second_started if first_started.is_set() else first_started).set()
+                release.wait(timeout=10)
+                with lock:
+                    in_flight -= 1
+                return Entity(label=type_name, properties=[])
+
+            def relations_among(self, names):
+                return []
+
+        first_started = threading.Event()
+        second_started = threading.Event()
+        src = tmp_path / "doc.txt"
+        src.write_text("Alice works at Acme")
+        task = asyncio.create_task(
+            discover_grounded(
+                str(src),
+                catalog=_BlockingCatalog(),
+                entity_extractor=self._FakeExtractor([["Alice", "Acme"]]),
+                sample_chunks_per_doc=1,
+                concurrency=1,
+                chunker=FixedChunker(["Alice works at Acme"]),
+                seed=42,
+            )
+        )
+
+        try:
+            # Wait for the first lookup to start, however slow the runner is.
+            assert await asyncio.to_thread(first_started.wait, 30), "no catalog lookup started"
+            # The first lookup is held; a second one starting while it is held
+            # means the cap is not applied to the lookup.
+            overlapped = await asyncio.to_thread(second_started.wait, 0.5)
+            assert not overlapped, "2 catalog lookups ran at once with concurrency=1"
+        finally:
+            release.set()
+        await asyncio.wait_for(task, timeout=30)
+        assert peak == 1
+
+    @pytest.mark.asyncio
     async def test_a_model_load_error_cancels_the_other_chunks_and_sources(
         self, tiny_catalog
     ) -> None:
@@ -2011,6 +2126,38 @@ class TestDiscoverGrounded:
             seed=42,
         )
         assert {"Person", "Organization"} <= {e.label for e in ontology.entities}
+
+    @pytest.mark.asyncio
+    async def test_from_sources_with_dbpedia_finds_organizations(self, tmp_path: Path) -> None:
+        """An organization DBpedia knows reaches the ontology, with its relations."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        text = "Tim Cook works at Apple Inc."
+        src = tmp_path / "doc.txt"
+        src.write_text(text)
+        mock = _make_mock_urlopen(
+            sparql_types_for={
+                "Tim Cook": ["schema:Person", "Person"],
+                "Apple Inc.": ["schema:Organization", "Company", "Agent", "Organisation"],
+            }
+        )
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=mock):
+            ontology = await Ontology.from_sources(
+                str(src),
+                method="grounded",
+                catalog=DBpediaCatalog(cache_path=tmp_path / "schema_org.json"),
+                entity_extractor=self._FakeExtractor([["Tim Cook", "Apple Inc."]]),
+                sample_chunks_per_doc=1,
+                concurrency=1,
+                chunker=FixedChunker([text]),
+                seed=42,
+            )
+        assert {e.label for e in ontology.entities} == {"Person", "Organization"}
+        assert [(r.label, r.patterns) for r in ontology.relations] == [
+            ("WORKS_FOR", [("Person", "Organization")])
+        ]
 
     @pytest.mark.asyncio
     async def test_from_sources_grounded_requires_catalog(self, tmp_path: Path) -> None:

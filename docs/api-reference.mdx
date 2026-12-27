@@ -147,7 +147,7 @@ Re-sync a previously ingested document or table through a crash-safe cutover. Un
 | `source` / `text` | `str \| None` | `None` | Mutually exclusive, as for `ingest()` |
 | `document_id` | `str \| None` | `None` | The Document to update. Defaults to the id `ingest(source)` derives. Required in text mode |
 | `loader`, `chunker`, `extractor`, `resolver` | strategies | `None` | Per-call overrides, as for `ingest()`. For a table, `chunker` and `extractor` raise `ValueError` (as does `cache_unchanged_chunks=True`), and `resolver` is ignored |
-| `cache_unchanged_chunks` | `bool` | `False` | Rebuild chunks whose text is byte-identical to an existing chunk of this document from the live graph instead of re-extracting them. A document whose last write was incomplete (no `content_hash`) has every chunk extracted. Stats in `metadata["cache_stats"]` (`cached_chunks`, `extracted_chunks`) |
+| `cache_unchanged_chunks` | `bool` | `False` | Rebuild chunks whose text is byte-identical to an existing chunk of this document from the live graph instead of re-extracting them. A document stored without a content hash (an incomplete last run, or written before 1.1) re-extracts every chunk. Stats in `metadata["cache_stats"]` (`cached_chunks`, `extracted_chunks`) |
 | `if_missing` | `"error" \| "ingest"` | `"error"` | `"error"` raises `DocumentNotFoundError` for an unknown id; `"ingest"` ingests it |
 | `force` | `bool` | `False` | Re-extract even when the content hash is unchanged |
 | `record_loader`, `strict_mapping` | | `None`, `False` | Per-call overrides for a table, as for `ingest()` |
@@ -945,7 +945,7 @@ class ChunkingStrategy(ABC):
 - `SentenceTokenCapChunking(max_tokens=384, overlap_sentences=2, encoding_name="cl100k_base", max_overlap_fraction=None)` (`max_overlap_fraction` caps how much of a chunk the next one may repeat) (the `ingest()` default)
 - `FixedSizeChunking(chunk_size=1000, chunk_overlap=100)` (characters)
 - `ContextualChunking(llm, base_chunker=None, max_tokens=384, overlap_sentences=2, encoding_name="cl100k_base", max_document_tokens=16_000)`
-- `StructuralChunking(fallback_chunker=None, max_tokens=384, encoding_name="cl100k_base", overlap_sentences=2)` (`graphrag_sdk.ingestion.chunking_strategies.structural_chunking`)
+- `StructuralChunking(fallback_chunker=None, max_tokens=384, encoding_name="cl100k_base", overlap_sentences=2)` (`graphrag_sdk.ingestion.chunking_strategies.structural_chunking`). With a `fallback_chunker`, structural chunks use the fallback's `max_tokens` and `encoding_name` when it has them, else 384 and `cl100k_base`
 - `CallableChunking(fn, *, strategy_name="custom")`
 
 Pass `SentenceTokenCapChunking(max_tokens=512)` to keep a larger chunk size. Smaller chunks mean more extraction calls; see [Configuration](/configuration#chunking).
