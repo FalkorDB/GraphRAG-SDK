@@ -56,6 +56,11 @@ def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
     elif hi < len(text):
         while hi > end and not text[hi - 1].isspace():
             hi -= 1
+    line_lo, line_hi = _line_at(text, start)
+    if _in_table(text, line_lo, line_hi):
+        # A table row is cut at its line, whatever its pipes and the rows or
+        # separator around it.
+        lo, hi = max(lo, line_lo), min(hi, line_hi)
     return lo, max(hi, end)
 
 
@@ -68,10 +73,15 @@ def _line_at(text: str, pos: int) -> tuple[int, int]:
     return lo, len(text) if hi < 0 else hi
 
 
+# A heading or a list item ends a table, even with a pipe in it.
+_NOT_A_ROW = re.compile(r"^\s*(?:#|[-*+•]\s|\d+[.)]\s)")
+
+
 def _is_table_row(line: str) -> bool:
-    """Whether a line is a Markdown table row. The leading pipe is optional,
-    so ``Name | Role`` heads a table just as ``| Name | Role |`` does."""
-    return "|" in line
+    """Whether a line can be a Markdown table row. The leading pipe is
+    optional, so ``Name | Role`` heads a table just as ``| Name | Role |``
+    does."""
+    return "|" in line and not _NOT_A_ROW.match(line)
 
 
 def _table_header(text: str, pos: int) -> tuple[int, int] | None:
@@ -79,20 +89,35 @@ def _table_header(text: str, pos: int) -> tuple[int, int] | None:
     ``pos`` is on a table row below the header. A row alone ("| AOI | 5 of 24 |
     pass |") does not say what its cells are; its header does."""
     lo, hi = _line_at(text, pos)
-    if not _is_table_row(text[lo:hi]):
+    if not _is_table_row(text[lo:hi]) or _TABLE_SEPARATOR.match(text[lo:hi]):
         return None
-    lines: list[tuple[int, int]] = []
+    # Up the rows to the nearest separator ("|---|---|"); the line right above
+    # it is the header. A line that is not a row (a blank line, a heading, a
+    # list item) ends the table first.
     while lo > 0:
         prev_lo, prev_hi = _line_at(text, lo - 1)
         if not _is_table_row(text[prev_lo:prev_hi]):
-            break
-        lines.append((prev_lo, prev_hi))
+            return None
+        if _TABLE_SEPARATOR.match(text[prev_lo:prev_hi]):
+            if prev_lo == 0:
+                return None
+            head_lo, head_hi = _line_at(text, prev_lo - 1)
+            if _is_table_row(text[head_lo:head_hi]):
+                return head_lo, head_hi
+            return None
         lo = prev_lo
-    # The table's first line is its header when the line under it is the
-    # separator ("|---|---|"); the row itself is not its own header.
-    if len(lines) >= 2 and _TABLE_SEPARATOR.match(text[lines[-2][0] : lines[-2][1]]):
-        return lines[-1]
     return None
+
+
+def _in_table(text: str, line_lo: int, line_hi: int) -> bool:
+    """Whether the line ``text[line_lo:line_hi]`` is a row or the header of a
+    markdown table."""
+    if _table_header(text, line_lo) is not None:
+        return True
+    if not _is_table_row(text[line_lo:line_hi]) or line_hi >= len(text):
+        return False
+    next_lo, next_hi = _line_at(text, line_hi + 1)
+    return bool(_TABLE_SEPARATOR.match(text[next_lo:next_hi]))
 
 
 def _with_table_headers(text: str, windows: list[tuple[int, int]]) -> list[tuple[int, int]]:

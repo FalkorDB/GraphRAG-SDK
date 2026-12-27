@@ -71,12 +71,10 @@ def test_the_header_row_is_not_given_twice():
     assert evidence_text(TABLE, spans) == "| Step | Sampled | Result |"
 
 
-PIPE_LESS_TABLE = (
-    "Team roster:\n\n"
-    "Name | Role\n"
-    "--- | ---\n"
-    "Alice | CEO\n"
-)
+PIPE_LESS_TABLE = "Team roster:\n\nName | Role\n--- | ---\nAlice | CEO\n"
+
+
+TABLE_ROWS = "| Name | Role |\n|---|---|\n| Alice | CEO |\n"
 
 
 def test_a_table_row_without_a_leading_pipe_carries_its_header():
@@ -94,6 +92,31 @@ def test_a_prose_line_with_a_pipe_is_not_a_table_header():
     assert evidence_text(text, find_spans(text, "Risks")) == (
         "Costs | Risks are listed below in the note."
     )
+
+
+def test_a_caption_with_a_pipe_above_a_table_is_not_its_header():
+    text = "Table 1 | Staff\n" + TABLE_ROWS
+    assert evidence_text(text, find_spans(text, "Alice")) == "| Name | Role | … | Alice | CEO |"
+    text = "Table 1 | Staff\nName | Role\n--- | ---\nAlice | CEO\n"
+    assert evidence_text(text, find_spans(text, "Alice")) == "Name | Role … Alice | CEO"
+
+
+def test_a_list_item_or_heading_after_a_table_is_not_a_row():
+    for line in ("- Bob | CTO", "# Bob | CTO"):
+        text = TABLE_ROWS + line + "\n"
+        assert evidence_text(text, find_spans(text, "Bob")) == line
+
+
+def test_an_indented_or_aligned_separator_is_left_out():
+    for separator in ("  --- | ---", ":--- | ---:"):
+        text = f"Name | Role\n{separator}\nAlice | CEO\n"
+        assert evidence_text(text, find_spans(text, "Alice")) == "Name | Role … Alice | CEO"
+
+
+def test_a_row_takes_the_header_of_its_own_table_and_only_its_line():
+    text = "Name | Role\n--- | ---\nAlice | CEO\nBob | CTO\nCity | Pop\n--- | ---\nParis | 2M\n"
+    assert evidence_text(text, find_spans(text, "Bob")) == "Name | Role … Bob | CTO"
+    assert evidence_text(text, find_spans(text, "Paris")) == "City | Pop … Paris | 2M"
 
 
 def test_a_pipe_line_without_separator_is_not_a_table():
