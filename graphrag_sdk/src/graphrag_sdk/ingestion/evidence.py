@@ -125,7 +125,7 @@ def _table_header(text: str, pos: int) -> tuple[int, int] | None:
             if prev_lo == 0:
                 return None
             head_lo, head_hi = _line_at(text, prev_lo - 1)
-            if _is_table_row(text[head_lo:head_hi]):
+            if _is_table_row(text[head_lo:head_hi]) and _heads_table(text, head_lo, head_hi):
                 return head_lo, head_hi
             return None
         lo = prev_lo

@@ -135,6 +135,11 @@ def test_an_escaped_pipe_is_not_a_column_break():
     assert evidence_text(text, find_spans(text, "City")) == "City\\|Region | Pop"
 
 
+def test_a_line_with_more_cells_than_the_separator_is_not_its_header():
+    text = "Costs | Risks | Notes\n--- | ---\nAlice | CEO\n"
+    assert evidence_text(text, find_spans(text, "Alice")) == "Alice | CEO"
+
+
 def test_a_pipe_line_without_separator_is_not_a_table():
     text = "| just a line | with pipes |\n| another | line |\n"
     assert evidence_text(text, find_spans(text, "another")) == "| another | line |"
