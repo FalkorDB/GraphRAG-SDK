@@ -1339,3 +1339,51 @@ class TestIncrementalUpdateInvariants:
         assert result.result_set[0][0] == 1, (
             "writing the same fact twice must still MERGE onto one edge"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_an_updated_fact_is_re_embedded_by_finalize(real_falkordb_rag_factory, embedder):
+    """#431: update() changes a fact; the next finalize() embeds the new fact."""
+    from graphrag_sdk.core.models import GraphData, GraphNode, GraphRelationship
+    from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
+
+    from .conftest import MockLLM
+
+    class _OneFact(ExtractionStrategy):
+        async def extract(self, chunks, ontology, ctx):
+            data = GraphData()
+            for chunk in chunks.chunks:
+                fact = f"Alice: {chunk.text}"
+                data.nodes += [
+                    GraphNode(id="alice", label="Person", properties={"name": "Alice"}),
+                    GraphNode(id="acme", label="Organization", properties={"name": "Acme"}),
+                ]
+                data.relationships.append(
+                    GraphRelationship(
+                        start_node_id="alice",
+                        end_node_id="acme",
+                        type="RELATES",
+                        properties={
+                            "rel_type": "WORKS_AT",
+                            "fact": fact,
+                            "source_chunk_ids": [chunk.uid],
+                        },
+                    )
+                )
+            return data
+
+    rag = real_falkordb_rag_factory(llm=MockLLM(), resolver=None)
+    await rag.ingest(text="junior engineer at Acme.", document_id="d", extractor=_OneFact())
+    await rag.finalize()
+    await rag.update(text="CEO of Acme.", document_id="d", extractor=_OneFact())
+
+    result = await rag.finalize()
+
+    rows = (
+        await rag._graph_store.query_raw("MATCH ()-[r:RELATES]->() RETURN r.fact, r.embedding")
+    ).result_set
+    assert result.relationships_embedded == 1
+    assert len(rows) == 1
+    assert rows[0][0] == "Alice: CEO of Acme."
+    assert rows[0][1] == pytest.approx(embedder.embed_query("Alice: CEO of Acme."))
