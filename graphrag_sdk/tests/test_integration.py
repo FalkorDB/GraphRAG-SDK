@@ -472,6 +472,98 @@ class TestIncrementalUpdateInvariants:
         assert record is not None and record.content_hash
         assert (await ingest()).metadata.get("skipped_unchanged")
 
+    async def test_batch_handoff_waits_for_siblings_before_orphan_cleanup(
+        self, real_falkordb_rag_factory, tmp_path
+    ):
+        """ingest([a, b]) where a is hashless and its new text drops Zedrick,
+        while b mentions Zedrick. a goes through update(), whose orphan cleanup
+        deletes an entity no Document mentions. b links Zedrick to its Document
+        only after writing him, so a cleanup in that gap deleted him for good."""
+        import asyncio
+        import json
+
+        from graphrag_sdk.core.models import ExtractedEntity, LLMResponse
+        from graphrag_sdk.ingestion.extraction_strategies import (
+            EntityExtractor,
+            GraphExtraction,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        from .conftest import MockLLM
+
+        names = ("Zedrick", "Quillon", "Marlowe")
+
+        def named_in(text: str) -> list[str]:
+            return [n for n in names if n in text]
+
+        class _Names(EntityExtractor):
+            async def extract_entities(self, text, entity_types, source_chunk_id):
+                return [
+                    ExtractedEntity(
+                        name=n, type="Person", description="d", source_chunk_ids=[source_chunk_id]
+                    )
+                    for n in named_in(text)
+                ]
+
+        class _Verify(MockLLM):
+            async def ainvoke_messages(self, messages, *, max_retries=3, **kwargs):
+                prompt = " ".join(str(getattr(m, "content", m)) for m in messages)
+                sentence = next(
+                    s
+                    for s in (
+                        "Zedrick met Quillon.",
+                        "Quillon stayed home.",
+                        "Zedrick met Marlowe.",
+                    )
+                    if s in prompt
+                )
+                entities = [
+                    {"name": n, "type": "Person", "description": "d"} for n in named_in(sentence)
+                ]
+                return LLMResponse(content=json.dumps({"entities": entities, "relationships": []}))
+
+        llm = _Verify()
+        resolver = ExactMatchResolution()
+        extractor = GraphExtraction(llm, entity_extractor=_Names())
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+        a.write_text("Zedrick met Quillon.")
+        await rag.ingest(str(a), extractor=extractor, resolver=resolver)
+        await rag._graph_store.query_raw("MATCH (d:Document) REMOVE d.content_hash")
+        a.write_text("Quillon stayed home.")
+        b.write_text("Zedrick met Marlowe.")
+
+        # Hold b between writing Zedrick and linking him until a's update()
+        # has finished, the interleaving that lost him.
+        updated = asyncio.Event()
+        real_update, real_upsert = rag.update, rag._graph_store.upsert_nodes
+
+        async def update(*args, **kwargs):
+            try:
+                return await real_update(*args, **kwargs)
+            finally:
+                updated.set()
+
+        async def upsert_nodes(nodes):
+            written = await real_upsert(nodes)
+            if any(n.properties.get("name") == "Zedrick" for n in nodes):
+                try:
+                    await asyncio.wait_for(updated.wait(), timeout=2)
+                except asyncio.TimeoutError:
+                    pass
+            return written
+
+        rag.update = update
+        rag._graph_store.upsert_nodes = upsert_nodes
+
+        results = await rag.ingest([str(a), str(b)], extractor=extractor, resolver=resolver)
+
+        assert not any(isinstance(r, Exception) for r in results), results
+        assert getattr(results[0], "replaced_existing", False)
+        assert await _entity_count(rag, "Zedrick") == 1, "a's cleanup deleted b's entity"
+
     async def test_concurrent_updates_preserve_shared_entity(
         self, real_falkordb_rag_factory, scripted_llm, resolver
     ):

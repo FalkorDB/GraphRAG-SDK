@@ -14,7 +14,7 @@ import os
 import re
 import warnings
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, NoReturn, overload
+from typing import Any, Literal, NoReturn, cast, overload
 from uuid import uuid4
 
 from graphrag_sdk import __version__
@@ -279,6 +279,10 @@ _QUESTION_REWRITE_PROMPT = (
     "Conversation:\n{history}\n\n"
     "Last question: {question}\n\nRewritten question:"
 )
+
+
+class _DeferredHandoff(Exception):
+    """A batch source that must go through ``update()`` once its siblings are written."""
 
 
 class GraphRAG:
@@ -3504,6 +3508,7 @@ class GraphRAG:
         planner: IngestionPlanner | None = None,
         ctx: Context | None = None,
         _skip_post: bool = False,
+        _defer_handoff: bool = False,
     ) -> IngestionResult:
         """Ingest a single source document.
 
@@ -3513,6 +3518,9 @@ class GraphRAG:
                 the same rules as the public ``ingest()``.
             _skip_post: Internal flag — when True, skips ensure_indices
                 and config write (caller handles them after the batch).
+            _defer_handoff: Internal flag — when True, raise
+                :class:`_DeferredHandoff` instead of handing a hashless
+                Document to ``update()``; the batch does it last.
         """
         if ctx is None:
             ctx = Context()
@@ -3569,6 +3577,8 @@ class GraphRAG:
         # result is an UpdateResult, an IngestionResult with
         # replaced_existing=True. auto/planner do not apply on this route.
         if existing is not None and not existing.content_hash:
+            if _defer_handoff:
+                raise _DeferredHandoff
             ctx.log(
                 f"ingest: '{resolved_id}' is in the graph without a content_hash "
                 "(an earlier write was incomplete); replacing it through update()"
@@ -3737,7 +3747,12 @@ class GraphRAG:
         parent_ctx = ctx or Context()
         sem = asyncio.Semaphore(max_concurrency)
 
-        async def _one(src: str) -> IngestionResult | Exception:
+        # update()'s orphan cleanup deletes an entity no Document mentions. A
+        # sibling links its entities to its Document only after writing them,
+        # so a hand-off running alongside could delete one the sibling still
+        # needs. Hand-offs therefore run after every other source is written,
+        # one after another.
+        async def _one(src: str, defer: bool) -> IngestionResult | Exception | None:
             async with sem:
                 try:
                     return await self._ingest_single(
@@ -3751,7 +3766,10 @@ class GraphRAG:
                         planner=planner,
                         ctx=parent_ctx.child(),
                         _skip_post=True,
+                        _defer_handoff=defer,
                     )
+                except _DeferredHandoff:
+                    return None
                 except Exception as exc:
                     logger.warning(
                         "Ingestion failed for source %r: %s: %s",
@@ -3761,9 +3779,13 @@ class GraphRAG:
                     )
                     return exc
 
-        results: list[IngestionResult | Exception] = list(
-            await asyncio.gather(*[_one(s) for s in sources])
+        results: list[IngestionResult | Exception | None] = list(
+            await asyncio.gather(*[_one(s, True) for s in sources])
         )
+        # One at a time, so no hand-off's cleanup overlaps another's writes.
+        for i, r in enumerate(results):
+            if r is None:
+                results[i] = await _one(sources[i], False)
 
         # Post-batch: only run ensure_indices and config write if at least
         # one source succeeded — otherwise nothing was written and the
@@ -3773,7 +3795,7 @@ class GraphRAG:
             await self._vector_store.ensure_indices()
             await self._write_graph_config()
 
-        return results
+        return cast(list[IngestionResult | Exception], results)
 
     async def suggest_schema_extensions(
         self,
