@@ -93,14 +93,17 @@ _EITHER = "\u00b1"
 #: Hyphens and the dashes typeset text uses for a minus sign, as a regex class body.
 _DASHES = r"\-\u2010-\u2013\uff0d"
 #: What stands before a figure as its sign. ``either`` is a sign that can be read
-#: two ways: ``+/-5``, a word (``minus 5``, but also ``the negative 2023 results``)
-#: or a dash after a figure and a space (a column ``120 -5`` or a range ``10 -20``).
-#: Any other dash is a minus sign, unless it is inside a range (``3-5``,
-#: ``5%-10%``), a date or an identifier (``INC-0314``).
+#: two ways: ``+/-5``, a word (``minus 5``, but also ``the negative 2023 results``
+#: or a band called ``The Minus 5``), a dash and a space (``- 5``), an em dash
+#: (``a loss—5 in all``), parentheses (``(5)``, a loss in accounts or a footnote)
+#: or a dash after a figure and a space or two (a column ``120 -5`` or a range
+#: ``10 -20``). Any other dash is a minus sign, unless it is inside a range
+#: (``3-5``, ``5%-10%``, ``5'-10'``), a date or an identifier (``INC-0314``).
 _SIGN_RE = re.compile(
     rf"(?:(?P<either>\+/?[{_DASHES}]|{_EITHER}|(?<!\w)(?:minus|negative)\s+"
-    rf"|(?<=\d )[{_DASHES}]|(?<=\d[%°$€£¥] )[{_DASHES}])"
-    rf"|(?<![\w)\]%°{_DASHES}])(?<!\d[$€£¥])[{_DASHES}])"
+    rf"|(?:(?<=\d\s)|(?<=\d\s\s)|(?<=\d[^\w\s]\s)|(?<=\d[^\w\s]\s\s))[{_DASHES}]"
+    rf"|[{_DASHES}] |[\u2014\u2015]|\((?=[$€£¥]?\d[\d.,]*\)))"
+    rf"|(?<![\w)\]%°{_DASHES}])(?<!\d[^\w\s])[{_DASHES}])"
     r"(?P<currency>[$€£¥]?)(?=\d)(?!\d{4}[-/.]\d{1,2}[-/.]\d)",
     re.I,
 )
@@ -729,8 +732,11 @@ def _claim_terms(sentence: str, common: frozenset[str] = frozenset()) -> list[st
 
 def _mark_signs(text: str) -> str:
     """Signs as one mark next to the digits: :data:`_MINUS` for ``-5`` and
-    ``-$5``, :data:`_EITHER` for ``+/-5`` and ``minus 5``."""
-    return _SIGN_RE.sub(lambda m: m["currency"] + (_EITHER if m["either"] else _MINUS), text)
+    ``-$5``, :data:`_EITHER` for ``+/-5`` and ``minus 5``. A sign that can be
+    read two ways is kept, so a word (``The Minus 5``) still matches."""
+    return _SIGN_RE.sub(
+        lambda m: (m["either"] or "") + m["currency"] + (_EITHER if m["either"] else _MINUS), text
+    )
 
 
 def _drop_trailing_zeros(text: str) -> str:

@@ -604,6 +604,11 @@ class TestClaimChecks:
             ("the years 2020-2024", "the year 2024"),
             ("3–5 weeks", "5 weeks"),
             ("5%–10% of it", "10% of it"),
+            ("5'-10' poles", "10' poles"),
+            ("5℃-10℃ rooms", "10℃ rooms"),
+            ("5~-10 staff", "10 staff"),
+            ("5\t-7 staff", "7 staff"),
+            ("5%  -10% of it", "10% of it"),
         ],
     )
     def test_a_hyphen_is_not_a_minus_sign(self, evidence, claim):
@@ -628,6 +633,12 @@ class TestClaimChecks:
             ("The tolerance is +-5%.", "The tolerance is 5%"),
             ("The tolerance is ±5%.", "The tolerance is +/-5%"),
             ("The offer ran from day 10 -2024-01-02.", "The offer ran until 2024-01-02"),
+            # A name, a spaced dash, an em dash or accounting parentheses.
+            ("The Minus 5 released an album.", "The Minus 5 released an album"),
+            ("The balance was -5.", "The balance was - 5"),
+            ("The balance was —5.", "The balance was -5"),
+            ("The balance was (5).", "The balance was -5"),
+            ("The balance was (5).", "The balance was 5"),
         ],
     )
     def test_a_sign_that_can_be_read_two_ways_matches_either(self, evidence, claim):
