@@ -15,6 +15,8 @@ import zlib
 import pytest
 
 from graphrag_sdk.core.exceptions import LoaderError
+from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import StructuralChunking
+from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
 from graphrag_sdk.ingestion.loaders.pdf_loader import (
     PdfLoader,
     PdfTooLargeError,
@@ -137,6 +139,12 @@ class TestTextLoader:
         loader = TextLoader(encoding="utf-8")
         result = await loader.load(str(file), ctx)
         assert "café" in result.text
+
+    async def test_byte_order_mark_is_not_part_of_the_text(self, ctx, tmp_path):
+        file = tmp_path / "notes.txt"
+        file.write_bytes("Café notes".encode("utf-8-sig"))
+        result = await TextLoader().load(str(file), ctx)
+        assert result.text == "Café notes"
 
     async def test_document_info_has_uid(self, ctx, tmp_path):
         file = tmp_path / "uid.txt"
@@ -868,6 +876,22 @@ class TestMarkdownLoader:
         with pytest.raises(LoaderError, match="File not found"):
             await loader.load("/nonexistent.md", ctx)
 
+    async def test_byte_order_mark_does_not_hide_the_first_heading(self, ctx, tmp_path):
+        """A file saved as "UTF-8 with BOM" gives the same document as plain UTF-8."""
+        from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
+
+        text = "# Handbook\n\nIntro.\n\n## Leave\n\nTwenty days.\n"
+        plain, marked = tmp_path / "plain.md", tmp_path / "marked.md"
+        plain.write_bytes(text.encode("utf-8"))
+        marked.write_bytes(text.encode("utf-8-sig"))
+
+        expected = await MarkdownLoader().load(str(plain), ctx)
+        result = await MarkdownLoader().load(str(marked), ctx)
+
+        assert result.text == text
+        assert result.elements == expected.elements
+        assert result.elements[-1].breadcrumbs == ["Handbook", "Leave"]
+
     async def test_undecodable_file_raises_loader_error(self, ctx, tmp_path):
         from graphrag_sdk.ingestion.loaders.markdown_loader import MarkdownLoader
 
@@ -976,6 +1000,72 @@ class TestMarkdownLoader:
         chunk_text = "\n".join(c.text for c in chunks.chunks)
         assert "Alice Smith is the CTO of Initech." in chunk_text
         assert "Bob Jones runs the sales team." in chunk_text
+
+
+class TestMarkdownReferenceDefinitions:
+    """The parser makes no token for ``[docs]: https://...``, so its URL was lost."""
+
+    @staticmethod
+    def _elements(text):
+        return [(e.type, e.content, e.breadcrumbs) for e in MarkdownLoader()._parse_markdown(text)]
+
+    def test_a_definition_keeps_its_place_and_section(self):
+        text = (
+            "# One\n\nRead the [guide][docs].\n\n[docs]: https://example.com/guide\n\n"
+            "# Two\n\nMore.\n\n[end]: https://example.com/end\n"
+        )
+        assert self._elements(text) == [
+            ("header", "One", ["One"]),
+            ("paragraph", "Read the [guide][docs].", ["One"]),
+            ("paragraph", "[docs]: https://example.com/guide", ["One"]),
+            ("header", "Two", ["Two"]),
+            ("paragraph", "More.", ["Two"]),
+            ("paragraph", "[end]: https://example.com/end", ["Two"]),
+        ]
+
+    def test_adjacent_and_repeated_definitions_are_kept(self):
+        text = "[a]: /a\n[b]: /b 'a\ntitle'\nText.\n\n[a]: /other\n"
+        assert self._elements(text) == [
+            ("paragraph", "[a]: /a\n[b]: /b 'a\ntitle'", []),
+            ("paragraph", "Text.", []),
+            ("paragraph", "[a]: /other", []),
+        ]
+
+    def test_a_definition_inside_a_block_is_not_repeated(self):
+        text = "> [q]: /q\n> quote\n\n- item\n\n  [l]: /l\n\n```\n[c]: /c\n```\n"
+        assert self._elements(text) == [
+            ("blockquote", "> [q]: /q\n> quote", []),
+            ("list", "- item\n\n  [l]: /l", []),
+            ("code", "```\n[c]: /c\n```", []),
+        ]
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("[a]: /a\n> [b]: /b\n", [("paragraph", "[a]: /a"), ("blockquote", "> [b]: /b")]),
+            ("[a]: /a\n- [b]: /b\n", [("paragraph", "[a]: /a"), ("list", "- [b]: /b")]),
+            ("> [q]: /q\n[r]: /r\n", [("blockquote", "> [q]: /q"), ("paragraph", "[r]: /r")]),
+            (
+                "> [q]: /q\n[r]: /r\n[s]: /s\n",
+                [("blockquote", "> [q]: /q"), ("paragraph", "[r]: /r\n[s]: /s")],
+            ),
+        ],
+    )
+    def test_a_definition_next_to_a_block_is_kept_once(self, text, expected):
+        assert [(kind, content) for kind, content, _ in self._elements(text)] == expected
+
+    def test_definitions_count_toward_the_token_budget(self):
+        # No parser tokens, but one element each: 50 of them pass a budget of 49.
+        text = "".join(f"[r{n}]: /{n}\n\n" for n in range(50))
+        assert len(MarkdownLoader(max_tokens=50)._parse_markdown(text)) == 50
+        assert MarkdownLoader(max_tokens=49)._parse_markdown(text) == []
+
+    async def test_the_url_reaches_the_structural_chunks(self, ctx, tmp_path):
+        path = tmp_path / "links.md"
+        path.write_text("Read the [guide][docs].\n\n[docs]: https://example.com/guide\n")
+        document = await MarkdownLoader().load(str(path), ctx)
+        chunks = await StructuralChunking().chunk_document(document, ctx)
+        assert "https://example.com/guide" in "\n".join(c.text for c in chunks.chunks)
 
 
 class TestMarkdownLimits:

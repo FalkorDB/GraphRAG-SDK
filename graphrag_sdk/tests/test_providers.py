@@ -389,6 +389,28 @@ class TestAbatchInvoke:
         assert all(r.ok for r in results)
         assert peak_concurrent <= 2
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [0, -1])
+    async def test_rejects_non_positive_max_concurrency(self, bad):
+        calls = 0
+
+        class CountingLLM(LLMInterface):
+            def __init__(self) -> None:
+                super().__init__(model_name="counting", max_concurrency=3)
+
+            def invoke(self, prompt: str, **kwargs: Any) -> LLMResponse:
+                return LLMResponse(content="ok")
+
+            async def ainvoke(self, prompt, *, max_retries=3, **kwargs):
+                nonlocal calls
+                calls += 1
+                return LLMResponse(content="ok")
+
+        llm = CountingLLM()
+        with pytest.raises(ValueError, match="max_concurrency"):
+            await llm.abatch_invoke(["a", "b", "c"], max_concurrency=bad)
+        assert calls == 0
+
 
 # ═══════════════════════════════════════════════════════════════════
 # Helpers for built-in provider tests
@@ -671,6 +693,10 @@ _MAX_TOKENS_REJECTED = (
     "litellm.BadRequestError: OpenAIException - Unsupported parameter: 'max_tokens' "
     "is not supported with this model. Use 'max_completion_tokens' instead."
 )
+_TEMPERATURE_DEPRECATED = (
+    'litellm.BadRequestError: AnthropicException - {"type":"error","error":'
+    '{"type":"invalid_request_error","message":"`temperature` is deprecated for this model."}}'
+)
 
 
 class TestRejectedParams:
@@ -682,6 +708,29 @@ class TestRejectedParams:
         assert rejected_params(_Rejected(_MAX_TOKENS_REJECTED)) == {"max_tokens"}
         assert rejected_params(
             _Rejected("O-series models don't support temperature=0.0. Only temperature=1")
+        ) == {"temperature"}
+
+    def test_reads_a_deprecated_temperature(self):
+        """Newer Claude models word the rejection as a deprecation."""
+        from graphrag_sdk.core.providers._sampling import rejected_params
+
+        assert rejected_params(_Rejected(_TEMPERATURE_DEPRECATED)) == {"temperature"}
+
+    def test_a_deprecation_of_something_else_names_nothing(self):
+        """Only "is deprecated" right after ``temperature`` counts: a deprecated
+        model, or another parameter beside a deprecated temperature, does not."""
+        from graphrag_sdk.core.providers._sampling import rejected_params
+
+        assert (
+            rejected_params(
+                _Rejected(
+                    "The model `claude-3-sonnet` is deprecated; temperature and max_tokens are fine"
+                )
+            )
+            == set()
+        )
+        assert rejected_params(
+            _Rejected("`temperature` is deprecated for this model; max_tokens must be <= 32000")
         ) == {"temperature"}
 
     def test_other_failures_name_nothing(self):
@@ -838,6 +887,38 @@ class TestLiteLLMLearnsRejectedParams:
         assert "max_tokens" not in last
         assert last["max_completion_tokens"] == 300
 
+    def test_invoke_drops_a_deprecated_temperature(self):
+        mock_litellm = MagicMock()
+        mock_litellm.completion.side_effect = [
+            _Rejected(_TEMPERATURE_DEPRECATED),
+            _mock_litellm_completion_response("ok"),
+        ]
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            llm = LiteLLM(model="anthropic/claude-opus-4-9")
+            assert llm.invoke("hi").content == "ok"
+
+        sent = [c.kwargs for c in mock_litellm.completion.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
+
+    @pytest.mark.asyncio
+    async def test_ainvoke_drops_a_deprecated_temperature(self):
+        mock_litellm = MagicMock()
+        mock_litellm.acompletion = AsyncMock(
+            side_effect=[
+                _Rejected(_TEMPERATURE_DEPRECATED),
+                _mock_litellm_completion_response("ok"),
+            ]
+        )
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            llm = LiteLLM(model="anthropic/claude-opus-4-9")
+            result = await llm.ainvoke("hi", max_retries=1)
+
+        assert result.content == "ok"
+        sent = [c.kwargs for c in mock_litellm.acompletion.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
+
     @pytest.mark.asyncio
     async def test_ainvoke_messages_learns_too(self):
         from graphrag_sdk.core.models import ChatMessage
@@ -933,6 +1014,38 @@ class TestOpenRouterLearnsRejectedParams:
         sent = [c.kwargs for c in mock_client.chat.completions.create.call_args_list]
         assert sent[0]["temperature"] == 0.0
         assert "temperature" not in sent[1]
+
+    def test_invoke_drops_a_deprecated_temperature(self):
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [
+            _Rejected(_TEMPERATURE_DEPRECATED),
+            _mock_openai_completion_response("ok"),
+        ]
+        mock_openai.OpenAI.return_value = mock_client
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            llm = OpenRouterLLM(model="anthropic/claude-opus-4.7", api_key="test")
+            assert llm.invoke("hi").content == "ok"
+
+        sent = [c.kwargs for c in mock_client.chat.completions.create.call_args_list]
+        assert sent[0]["temperature"] == 0.0
+        assert "temperature" not in sent[1]
+
+    def test_invoke_raises_a_deprecated_model_without_sending_again(self):
+        mock_openai = MagicMock()
+        mock_client = MagicMock()
+        error = _Rejected(
+            "The model `claude-3-sonnet` is deprecated; temperature is still supported"
+        )
+        mock_client.chat.completions.create.side_effect = [error]
+        mock_openai.OpenAI.return_value = mock_client
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            llm = OpenRouterLLM(model="anthropic/claude-3-sonnet", api_key="test")
+            with pytest.raises(_Rejected) as caught:
+                llm.invoke("hi")
+
+        assert caught.value is error
+        assert mock_client.chat.completions.create.call_count == 1
 
     @pytest.mark.asyncio
     async def test_ainvoke_renames_a_rejected_max_tokens(self):
