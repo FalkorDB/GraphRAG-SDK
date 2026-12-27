@@ -20,7 +20,6 @@ import os
 import platform
 import re
 import threading
-import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass, field
@@ -43,6 +42,7 @@ from graphrag_sdk.storage.identity import (
     _ABBREVIATION_DOT,
     _SEPARATOR,
     NearMiss,
+    _fold,
     canonical_key,
     find_near_misses,
 )
@@ -174,11 +174,11 @@ def split_merged_labels(value: Any) -> list[str]:
 def normalize_entity_name(name: str) -> str:
     """Fold accents, punctuation and a leading English article for grouping.
 
-    Accents are folded by dropping the combining marks of the NFKD form
-    (``Jardín`` = ``Jardin``); letters and digits of every other script are
-    kept. Folding to ASCII instead threw those letters away, so ``Отдел 5``
-    and ``Кабинет 5`` both became ``5`` and ``東京, Japan`` and ``大阪, Japan``
-    both became ``japan`` -- one of each pair was then deleted.
+    Accents are folded as in :func:`canonical_key` (``Jardín`` = ``Jardin``);
+    letters and digits of every other script are kept, with the marks that tell
+    ``パリ`` from ``バリ``. Folding to ASCII instead threw those letters away,
+    so ``Отдел 5`` and ``Кабинет 5`` both became ``5`` and ``東京, Japan`` and
+    ``大阪, Japan`` both became ``japan`` -- one of each pair was then deleted.
 
     Abbreviation dots are removed rather than turned into spaces, so ``A.I.``
     stays ``ai`` instead of becoming the single letter ``i``. A dot between two
@@ -189,9 +189,7 @@ def normalize_entity_name(name: str) -> str:
     correctness bug rather than a cleanup.
     """
     original = re.sub(r"\s+", " ", str(name or "")).strip()
-    s = unicodedata.normalize("NFKD", original)
-    s = "".join(ch for ch in s if not unicodedata.combining(ch)).casefold()
-    s = _ABBREVIATION_DOT.sub("", s)
+    s = _ABBREVIATION_DOT.sub("", _fold(original))
     s = _SEPARATOR.sub(" ", s).strip()
     cleaned = _LEADING_ARTICLE.sub("", s).strip() or s
     # A name made only of punctuation has nothing left; keep it distinct from

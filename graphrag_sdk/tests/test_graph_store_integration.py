@@ -173,6 +173,33 @@ class TestOneKeyTwiceInOneCall:
         ).result_set
         assert rows == [[["c1", "c2"]], [["c3"]]]
 
+    @pytest.mark.parametrize("fallback", [False, True])
+    async def test_an_unchanged_fact_is_counted(self, store, monkeypatch, fallback):
+        await store.upsert_nodes(
+            [GraphNode(id=i, label="Person", properties={"name": i}) for i in ("a", "b")]
+        )
+        real_query = store._conn.query
+        batches = []
+
+        async def query(cypher, params=None, **kwargs):
+            if cypher.startswith("UNWIND $batch") and "RELATES" in cypher:
+                if fallback:
+                    raise RuntimeError("transient")
+                batches.append(await real_query(cypher, params, **kwargs))
+                return batches[-1]
+            return await real_query(cypher, params, **kwargs)
+
+        monkeypatch.setattr(store._conn, "query", query)
+        rels = [
+            GraphRelationship(
+                start_node_id="a", end_node_id=end, type="RELATES", properties={"fact": "a knows b"}
+            )
+            for end in ("b", "absent")
+        ]
+        assert await store.upsert_relationships(rels) == 1
+        assert await store.upsert_relationships(rels) == 1
+        assert len(batches) == (0 if fallback else 2)
+
 
 def _works_at(chunk: str, fact: str, description: str) -> GraphRelationship:
     return GraphRelationship(
@@ -340,6 +367,45 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         assert await self._edge(people) == [
             ["(Alice, WORKS_AT, Acme)", "d-engineer", ["c1", "c3"], True]
         ]
+
+    async def test_a_fact_a_remaining_writer_said_outlives_its_description(self, people):
+        fact = "(Alice, WORKS_AT, Acme): engineer"
+        await people.upsert_relationships([_works_at("c1", fact, "engineer")])
+        bare = _works_at("c2", fact, "unused")
+        del bare.properties["description"]
+        await people.upsert_relationships([bare])
+        await people._conn.query("MATCH ()-[r:RELATES]->() SET r.embedding = vecf32([0.5, 0.5])")
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [[fact, "", ["c2"], False]]
+
+    async def test_a_fact_built_from_a_removed_description_goes(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        for chunk, text in (("c2", "d-one"), ("c3", "d-two")):
+            partial = _works_at(chunk, "unused", text)
+            del partial.properties["fact"]
+            await people.upsert_relationships([partial])
+            if chunk == "c2":
+                await people.delete_stale_relationships(["alice"], ["c1"])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [
+            ["(Alice, WORKS_AT, Acme): d-two", "d-two", ["c3"], True]
+        ]
+
+    async def test_a_chunk_keeps_every_entry_it_recorded(self, people):
+        await people.upsert_relationships([_works_at("c9", "CEO", "d-CEO")])
+        await people._conn.query(
+            "MATCH ()-[r:RELATES]->() SET r.said_chunk_ids = ['c1', 'c1', 'c9'], "
+            "r.said_facts = ['f1', 'f2', 'CEO'], r.said_descriptions = ['d1', 'd2', 'd-CEO'], "
+            "r.said_description_piece_counts = [0, 0, 0], r.source_chunk_ids = ['c1', 'c9']"
+        )
+
+        (row,) = await people.get_relationships_for_chunks(["c1"])
+
+        assert row.said == [["f1", "d1", 0], ["f2", "d2", 0]]
 
     async def test_an_empty_description_the_removed_writer_said_goes(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
@@ -541,3 +607,45 @@ class TestChangedFactDropsItsEmbedding:
             assert await vectors.embed_relationships() == 1
         finally:
             conn.query = real_query
+
+
+class TestRelationshipCount:
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_a_missing_endpoint_is_not_counted(self, store, rel_type, caplog):
+        end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
+        await store.upsert_nodes(
+            [
+                GraphNode(id="a", label="Person", properties={"name": "a"}),
+                GraphNode(id="b", label=end_label, properties={"name": "b"}),
+            ]
+        )
+
+        def rel(start, end):
+            return GraphRelationship(start_node_id=start, end_node_id=end, type=rel_type)
+
+        assert await store.upsert_relationships([rel("a", "absent")]) == 0
+        # A repeat counts, as it does when both are written.
+        rels = [rel("a", "b"), rel("a", "b"), rel("a", "absent"), rel("absent", "b")]
+        assert await store.upsert_relationships(rels) == 2
+        result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
+        assert result.result_set[0][0] == 1
+        # The batch query counted these, not the per-item fallback.
+        assert "Batch upsert failed" not in caplog.text
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
+    async def test_two_nodes_with_one_id_do_not_hide_a_missing_endpoint(self, store, rel_type):
+        end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
+        await store.upsert_nodes(
+            [
+                GraphNode(id="apple", label="Person", properties={"name": "Apple"}),
+                GraphNode(id="apple", label="Organization", properties={"name": "Apple"}),
+                GraphNode(id="b", label=end_label, properties={"name": "b"}),
+            ]
+        )
+        rels = [
+            GraphRelationship(start_node_id=start, end_node_id="b", type=rel_type)
+            for start in ("apple", "absent")
+        ]
+        assert await store.upsert_relationships(rels) == 1
+        result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
+        assert result.result_set[0][0] == 2

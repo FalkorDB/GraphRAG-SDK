@@ -280,20 +280,97 @@ class TestChunkCacheEdges:
         kw = {"chunker": SepChunking(), "extractor": ex, "resolver": ExactMatchResolution()}
         await rag.ingest(text=SEP.join([engineer, C_CAROL]), document_id="d1", **kw)
         await rag.ingest(text=ceo, document_id="d2", **kw)
-        await rag.update(
+        result = await rag.update(
             text=SEP.join([engineer, C_DAVE]),
             document_id="d1",
             cache_unchanged_chunks=True,
             **kw,
         )
+        assert result.metadata["cache_stats"] == {"cached_chunks": 1, "extracted_chunks": 1}
 
         await rag.delete_document("d2")
 
         r = await rag._graph_store.query_raw(
             "MATCH (:__Entity__ {name: 'Alice'})-[rel:RELATES]->(:__Entity__ {name: 'Acme'}) "
-            "RETURN rel.fact, rel.description, rel.said_entry IS NULL"
+            "RETURN rel.fact, rel.description"
         )
-        assert r.result_set == [["(Alice, WORKS_AT, Acme): engineer", "engineer", True]]
+        assert r.result_set == [["(Alice, WORKS_AT, Acme): engineer", "engineer"]]
+
+    async def test_a_cached_chunk_a_write_shared_with_another_chunk_records_its_text(
+        self, make_rag
+    ):
+        """One write of the edge named both of a document's chunks (as
+        GraphExtraction aggregates a relationship); an update caching only
+        the second records what it said, not another document's text."""
+
+        class Aggregating(ScriptedExtractor):
+            async def extract(self, chunks, ontology, ctx):
+                data = await super().extract(chunks, ontology, ctx)
+                folded: dict[tuple[str, str, str], GraphRelationship] = {}
+                for rel in data.relationships:
+                    key = (rel.start_node_id, rel.end_node_id, rel.properties["rel_type"])
+                    if key in folded:
+                        folded[key].properties["source_chunk_ids"] += rel.properties[
+                            "source_chunk_ids"
+                        ]
+                    else:
+                        folded[key] = rel
+                data.relationships = list(folded.values())
+                return data
+
+        engineer = "E|Alice|Person|x\nE|Acme|Organization|y\nR|Alice|Acme|WORKS_AT|engineer"
+        ceo = "E|Alice|Person|x\nE|Acme|Organization|y\nR|Alice|Acme|WORKS_AT|CEO"
+        rag = make_rag()
+        kw = {
+            "chunker": SepChunking(),
+            "extractor": Aggregating(),
+            "resolver": ExactMatchResolution(),
+        }
+        await rag.ingest(text=SEP.join([engineer, engineer + "\n#b"]), document_id="d1", **kw)
+        await rag.ingest(text=ceo, document_id="d2", **kw)
+        result = await rag.update(
+            text=SEP.join([C_DAVE, engineer + "\n#b"]),
+            document_id="d1",
+            cache_unchanged_chunks=True,
+            **kw,
+        )
+        assert result.metadata["cache_stats"] == {"cached_chunks": 1, "extracted_chunks": 1}
+
+        await rag.delete_document("d2")
+
+        r = await rag._graph_store.query_raw(
+            "MATCH (:__Entity__ {name: 'Alice'})-[rel:RELATES]->(:__Entity__ {name: 'Acme'}) "
+            "RETURN rel.fact, rel.description"
+        )
+        assert r.result_set == [["(Alice, WORKS_AT, Acme): engineer", "engineer"]]
+
+    async def test_cached_chunks_each_keep_what_they_said(self, make_rag):
+        """Two cached chunks wrote the edge differently; an update keeps both
+        records, so a later update that drops one chunk leaves the other's
+        text, not the dropped chunk's."""
+        alice = "E|Alice|Person|x\nE|Acme|Organization|y\n"
+        founder = alice + "R|Alice|Acme|WORKS_AT|founder"
+        engineer = alice + "R|Alice|Acme|WORKS_AT|engineer"
+        rag = make_rag()
+        ex = ScriptedExtractor()
+        kw = {"chunker": SepChunking(), "extractor": ex, "resolver": ExactMatchResolution()}
+        await rag.ingest(text=alice + "R|Alice|Acme|WORKS_AT|CEO", document_id="d2", **kw)
+        await rag.ingest(text=SEP.join([engineer, C_CAROL]), document_id="d1", **kw)
+        for text, stats in (
+            ([engineer, founder, C_CAROL], {"cached_chunks": 2, "extracted_chunks": 1}),
+            ([engineer, founder, C_DAVE], {"cached_chunks": 2, "extracted_chunks": 1}),
+            ([engineer, C_EVE, C_DAVE], {"cached_chunks": 2, "extracted_chunks": 1}),
+        ):
+            result = await rag.update(
+                text=SEP.join(text), document_id="d1", cache_unchanged_chunks=True, **kw
+            )
+            assert result.metadata["cache_stats"] == stats
+
+        r = await rag._graph_store.query_raw(
+            "MATCH (:__Entity__ {name: 'Alice'})-[rel:RELATES]->(:__Entity__ {name: 'Acme'}) "
+            "RETURN rel.fact, rel.description"
+        )
+        assert r.result_set == [["(Alice, WORKS_AT, Acme): engineer", "engineer"]]
 
     async def test_relationship_rebuilt_from_cache_survives_update(self, make_rag):
         """Relationship rebuild end-to-end — the gap in the PR's own tests.

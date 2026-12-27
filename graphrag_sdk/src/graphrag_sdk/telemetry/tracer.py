@@ -6,12 +6,20 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# The active span of each tracer, per thread or task: threads and tasks that
+# share one tracer must not become each other's parents.
+_active_spans: ContextVar[Mapping[Tracer, Span]] = ContextVar(
+    "graphrag_sdk_active_spans", default=MappingProxyType({})
+)
 
 
 @dataclass
@@ -67,12 +75,19 @@ class Tracer:
         # After execution
         for span in tracer.completed_spans:
             print(f"{span.name}: {span.duration_ms:.1f}ms")
+
+    A span's parent is the active span of the same thread or asyncio task.
+    A task created inside a span inherits that span as its parent, even if it
+    runs after the span has ended. A thread started without a copy of the
+    caller's context (``threading.Thread``, ``ThreadPoolExecutor``,
+    ``loop.run_in_executor``) starts with no active span, so its spans become
+    separate roots; use ``asyncio.to_thread`` or ``contextvars.copy_context().run``
+    to nest them under the caller's span.
     """
 
     def __init__(self, service_name: str = "graphrag-sdk") -> None:
         self.service_name = service_name
         self._spans: list[Span] = []
-        self._active_span: Span | None = None
 
     @contextmanager
     def span(self, name: str, **metadata: Any) -> Generator[Span, None, None]:
@@ -87,20 +102,20 @@ class Tracer:
         """
         s = Span(name=name, metadata=metadata)
 
-        parent = self._active_span
+        parent = _active_spans.get().get(self)
         if parent is not None:
             parent.children.append(s)
 
-        self._active_span = s
+        self._set_active(s)
 
         try:
             yield s
         finally:
             s.end()
-            self._active_span = parent
-
             if parent is None:
                 self._spans.append(s)
+            # Not ContextVar.reset(): the span may be closed in another task.
+            self._set_active(parent)
 
             logger.debug(f"Span [{name}]: {s.duration_ms:.1f}ms")
 
@@ -132,7 +147,16 @@ class Tracer:
         for child in span.children:
             self._format_span(child, lines, indent + 1)
 
+    def _set_active(self, span: Span | None) -> None:
+        active = _active_spans.get()
+        if span is None and self not in active:
+            return
+        updated = {k: v for k, v in active.items() if k is not self}
+        if span is not None:
+            updated[self] = span
+        _active_spans.set(MappingProxyType(updated))
+
     def reset(self) -> None:
         """Clear all recorded spans."""
         self._spans.clear()
-        self._active_span = None
+        self._set_active(None)

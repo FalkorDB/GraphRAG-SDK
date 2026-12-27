@@ -101,6 +101,18 @@ def _rel_type_key(value: Any) -> Any:
     return merge_key_value("" if value is None else value)
 
 
+def _said_entries(props: dict[str, Any]) -> list[list[Any]]:
+    """A relationship write's ``SAID_ENTRY_KEY`` entries; for a write without
+    them, its own text, once per source chunk (none without text)."""
+    if SAID_ENTRY_KEY in props:
+        return list(props[SAID_ENTRY_KEY])
+    fact, description = props.get("fact"), props.get("description")
+    if fact is None and description is None:
+        return []
+    count = props.get(DESCRIPTION_COUNT_KEY) or 0
+    return [[cid, fact, description, count] for cid in props.get("source_chunk_ids") or []]
+
+
 class CachedChunkExtraction(ExtractionStrategy):
     """Extraction strategy that reuses graph data for unchanged chunks.
 
@@ -124,12 +136,20 @@ class CachedChunkExtraction(ExtractionStrategy):
         inner: ExtractionStrategy,
         graph_store: GraphStore,
         document_id: str,
+        reuse_stored_chunks: bool = True,
     ) -> None:
         if not document_id or not document_id.strip():
             raise ValueError("'document_id' must be a non-empty string")
         self._inner = inner
         self._graph_store = graph_store
         self._document_id = document_id
+        # False when the live document carries no content_hash: its last run
+        # was incomplete (a failed or skipped chunk, or a short write), so its
+        # stored chunks cannot be trusted as a finished extraction. A chunk
+        # whose extraction failed looks exactly like one that succeeded with
+        # no entities, and reusing it would report no failure and let the
+        # cutover stamp the hash over the missing facts.
+        self._reuse_stored_chunks = reuse_stored_chunks
         # Filled during extract() so the caller can report cache stats.
         self.cached_chunk_count = 0
         self.extracted_chunk_count = 0
@@ -347,7 +367,7 @@ class CachedChunkExtraction(ExtractionStrategy):
                     continue
                 rel_props = rel_by_pair.get(key)
                 if rel_props is None:
-                    rel_props = {"source_chunk_ids": []}
+                    rel_props = {"source_chunk_ids": [], SAID_ENTRY_KEY: []}
                     if rel.rel_type:
                         rel_props["rel_type"] = rel.rel_type
                     if rel.description:
@@ -365,9 +385,11 @@ class CachedChunkExtraction(ExtractionStrategy):
                         rel_props["tgt_name"] = rel.tgt_name
                     rel_by_pair[key] = rel_props
                 # The edge's text is the last write's, perhaps another
-                # document's; the write records what this chunk said.
-                if rel.said is not None and SAID_ENTRY_KEY not in rel_props:
-                    rel_props[SAID_ENTRY_KEY] = rel.said
+                # document's; the write records what each chunk said, and
+                # nothing for a chunk the edge holds no entry of.
+                rel_props[SAID_ENTRY_KEY] += [
+                    [new_uid, *entry] for new_uid in new_uids for entry in rel.said or []
+                ]
                 for new_uid in new_uids:
                     if new_uid not in rel_props["source_chunk_ids"]:
                         rel_props["source_chunk_ids"].append(new_uid)
@@ -454,9 +476,12 @@ class CachedChunkExtraction(ExtractionStrategy):
                     # A later part's description brings its own piece count
                     # (none for one piece): the earlier part's, kept, would
                     # split the later text at ``|``.
-                    # A later part's own text is what the document now says.
-                    if SAID_ENTRY_KEY not in (rel.properties or {}):
-                        merged.pop(SAID_ENTRY_KEY, None)
+                    # A later part's own text is what the document now says,
+                    # but only for its own chunks: a cached chunk's entries
+                    # stay, and the other part's chunks record its text.
+                    old_props, new_props = current.properties or {}, rel.properties or {}
+                    if SAID_ENTRY_KEY in old_props or SAID_ENTRY_KEY in new_props:
+                        merged[SAID_ENTRY_KEY] = _said_entries(old_props) + _said_entries(new_props)
                     if "description" in (rel.properties or {}):
                         merged.pop(DESCRIPTION_COUNT_KEY, None)
                         if (rel.properties or {}).get(DESCRIPTION_COUNT_KEY) is not None:
@@ -489,6 +514,15 @@ class CachedChunkExtraction(ExtractionStrategy):
     async def extract(self, chunks: TextChunks, ontology: Ontology, ctx: Context) -> GraphData:
         """Split chunks into cached vs. new, rebuild the former from the
         graph, extract the latter with the inner strategy, and merge."""
+        if not self._reuse_stored_chunks:
+            self.cached_chunk_count = 0
+            self.extracted_chunk_count = len(chunks.chunks)
+            if ctx:
+                ctx.log(
+                    "update cache: the stored document has no content_hash, so its last "
+                    f"run was incomplete; extracting all {len(chunks.chunks)} chunk(s)"
+                )
+            return await self._inner.extract(chunks, ontology, ctx)
         try:
             old_by_hash, all_old_ids = await self._old_chunks_by_hash(
                 {c.uid for c in chunks.chunks}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -51,20 +52,36 @@ _LEADING_WORDS = frozenset(
         "among", "after", "before", "during", "since", "i", "we", "you", "they",
         "it", "this", "that", "these", "those", "there", "any", "all", "each",
         "every", "some", "count", "identify", "provide", "return", "get", "rank",
+        "où", "qué", "quién", "cuál", "cuándo", "cuánto", "dónde", "cómo",
     }
 )  # fmt: skip
 #: A quoted phrase: double or typographic quotes anywhere, or single quotes
 #: that open and close at word boundaries (not an apostrophe in "what's").
 _QUOTED_RE = re.compile(r"[\"“”]|(?<!\w)'[^'\n]+'(?!\w)")
-#: A name after the first word: Capitalized, ALL-CAPS (2+ chars) or mixed
-#: case (iPhone, eBay).
-_NAME_RE = re.compile(r"\b(?:[A-Z][a-z]+[A-Z]\w*|[A-Z][a-z]+|[A-Z][A-Z0-9]+|[a-z]+[A-Z]\w*)\b")
+#: A word that starts with a letter, in any script.
+_WORD_RE = re.compile(r"[^\W\d_]\w*")
 #: A trailing possessive: Amazon's, Amazon’s, the Smiths'.
 _POSSESSIVE_RE = re.compile(r"(?:['’]s|s['’])$")
 
 
+def _is_name(word: str) -> bool:
+    """Whether a word is name-shaped by Unicode case: Capitalized (Łódź),
+    ALL-CAPS (2+ chars) or mixed case (McDonald, iPhone, eBay)."""
+    if len(word) < 2:
+        return False
+    head, rest = word[0], word[1:]
+    if head.isupper():
+        if rest.isalpha() and rest.islower():
+            return True
+        if all(c.isupper() or c.isdigit() for c in rest):
+            return True
+        return rest[0].islower() and any(c.isupper() for c in rest)
+    return head.islower() and any(c.isupper() for c in rest)
+
+
 def _names_an_entity(text: str) -> bool:
     """Whether the question appears to name a specific entity."""
+    text = unicodedata.normalize("NFC", text)
     if _QUOTED_RE.search(text):
         return True
     parts = text.split(maxsplit=1)
@@ -74,10 +91,10 @@ def _names_an_entity(text: str) -> bool:
     # The first word is capitalized by grammar: a question or command word
     # (Capitalized or ALL-CAPS) is not a name; any other name-shaped first
     # word is.
-    if len(first) > 1 and _NAME_RE.fullmatch(first) and first.lower() not in _LEADING_WORDS:
+    if _WORD_RE.fullmatch(first) and _is_name(first) and first.lower() not in _LEADING_WORDS:
         return True
     rest = parts[1] if len(parts) > 1 else ""
-    return bool(_NAME_RE.search(rest))
+    return any(_is_name(w) for w in _WORD_RE.findall(rest))
 
 
 def all_paths() -> set[str]:

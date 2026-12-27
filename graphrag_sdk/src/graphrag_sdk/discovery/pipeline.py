@@ -943,19 +943,23 @@ async def discover_grounded(
     # fetch is the obvious case), so it runs in a worker thread to avoid
     # stalling the event loop while parallel trim calls / NER finishes.
     async def _build_entity(type_name: str) -> Entity | None:
-        base = await asyncio.to_thread(catalog.lookup, type_name)
-        if base is None:
-            logger.debug(
-                "grounded discovery: type %r detected but not in catalog (skipping)",
-                type_name,
-            )
-            return None
-        if llm is None or not base.properties:
-            return base
-        sample_chunks = chunks_by_type.get(type_name, [])[:_TRIM_CHUNKS_PER_TYPE]
-        if not sample_chunks:
-            return base
+        # The lookup is outbound work too, so one slot of the shared
+        # semaphore covers it and the trim that follows: concurrency= caps
+        # the requests in flight. Acquired once around both, a one-slot
+        # semaphore cannot deadlock on the nested trim.
         async with sem:
+            base = await asyncio.to_thread(catalog.lookup, type_name)
+            if base is None:
+                logger.debug(
+                    "grounded discovery: type %r detected but not in catalog (skipping)",
+                    type_name,
+                )
+                return None
+            if llm is None or not base.properties:
+                return base
+            sample_chunks = chunks_by_type.get(type_name, [])[:_TRIM_CHUNKS_PER_TYPE]
+            if not sample_chunks:
+                return base
             trimmed = await _trim_type_properties(
                 llm, type_name, base.properties, sample_chunks, max_retries
             )

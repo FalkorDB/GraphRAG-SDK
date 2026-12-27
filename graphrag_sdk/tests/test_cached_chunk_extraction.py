@@ -1536,19 +1536,22 @@ class TestRelationshipMergeUnion:
         assert props["fact"] == "corrected fact", "fresh extraction must win on properties"
         assert props["source_chunk_ids"] == ["newA", "newB"], "both provenances must survive"
 
-    def test_fresh_text_replaces_the_cached_chunks_said_entry(self):
-        """A cached write records its chunk's own entry, not the text it
-        replays. Merged with a fresh write, the fresh text is what the
-        document says now, so the entry goes."""
+    def test_a_fresh_write_keeps_the_cached_chunks_said_entries(self):
+        """A cached write records its chunks' own entries, not the text it
+        replays. Merged with a fresh write, the cached chunks keep their
+        entries and the fresh chunk records the fresh text."""
         cached = self._rel("edge text", ["newA"])
-        cached.properties["said_entry"] = ["own text", "", 0]
+        cached.properties["said_entry"] = [["newA", "own text", "", 0]]
         fresh = GraphData(nodes=[], relationships=[self._rel("fresh text", ["newB"])])
 
         (merged,) = CachedChunkExtraction._merge(
             [GraphData(nodes=[], relationships=[cached]), fresh]
         ).relationships
 
-        assert "said_entry" not in merged.properties
+        assert merged.properties["said_entry"] == [
+            ["newA", "own text", "", 0],
+            ["newB", "fresh text", None, 0],
+        ]
 
     def test_fresh_description_brings_its_own_piece_count(self):
         """A cached joined description carries its piece count. A fresh
@@ -1797,3 +1800,42 @@ class TestPerChunkFallbackScope:
         assert strategy.cached_chunk_count == 0, "both chunks must fall back"
         assert strategy.extracted_chunk_count == 2
         assert sorted(c.uid for c in inner.calls[0].chunks) == ["new-1", "new-2"]
+
+
+class TestIncompleteStoredDocument:
+    async def test_document_without_hash_is_extracted_again(self, ontology, ctx):
+        """CodeRabbit on #489: an ingest whose chunk extraction failed keeps the
+        chunk but withholds the content_hash. That chunk has no mention rows,
+        like a chunk that succeeded with no entities, so reusing it would report
+        no failure and the update cutover would stamp the hash."""
+        store = FakeGraphStore(
+            chunk_texts=[("old-1", "alpha")],
+            entity_rows=[
+                ChunkEntityRow(
+                    chunk_id="old-1",
+                    entity_id="alice__person",
+                    label="Person",
+                    name="Alice",
+                    type="Person",
+                    source_chunk_ids=["old-1"],
+                ),
+            ],
+        )
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1", reuse_stored_chunks=False)
+
+        await strategy.extract(TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx)
+
+        assert len(inner.calls) == 1
+        assert [c.uid for c in inner.calls[0].chunks] == ["new-1"]
+        assert (strategy.cached_chunk_count, strategy.extracted_chunk_count) == (0, 1)
+
+    async def test_reuse_stays_on_by_default(self, ontology, ctx):
+        store = FakeGraphStore(chunk_texts=[("old-1", "alpha")])
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1")
+
+        await strategy.extract(TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx)
+
+        assert inner.calls == []
+        assert strategy.cached_chunk_count == 1

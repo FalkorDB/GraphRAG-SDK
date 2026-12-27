@@ -272,9 +272,11 @@ class ChunkEntityRow(DataModel):
     recorded: bool = True
 
 
-#: On a RELATES write, never stored: a ``ChunkRelationshipRow.said`` entry
-#: for a cached chunk that replays the edge's current text. The write records
-#: that entry, not the text, which may be another document's.
+#: On a RELATES write, never stored: the ``ChunkRelationshipRow.said``
+#: entries of the cached chunks that replay the edge's current text, each as
+#: ``[chunk, fact, description, piece count]``, plus, merged with a fresh
+#: write, the fresh chunks' own text. The write records those entries, not
+#: the text, which may be another document's.
 SAID_ENTRY_KEY = "said_entry"
 
 
@@ -298,11 +300,12 @@ class ChunkRelationshipRow(DataModel):
     fact: str | None = None
     src_name: str | None = None
     tgt_name: str | None = None
-    #: What this chunk's own write of the edge said -- ``[fact, description,
-    #: piece count]`` (``''`` and 0 for none) -- when the edge recorded it.
-    #: The edge's ``fact`` and ``description`` are the last write's, which may
-    #: be another document's; a cached replay records this entry instead.
-    said: list[Any] | None = None
+    #: What this chunk's own writes of the edge said -- each as ``[fact,
+    #: description, piece count]`` (``''`` and 0 for none) -- when the edge
+    #: recorded them. The edge's ``fact`` and ``description`` are the last
+    #: write's, which may be another document's; a cached replay records
+    #: these entries instead.
+    said: list[list[Any]] | None = None
 
 
 # ── Schema Types ─────────────────────────────────────────────────
@@ -866,11 +869,14 @@ class GraphData(DataModel):
     - ``chunks_skipped``: chunks never attempted because the latency budget
       ran out first. A truncated run is *not* a healthy short one; this is
       how the caller tells them apart.
-    - ``failed_chunks``: uids whose entity extraction (step 1) raised. These
-      chunks produced no entities of their own.
+    - ``failed_chunks``: uids whose entity extraction (step 1) raised or came
+      back with a malformed ``entities`` field. These chunks produced no
+      entities of their own.
     - ``relation_failed_chunks``: uids whose entity extraction succeeded but
-      whose relationship extraction (step 2) failed. Their entities are in
-      the graph; their edges are not. Disjoint from ``failed_chunks``.
+      whose relationship extraction (step 2) failed or came back with a
+      malformed ``entities`` / ``relationships`` field. Their entities are in
+      the graph, and so are any records from the field that was valid; the
+      missing ones are not. Disjoint from ``failed_chunks``.
 
     Read the lists, not the entity counts: a successful extraction can
     legitimately yield zero entities (``chunks_attempted > 0``,

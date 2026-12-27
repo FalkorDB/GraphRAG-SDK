@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import unicodedata
 from collections.abc import Sequence
 from typing import Any, NamedTuple
@@ -16,6 +17,7 @@ from typing import Any, NamedTuple
 from graphrag_sdk.core.connection import FalkorDBConnection
 from graphrag_sdk.core.descriptions import (
     DESCRIPTION_COUNT_KEY,
+    DESCRIPTION_SEPARATOR,
     LEGACY_LIST_KEY,
     description_count,
     description_piece,
@@ -122,9 +124,10 @@ _JOIN_DESCRIPTION = (
 # A RELATES write that changes the edge's fact drops its embedding, which was
 # made from the old text: finalize() embeds only edges without one (#431).
 # Runs last, after a relationship-table write may have restored the old fact.
+# A FOREACH, not a WITH ... WHERE: every row must reach the count that follows.
 _DROP_STALE_FACT_EMBEDDING = (
-    " WITH r, prev_fact WHERE coalesce(r.fact, '') <> coalesce(prev_fact, '') "
-    "SET r.embedding = null"
+    " FOREACH (_ IN CASE WHEN coalesce(r.fact, '') <> coalesce(prev_fact, '') "
+    "THEN [1] ELSE [] END | SET r.embedding = null)"
 )
 
 
@@ -135,17 +138,32 @@ def _held(var: str) -> str:
     return f"{{descriptions: {var}.descriptions, {count}: {var}.{count}}}"
 
 
-def _mention_union(props: str) -> str:
+def _reported_count(result: Any, attempted: int) -> int:
+    """The number a write query's ``RETURN`` reports, at most ``attempted``.
+    An aggregate always returns a row, so a reply without a number is from a
+    store that does not count, and is read as everything written. So is no
+    reply at all (``None``), an empty row or a non-finite number, which a
+    custom connection may return."""
+    rows = getattr(result, "result_set", None)
+    row = rows[0] if isinstance(rows, list) and rows else None
+    value = row[0] if isinstance(row, list | tuple) and row else None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return attempted
+    return min(int(value), attempted)
+
+
+def _mention_union(props: str, carry: str = "") -> str:
     """What a mention-edge write does after its MERGE of ``r``: mark an edge
     it creates as this version's (``SAID_VERSION_KEY``; one that existed
     keeps what it had), set the write's ``props``, then combine its spans and
     descriptions with what the edge held, as a merge does
-    (``merge_query.mention_update``)."""
+    (``merge_query.mention_update``). ``carry`` (``", item"``) names a variable
+    the caller reads afterwards."""
     return (
         f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION} "
-        f"WITH r, {props} AS props, coalesce(r.spans, []) AS old_spans, "
+        f"WITH r{carry}, {props} AS props, coalesce(r.spans, []) AS old_spans, "
         f"{description_members('r')} AS old_ds "
-        "WITH r, props, old_spans, "
+        f"WITH r{carry}, props, old_spans, "
         f"{combined_descriptions('old_ds', 'props')} AS all_ds "
         f"SET r += props SET {mention_update('r', 'props')}"
     )
@@ -191,7 +209,7 @@ def _relates_said(said: str) -> tuple[str, str]:
     """Cypher recording what each RELATES write in one call said
     (``RELATES_SAID_KEYS``): the old lists and the edge's current fact to
     read before the write, and the SET items that replace the entries of the
-    writes' first source chunks, or add them. ``said`` is the
+    writes' source chunks, or add them. ``said`` is the
     ``_said_records`` map sent with the row; a row without one records
     nothing.
 
@@ -229,40 +247,49 @@ def _relates_said(said: str) -> tuple[str, str]:
 
 def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
     """What each input write of one RELATES edge said, before the writes are
-    folded into one row: the write's first source chunk, its fact,
+    folded into one row: for each of the write's source chunks, its fact,
     description and piece count (0 for none). Folding keeps only the last
     write's text, so recorded after it, every chunk of the call would have
     vouched for that text.
 
-    A later write from the same first chunk replaces an earlier one, keeping
-    its fact and description when it has none of its own. A write without a
+    A later write from the same chunk replaces an earlier one, keeping its
+    fact and description when it has none of its own. A write without a
     fact records null under ``f``, for ``_relates_said`` to fill in from its
     chunk's stored entry, else none. A write that carries ``SAID_ENTRY_KEY``
-    (a cached chunk replaying the edge's text) records that entry instead of
-    its text. A write without source chunks, or with neither a fact nor a
-    description, records nothing.
+    (cached chunks replaying the edge's text) records those entries instead
+    of its text, and nothing for a chunk without one: the text it replays
+    may be another document's. A write without source chunks, or with
+    neither a fact nor a description, records nothing.
     """
-    by_chunk: dict[str, tuple[Any, Any, int]] = {}
+    by_chunk: dict[str, list[tuple[Any, Any, int]]] = {}
     for props in writes:
-        chunks = props.get("source_chunk_ids") or []
+        entries = props.get(SAID_ENTRY_KEY)
+        if entries is not None:
+            replayed: dict[str, list[tuple[Any, Any, int]]] = {}
+            for cid, fact, description, count in entries:
+                replayed.setdefault(cid, []).append((fact, description, count or 0))
+            for cid, said in replayed.items():
+                by_chunk.pop(cid, None)
+                by_chunk[cid] = said
+            continue
         fact, description = props.get("fact"), props.get("description")
         count = props.get(DESCRIPTION_COUNT_KEY) or 0
-        entry = props.get(SAID_ENTRY_KEY)
-        if entry is not None:
-            fact, description, count = entry[0] or None, entry[1], entry[2] or 0
-        if not chunks or (fact is None and description is None):
+        if fact is None and description is None:
             continue
-        earlier = by_chunk.pop(chunks[0], None)
-        if fact is None and earlier is not None:
-            fact = earlier[0]
-        if description is None and earlier is not None:
-            description, count = earlier[1], earlier[2]
-        by_chunk[chunks[0]] = (fact, description, count)
+        for cid in props.get("source_chunk_ids") or []:
+            earlier = by_chunk.pop(cid, None)
+            f, d, n = fact, description, count
+            if f is None and earlier:
+                f = earlier[-1][0]
+            if d is None and earlier:
+                d, n = earlier[-1][1], earlier[-1][2]
+            by_chunk[cid] = [(f, d, n)]
+    records = [(cid, *entry) for cid, said in by_chunk.items() for entry in said]
     return {
-        "c": list(by_chunk),
-        "f": [v[0] for v in by_chunk.values()],
-        "d": [v[1] for v in by_chunk.values()],
-        "n": [v[2] for v in by_chunk.values()],
+        "c": [r[0] for r in records],
+        "f": [r[1] for r in records],
+        "d": [r[2] for r in records],
+        "n": [r[3] for r in records],
     }
 
 
@@ -1283,7 +1310,11 @@ class GraphStore:
                 run's edges look stale to that run's cleanup.
 
         Returns:
-            Number of relationships upserted.
+            Number of relationships upserted. One whose start or end node is
+            not in the graph is not written and not counted. A relationship-table
+            ingest that sees such a shortfall records it in ``incomplete_writes``
+            and skips :meth:`finalize_relationship_snapshot`, so no stale edges
+            are deleted on that run.
         """
         if not relationships:
             return 0
@@ -1369,7 +1400,9 @@ class GraphStore:
             writes: dict[tuple[str, str, Any], list[dict[str, Any]]] = {}
             for rel, sid, eid in cleaned_group:
                 props = self._clean_properties(rel.properties)
-                entry = props.pop(SAID_ENTRY_KEY, None)
+                props.pop(SAID_ENTRY_KEY, None)
+                # Read before cleaning, which drops an empty list.
+                entry = (rel.properties or {}).get(SAID_ENTRY_KEY)
                 # A blank signed property (a relationship table's empty cell,
                 # or a LIST cell with no items, which ``_clean_properties``
                 # drops) is sent as null, which ``SET r += ...`` removes;
@@ -1390,8 +1423,11 @@ class GraphStore:
                 rel_key = merge_key_value(props.get("rel_type", "")) if is_relates else ""
                 key = (sid, eid, rel_key)
                 if is_relates:
-                    said_props = dict(props)
-                    if entry:
+                    # Copies the lists, which folding extends in place.
+                    said_props = {
+                        k: list(v) if isinstance(v, list) else v for k, v in props.items()
+                    }
+                    if entry is not None:
                         said_props[SAID_ENTRY_KEY] = entry
                     writes.setdefault(key, []).append(said_props)
                 if key in folded:
@@ -1422,9 +1458,9 @@ class GraphStore:
             for start in range(0, len(rows), self._BATCH_SIZE):
                 batch = rows[start : start + self._BATCH_SIZE]
                 batch_data = [
-                    {"start_id": sid, "end_id": eid, "properties": props}
+                    {"start_id": sid, "end_id": eid, "properties": props, "weight": weight}
                     | ({"said": said} if said is not None else {})
-                    for _, sid, eid, props, said, _ in batch
+                    for _, sid, eid, props, said, weight in batch
                 ]
                 src_label, tgt_label = self._REL_LABEL_HINTS.get(
                     rel_type, ("__Entity__", "__Entity__")
@@ -1480,7 +1516,7 @@ class GraphStore:
                         f"MATCH (a:`{safe_src}` {{id: item.start_id}}), "
                         f"(b:`{safe_tgt}` {{id: item.end_id}}) "
                         f"MERGE (a)-[r:MENTIONED_IN]->(b) "
-                        f"{_mention_union('item.properties')}"
+                        f"{_mention_union('item.properties', ', item')}"
                     )
                 else:
                     query = (
@@ -1490,9 +1526,20 @@ class GraphStore:
                         f"MERGE (a)-[r:`{safe_rel_type}`]->(b) "
                         f"SET r += item.properties"
                     )
+                # A row whose MATCH finds no endpoint is dropped, not an error.
+                # DISTINCT: one that matches several nodes with its id counts once.
+                query += " WITH DISTINCT item RETURN sum(item.weight)"
+                attempted = sum(weight for *_, weight in batch)
                 try:
-                    await self._conn.query(query, {"batch": batch_data})
-                    count += sum(weight for *_, weight in batch)
+                    result = await self._conn.query(query, {"batch": batch_data})
+                    written = _reported_count(result, attempted)
+                    count += written
+                    if written < attempted:
+                        logger.warning(
+                            f"{attempted - written} of {attempted} [{safe_rel_type}] "
+                            f"relationship(s) not written: no start or end node "
+                            f"({safe_src}→{safe_tgt}) with the given id"
+                        )
                 except Exception as exc:
                     logger.warning(
                         f"Batch upsert failed for [{safe_rel_type}] "
@@ -1552,8 +1599,14 @@ class GraphStore:
                         if said is not None:
                             params["said"] = said
                         try:
-                            await self._conn.query(q, params)
-                            count += weight
+                            result = await self._conn.query(f"{q} RETURN count(r)", params)
+                            if _reported_count(result, 1):
+                                count += weight
+                            else:
+                                logger.warning(
+                                    f"Relationship {sid}-[{safe_fb_rel}]->{eid} not written: "
+                                    f"no such start or end node ({safe_fb_src}→{safe_fb_tgt})"
+                                )
                         except Exception as inner_exc:
                             logger.warning(
                                 f"Failed to upsert relationship "
@@ -2337,22 +2390,25 @@ class GraphStore:
         return rows
 
     @staticmethod
-    def _said_by_chunk(lists: Any) -> dict[str, list[Any]]:
-        """Each chunk's last entry in an edge's ``RELATES_SAID_KEYS`` lists,
-        as ``[fact, description, piece count]``; none for lists an earlier
-        version or a tampered edge left uneven."""
+    def _said_by_chunk(lists: Any) -> dict[str, list[list[Any]]]:
+        """Each chunk's entries in an edge's ``RELATES_SAID_KEYS`` lists, in
+        order, each as ``[fact, description, piece count]`` (a dedup merge can
+        leave a chunk several); none for lists an earlier version or a
+        tampered edge left uneven."""
         lists = list(lists)[:4] + [None] * (4 - len(lists))
         chunks, facts, descriptions, counts = (v if isinstance(v, list) else [] for v in lists)
         if not len(chunks) == len(facts) == len(descriptions) == len(counts):
             return {}
-        said: dict[str, list[Any]] = {}
+        said: dict[str, list[list[Any]]] = {}
         for cid, fact, description, count in zip(chunks, facts, descriptions, counts, strict=True):
             if isinstance(cid, str) and isinstance(fact, str) and isinstance(description, str):
-                said[cid] = [
-                    fact,
-                    description,
-                    count if isinstance(count, int) and not isinstance(count, bool) else 0,
-                ]
+                said.setdefault(cid, []).append(
+                    [
+                        fact,
+                        description,
+                        count if isinstance(count, int) and not isinstance(count, bool) else 0,
+                    ]
+                )
         return said
 
     async def get_relationships_for_chunks(
@@ -2657,6 +2713,15 @@ class GraphStore:
             "'(' + coalesce(r.src_name, a.name, a.id) + ', ' + coalesce(r.rel_type, '') "
             "+ ', ' + coalesce(r.tgt_name, b.name, b.id) + ')'"
         )
+        # A fact written as the bare form plus a description (one a dedup
+        # merge joined, or one rebuilt here) that holds a piece only removed
+        # entries said: a later description-only write left it in place.
+        tail = f"substring(coalesce(r.fact, ''), size({bare}) + 2)"
+        built_gone = (
+            f"(coalesce(r.fact, '') STARTS WITH {bare} + ': ' AND any(p IN [{tail}] + "
+            f"split({tail}, '{DESCRIPTION_SEPARATOR}') "
+            "WHERE p IN gone_pieces AND NOT p IN kept_pieces))"
+        )
         await self._conn.query(
             "UNWIND $ids AS eid "
             "MATCH (e:__Entity__ {id: eid})-[r:RELATES]-(:__Entity__) "
@@ -2673,13 +2738,14 @@ class GraphStore:
             "WITH a, b, r, [i IN kept | sc[i]] AS ids, [i IN kept | sf[i]] AS facts, "
             "[i IN kept | sd[i]] AS ds, [i IN kept | coalesce(sn[i], 0)] AS ns, "
             "[i IN gone | sf[i]] AS gone_facts, [i IN gone | sd[i]] AS gone_ds, held, "
-            "[p IN held WHERE p IN gone_pieces AND NOT p IN kept_pieces] AS dropped "
+            "[p IN held WHERE p IN gone_pieces AND NOT p IN kept_pieces] AS dropped, "
+            f"{built_gone} AS built_gone "
             "WITH a, b, r, ids, facts, ds, ns, dropped, "
             "[p IN held WHERE NOT p IN dropped] AS left, "
             "size(dropped) > 0 OR (size(held) = 0 AND '' IN gone_ds AND NOT '' IN ds) "
             "AS d_changed, "
-            "coalesce(r.fact, '') <> '' AND r.fact IN gone_facts AND NOT r.fact IN facts "
-            "AS fact_gone, "
+            "coalesce(r.fact, '') <> '' AND NOT r.fact IN facts "
+            "AND (r.fact IN gone_facts OR built_gone) AS fact_gone, "
             "[i IN range(0, size(facts) - 1) WHERE facts[i] <> ''] AS told "
             "WITH a, b, r, ids, facts, ds, ns, left, d_changed, fact_gone, told, "
             "CASE WHEN fact_gone AND size(told) > 0 THEN facts[told[size(told) - 1]] "
@@ -2703,7 +2769,7 @@ class GraphStore:
             "CASE WHEN fact_gone AND size(told) > 0 THEN facts[told[size(told) - 1]] "
             f"WHEN fact_gone THEN {bare} + "
             "CASE WHEN coalesce(new_d, '') <> '' THEN ': ' + coalesce(new_d, '') ELSE '' END "
-            "WHEN d_changed AND head IS NOT NULL THEN head + "
+            "WHEN d_changed AND head IS NOT NULL AND NOT r.fact IN facts THEN head + "
             "CASE WHEN coalesce(new_d, '') <> '' THEN ': ' + coalesce(new_d, '') ELSE '' END "
             "ELSE r.fact END AS new_f "
             f"SET r.{c} = ids, r.{f} = facts, r.{d} = ds, r.{n} = ns, "
