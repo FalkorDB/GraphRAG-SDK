@@ -76,6 +76,21 @@ def rag(embedder, small_ontology, mock_graph_store):
 # ── BackfillExecutor unit tests ─────────────────────────────────
 
 
+async def _within_deadline(coro, timeout=5.0):
+    """Await ``coro`` but fail (not hang) if it does not finish in time.
+
+    Unlike ``asyncio.wait_for``, this does not wait for the cancelled
+    coroutine to unwind, so it also bounds a hang caused by a worker that
+    swallows its cancellation.
+    """
+    task = asyncio.ensure_future(coro)
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    if not done:
+        task.cancel()
+        pytest.fail(f"did not finish within {timeout}s")
+    return task.result()
+
+
 class TestBackfillExecutor:
     @pytest.mark.asyncio
     async def test_marks_chunks_on_success(self, small_ontology, mock_graph_store):
@@ -195,12 +210,53 @@ class TestBackfillExecutor:
 
         before = asyncio.all_tasks()
         with pytest.raises(RuntimeError, match="source failed"):
-            await executor.run(
-                op_id="op:source-error",
-                chunks=chunks(),
-                prompt_builder=lambda c: "p",
-                parse_fn=lambda t, c: {},
-                merge_fn=merge_fn,
+            await _within_deadline(
+                executor.run(
+                    op_id="op:source-error",
+                    chunks=chunks(),
+                    prompt_builder=lambda c: "p",
+                    parse_fn=lambda t, c: {},
+                    merge_fn=merge_fn,
+                )
+            )
+        leftover = asyncio.all_tasks() - before
+        for task in leftover:
+            task.cancel()
+        assert not leftover, f"{len(leftover)} worker task(s) still pending"
+
+    @pytest.mark.asyncio
+    async def test_source_error_stops_worker_that_swallows_cancel(
+        self, small_ontology, mock_graph_store
+    ):
+        """A merge_fn that turns the cancellation into an ordinary error must
+        not keep its worker alive: run() still raises the source error."""
+        llm = MockLLM(responses=['{"results": {}}'])
+        executor = BackfillExecutor(llm, mock_graph_store, concurrency=1)
+        merging = asyncio.Event()
+
+        async def chunks():
+            yield ChunkContext(chunk_id="c1", chunk_text="", payload={}, ontology=small_ontology)
+            yield ChunkContext(chunk_id="c2", chunk_text="", payload={}, ontology=small_ontology)
+            await merging.wait()
+            raise RuntimeError("source failed")
+
+        async def merge_fn(parsed, ctx):
+            merging.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise RuntimeError("wrapped cancel")
+
+        before = asyncio.all_tasks()
+        with pytest.raises(RuntimeError, match="source failed"):
+            await _within_deadline(
+                executor.run(
+                    op_id="op:source-error-swallow",
+                    chunks=chunks(),
+                    prompt_builder=lambda c: "p",
+                    parse_fn=lambda t, c: {},
+                    merge_fn=merge_fn,
+                )
             )
         leftover = asyncio.all_tasks() - before
         for task in leftover:
@@ -438,9 +494,7 @@ class TestBackfillEntity:
         assert rel_call[0].start_node_id == node.id
 
     @pytest.mark.asyncio
-    async def test_an_attribute_named_description_stands_in_and_bookkeeping_is_skipped(
-        self, rag
-    ):
+    async def test_an_attribute_named_description_stands_in_and_bookkeeping_is_skipped(self, rag):
         """The model wrote no description: an attribute named "description"
         stands in, on the node and on the edge that records it. Attributes
         named like the SDK's own description bookkeeping are never written."""
