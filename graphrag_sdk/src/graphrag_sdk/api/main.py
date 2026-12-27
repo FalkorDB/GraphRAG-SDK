@@ -53,6 +53,7 @@ from graphrag_sdk.core.models import (
     Ontology,
     RagResult,
     RetrieverResult,
+    TextChunks,
     UpdateResult,
     ensure_no_pending_marker,
     reject_reserved_labels,
@@ -4800,6 +4801,15 @@ class GraphRAG:
                 loaded_document=loaded_document,
                 document_info=pending_doc_info,
             )
+            if not pipeline_result.chunks_indexed and not loaded_text.lstrip("\ufeff").strip():
+                # Empty text (an empty file) chunks to nothing and writes no
+                # Document, so write the pending one: the cutover then
+                # replaces the old content with an empty document. Non-empty
+                # text with no chunks (a chunker that dropped every passage)
+                # still fails the commit and keeps the old content.
+                await pipeline._build_lexical_graph(
+                    pipeline_result.document_info, TextChunks(), ctx
+                )
         except Exception:
             # Pipeline crashed before commit — pending is in WRITING state.
             # An incomplete extraction lands here too: the pipeline raises it

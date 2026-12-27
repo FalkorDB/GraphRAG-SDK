@@ -956,6 +956,11 @@ class TestBoundedPreview:
         path.write_text("# Title\n\nshort body")
         assert fs.sample_file(path, 1000) == ("# Title short body", 19, False)
 
+    def test_a_small_files_byte_order_mark_is_not_sampled(self, tmp_path):
+        path = tmp_path / "a.md"
+        path.write_bytes(b"\xef\xbb\xbf# Title\n\nshort body")
+        assert fs.sample_file(path, 1000) == ("# Title short body", 19, False)
+
     async def test_a_pdf_parses_only_its_middle_pages(self, tmp_path, monkeypatch):
         pytest.importorskip("pypdf")
         root = tmp_path / "pdfs"
@@ -1000,7 +1005,9 @@ class TestBoundedPreview:
         )
         held = []
         real = fs.middle_sample
-        monkeypatch.setattr(fs, "middle_sample", lambda text, n: held.append(len(text)) or real(text, n))
+        monkeypatch.setattr(
+            fs, "middle_sample", lambda text, n: held.append(len(text)) or real(text, n)
+        )
         path = tmp_path / "bomb.pdf"
         path.write_bytes(b"%PDF-1.4")
         sample, chars, estimated = fs.sample_file(path, 1000)
@@ -2007,6 +2014,12 @@ class TestDocumentFromBytes:
         assert doc.text == "# Title\n\nBody text.\n"
         assert doc.document_info.metadata["loader"] == "markdown"
         assert doc.elements and doc.document_info.path == "notes/a.md"
+
+    def test_a_byte_order_mark_changes_nothing(self):
+        data = b"# Title\n\nBody text.\n"
+        doc = fs.document_from_bytes("a.md", b"\xef\xbb\xbf" + data)
+        assert doc.text == data.decode()
+        assert doc.elements == fs.document_from_bytes("a.md", data).elements
 
     def test_text(self):
         doc = fs.document_from_bytes("q1.txt", b"plain\rtext")
