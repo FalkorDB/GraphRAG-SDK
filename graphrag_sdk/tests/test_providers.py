@@ -1119,6 +1119,45 @@ class TestLiteLLMEmbedder:
         assert mock_litellm.embedding.call_count == 2
         assert mock_litellm.aembedding.call_count == 2
 
+    @pytest.mark.asyncio
+    async def test_null_vector_is_not_stored(self):
+        """A null vector fails the batch; the text alone keeps an empty slot."""
+        vectors = {"first": [0.1], "second": None}
+
+        def response(**kwargs):
+            return _mock_litellm_embedding_response([vectors[t] for t in kwargs["input"]])
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], []]
+
+    @pytest.mark.asyncio
+    async def test_null_index_from_cache_is_retried_without_reading_the_cache(self):
+        """A null index is rejected like other bad indices, so the cache is bypassed."""
+
+        def response(**kwargs):
+            reply = _mock_litellm_embedding_response([[0.1], [0.2]][: len(kwargs["input"])])
+            if not kwargs.get("cache", {}).get("no-cache"):
+                reply.data[0]["index"] = None
+            return reply
+
+        mock_litellm = MagicMock()
+        mock_litellm.embedding.side_effect = response
+        mock_litellm.aembedding = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"litellm": mock_litellm}):
+            embedder = LiteLLMEmbedder(model="text-embedding-ada-002")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], [0.2]]
+        assert mock_litellm.embedding.call_count == 2
+
     def test_embed_documents_empty(self):
         mock_litellm = MagicMock()
         with patch.dict("sys.modules", {"litellm": mock_litellm}):
@@ -1344,6 +1383,24 @@ class TestOpenRouterEmbedder:
 
         assert sync_result == async_result == [[0.1], []]
 
+    @pytest.mark.asyncio
+    async def test_null_vector_is_not_stored(self):
+        """A null vector fails the batch; the text alone keeps an empty slot."""
+        vectors = {"first": [0.1], "second": None}
+
+        def response(**kwargs):
+            return _mock_openai_embedding_response([vectors[t] for t in kwargs["input"]])
+
+        mock_openai = MagicMock()
+        mock_openai.OpenAI.return_value.embeddings.create.side_effect = response
+        mock_openai.AsyncOpenAI.return_value.embeddings.create = AsyncMock(side_effect=response)
+        with patch.dict("sys.modules", {"openai": mock_openai}):
+            embedder = OpenRouterEmbedder(model="openai/text-embedding-3-small", api_key="k")
+            sync_result = embedder.embed_documents(["first", "second"])
+            async_result = await embedder.aembed_documents(["first", "second"])
+
+        assert sync_result == async_result == [[0.1], []]
+
     @pytest.mark.parametrize("bad", [0, -1])
     def test_rejects_non_positive_batch_size(self, bad):
         with pytest.raises(ValueError, match="batch_size"):
@@ -1443,3 +1500,28 @@ class TestOpenRouterEmbedder:
             embedder = OpenRouterEmbedder(model="text-embedding-ada-002", api_key="k")
             with pytest.raises(ImportError, match="pip install graphrag-sdk\\[openrouter\\]"):
                 embedder.embed_query("test")
+
+
+class TestVectorsInInputOrder:
+    @pytest.mark.parametrize(
+        "indexed",
+        [[(None, [0.1]), (1, [0.2])], [(0, [0.1]), (1, None)]],
+        ids=["null-index", "null-vector"],
+    )
+    def test_null_index_or_vector_is_a_transient_embedding_error(self, indexed):
+        from graphrag_sdk.core.providers._retry import (
+            is_transient_embedding_error,
+            vectors_in_input_order,
+        )
+
+        with pytest.raises(EmbeddingError) as excinfo:
+            vectors_in_input_order(indexed, 2)
+        assert is_transient_embedding_error(excinfo.value)
+
+    def test_response_error_is_transient_even_with_an_auth_code_in_the_message(self):
+        from graphrag_sdk.core.providers._retry import (
+            EmbeddingResponseError,
+            is_transient_embedding_error,
+        )
+
+        assert is_transient_embedding_error(EmbeddingResponseError("expected 401, got 400"))
