@@ -1632,6 +1632,55 @@ class TestIngestOfChangedDocument:
         assert await _document_chunk_texts(rag, "edited") == ["Acme Corp was audited."]
         assert await _entity_count(rag, "Dave") == 1
 
+    async def test_delete_waits_for_a_separate_running_ingest(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        # Deleting "old" orphans Dave, whom the running ingest of "fresh" has
+        # written but not yet linked: the delete's cleanup must wait for it.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp was audited by Dave.", document_id="old")
+
+        running = 0
+        writing = asyncio.Event()
+        seen_by_cleanups: list[int] = []
+        original_run = IngestionPipeline.run
+        original_cleanup = rag._run_post_cutover_cleanup
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            running += 1
+            writing.set()
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_cleanup(document_id, ctx):
+            if document_id == "old":
+                seen_by_cleanups.append(running)
+            return await original_cleanup(document_id, ctx)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_run_post_cutover_cleanup", watched_cleanup)
+
+        async def delete():
+            await writing.wait()
+            await rag.delete_document("old")
+
+        await asyncio.gather(
+            rag.ingest(text="Dave audits companies.", document_id="fresh"), delete()
+        )
+
+        assert seen_by_cleanups and max(seen_by_cleanups) == 0, seen_by_cleanups
+        assert await _entity_count(rag, "Dave") == 1
+
     async def test_ingest_that_waited_for_an_update_redecides(
         self, real_falkordb_rag_factory, scripted_llm, monkeypatch
     ):

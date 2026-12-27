@@ -1421,15 +1421,16 @@ class GraphRAGToolkit:
         ctx = ctx or self._new_ctx()
         failed_after_write = False
         if inp.text is not None:
-            # Text would replace a file's document, whether by reextract or by a
-            # plain ingest of changed text: refused either way.
-            await self._refuse_file_document(inp.document_id)
             from graphrag_sdk.api.main import GraphRAG
 
             # The id the SDK stores the text under, derived from the text
             # when none is given.
             doc_id = GraphRAG._resolve_document_id(None, inp.text, inp.document_id)
             async with self._hold_document(doc_id):
+                # Text would replace a file's document, whether by reextract or
+                # by a plain ingest of changed text: refused either way, also
+                # under an id derived from the text.
+                await self._refuse_file_document(doc_id)
                 if inp.reextract:
                     async with self._ingest_lock().exclusive():
                         result = await self._rag.update(

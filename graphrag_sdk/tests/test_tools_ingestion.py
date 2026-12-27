@@ -2417,6 +2417,15 @@ class TestTextReextractOfAFile:
         with pytest.raises(ToolError, match="was read from a file"):
             await toolkit(rag).ingest(text="replacement", document_id="doc", reextract=True)
 
+    async def test_a_file_under_the_id_derived_from_the_text_is_refused(self):
+        # A file ingested with an explicit id that a text without one derives.
+        rag = FakeRAG()
+        derived = GraphRAG._resolve_document_id(None, "replacement", None)
+        rag.records[derived] = DocumentRecord(path="/elsewhere/a.md", loader="markdown")
+        with pytest.raises(ToolError, match="was read from a file"):
+            await toolkit(rag).ingest(text="replacement")
+        assert not [c for c in rag.calls if c[0] in ("update", "ingest_text")]
+
     async def test_a_text_document_is_reextracted(self, corpus):
         rag = FakeRAG()
         rag.records["memo"] = DocumentRecord(path="memo")

@@ -5282,7 +5282,15 @@ class GraphRAG:
         if not document_id or not document_id.strip():
             raise ValueError("'document_id' must be a non-empty string")
         self._check_no_pending_marker(document_id)
+        # Held alone, as an update holds it: the orphan cleanup below would
+        # otherwise delete an entity an ingest beside it has written but not
+        # yet linked.
+        async with self._write_lock().exclusive():
+            return await self._delete_document(document_id, if_missing=if_missing)
 
+    async def _delete_document(
+        self, document_id: str, *, if_missing: Literal["error", "ignore"]
+    ) -> DeleteDocumentResult:
         # Phase 0: handle leftovers from any prior crashed op on this id.
         # Mirrors update()'s Phase 0 — without it, a fresh delete on a
         # doc that was mid-update or mid-delete would race the recovery.
