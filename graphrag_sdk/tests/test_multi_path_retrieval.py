@@ -1938,3 +1938,38 @@ class TestEntityAttributeLines:
             [],
         )
         assert self._entities(raw) == "## Key Entities\n- John Smith (dept: Sales)"
+
+
+class TestCypherRowCap:
+    """The text-to-Cypher path runs as many rows as the answer can show."""
+
+    @pytest.mark.parametrize(("max_cypher_out", "expected"), [(None, 25), (5, 25), (60, 60)])
+    async def test_max_rows_follows_max_cypher_out(
+        self,
+        monkeypatch,
+        mp_graph_store,
+        mp_vector_store,
+        mp_embedder,
+        mp_llm,
+        max_cypher_out,
+        expected,
+    ):
+        from graphrag_sdk.retrieval.strategies import multi_path
+
+        seen: dict = {}
+
+        async def fake_cypher(*args, **kwargs):
+            seen.update(kwargs)
+            return [], {}
+
+        monkeypatch.setattr(multi_path, "execute_cypher_retrieval", fake_cypher)
+        s = MultiPathRetrieval(
+            graph_store=mp_graph_store,
+            vector_store=mp_vector_store,
+            embedder=mp_embedder,
+            llm=mp_llm,
+            enable_cypher=True,
+        )
+        kwargs = {} if max_cypher_out is None else {"max_cypher_out": max_cypher_out}
+        await s.search("Who is Alice?", **kwargs)
+        assert seen["max_rows"] == expected

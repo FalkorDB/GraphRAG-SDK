@@ -113,6 +113,31 @@ class TestFiles:
         (corpus / "notes" / "draft [v2].md").write_text("Draft.")
         assert fs.resolve_files(root, ["notes/draft [v2].md"]) == ["notes/draft [v2].md"]
 
+    def test_listed_names_with_surrounding_spaces_are_taken_as_given(self, tmp_path):
+        folder = tmp_path / "root"
+        folder.mkdir()
+        (folder / "report.txt").write_text("Plain.")
+        (folder / " report.txt").write_text("Spaced.")
+        root = fs.resolve_root(folder)
+        assert fs.list_files(root) == [" report.txt", "report.txt"]
+        assert fs.resolve_files(root, [" report.txt"]) == [" report.txt"]
+        assert fs.read_confined(root, " report.txt") == b"Spaced."
+        (folder / " report.txt").unlink()
+        with pytest.raises(ToolError, match="No file"):
+            fs.resolve_files(root, [" report.txt"])
+
+    def test_globs_keep_surrounding_spaces(self, tmp_path):
+        folder = tmp_path / "root"
+        folder.mkdir()
+        (folder / "report.txt").write_text("Plain.")
+        (folder / " report.txt").write_text("Spaced.")
+        root = fs.resolve_root(folder)
+        assert fs.list_files(root, " report*.txt") == [" report.txt"]
+        assert fs.resolve_files(root, [" report*.txt"]) == [" report.txt"]
+        (folder / " report.txt").unlink()
+        with pytest.raises(ToolError, match="No supported file matches"):
+            fs.resolve_files(root, [" report*.txt"])
+
     def test_resolve_root(self, corpus, tmp_path):
         assert fs.resolve_root(corpus) == corpus.resolve()
         with pytest.raises(ValueError, match="not a directory"):
@@ -217,6 +242,15 @@ class TestFiles:
         assert fs.read_confined(root, "notes/b.md", 100) == b"x" * 100
         assert fs.read_confined(root, "notes/b.md") == b"x" * 100
 
+    def test_a_pdf_that_grows_past_the_cap_is_not_previewed(self, corpus, tmp_path, monkeypatch):
+        # The size check passed, then the file grew: its reader refuses it.
+        root = fs.resolve_root(corpus)
+        grown = tmp_path / "grown.pdf"
+        grown.write_bytes(b"%PDF-1.4" + b"x" * 92)
+        monkeypatch.setattr(fs, "open_confined", lambda *a, **k: grown.open("rb"))
+        with pytest.raises(ToolError, match="larger than max_file_bytes"):
+            fs.sample_confined(root, "grown.pdf", 1000, 10)
+
     def test_a_small_text_file_that_grew_is_sampled_from_its_window(self):
         import io
 
@@ -243,17 +277,62 @@ class TestFiles:
 
     def test_too_many_files_stops_at_the_first_one_over(self, corpus, monkeypatch):
         root = fs.resolve_root(corpus)
-        globs = []
-        list_files = fs.list_files
+        globs = set()
+        match_path = fs.match_path
 
-        def counting(root, pattern, *args, **kw):
-            globs.append(pattern)
-            return list_files(root, pattern, *args, **kw)
+        def counting(pattern, path):
+            globs.add(pattern)
+            return match_path(pattern, path)
 
-        monkeypatch.setattr(fs, "list_files", counting)
+        monkeypatch.setattr(fs, "match_path", counting)
         with pytest.raises(ToolError, match="at most 2"):
             fs.resolve_files(root, ["**/*", "notes/*"], max_files=2)
-        assert globs == ["**/*"]  # the second glob is never walked
+        assert globs == {"**/*"}  # the second glob is never matched
+
+    def test_the_root_is_walked_once_per_call(self, corpus, monkeypatch):
+        """200 copies of one glob, or many different globs, walk the files
+        root once, not once per glob."""
+        root = fs.resolve_root(corpus)
+        walks = []
+        real_walk = fs.os.walk
+
+        def counting(*args, **kwargs):
+            walks.append(args[0])
+            return real_walk(*args, **kwargs)
+
+        monkeypatch.setattr(fs.os, "walk", counting)
+        once = fs.resolve_files(root, ["**/*.md"])
+        assert len(walks) == 1
+        walks.clear()
+        assert fs.resolve_files(root, ["**/*.md"] * 200) == once
+        assert len(walks) == 1
+        walks.clear()
+        fs.resolve_files(root, ["**/*.md", "notes/*", "*.TXT", "**/*.MD"], max_files=50)
+        assert len(walks) == 1
+
+    def test_a_repeated_entry_is_read_once(self, corpus, monkeypatch):
+        root = fs.resolve_root(corpus)
+        calls = []
+        match_path = fs.match_path
+
+        def counting(pattern, path):
+            calls.append(pattern)
+            return match_path(pattern, path)
+
+        monkeypatch.setattr(fs, "match_path", counting)
+        fs.resolve_files(root, ["**/*.md"])
+        one = len(calls)
+        calls.clear()
+        fs.resolve_files(root, ["**/*.md", "**/*.MD", "**\\*.md"] * 60)
+        assert len(calls) == one
+
+    def test_too_many_globs_over_a_big_root_are_refused(self, corpus, monkeypatch):
+        root = fs.resolve_root(corpus)
+        files = len(fs.list_files(root))
+        monkeypatch.setattr(fs, "MAX_GLOB_CHECKS", files * 2)
+        fs.resolve_files(root, ["**/*.md", "notes/*"], max_files=50)
+        with pytest.raises(ToolError, match="3 globs over the .* too many"):
+            fs.resolve_files(root, ["**/*.md", "notes/*", "*.txt"], max_files=50)
 
     @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
     def test_links_to_hidden_or_unsupported_files_are_not_listed(self, corpus):
@@ -312,6 +391,7 @@ class TestRulePlanner:
         assert rule.match == "*.md" and rule.plan.chunker == "structural"
         assert rule.plan.extractor == planner_mod.DEFAULT_EXTRACTOR
         assert PlanRule.from_dict({}).match == "*"
+        assert PlanRule.from_dict({"match": " *.md "}).match == "*.md"
         with pytest.raises(ValueError, match="unknown plan rule key"):
             PlanRule.from_dict({"match": "*", "chunk": "fixed"})
         with pytest.raises(ValueError, match="unknown chunker"):
@@ -834,15 +914,103 @@ class TestBoundedPreview:
         assert f.sample.startswith("page4") and "page0" not in f.sample
         assert "page8" not in f.sample  # stopped after a few pages
 
-    def test_middle_pages_stop_once_the_sample_is_full(self):
-        read: list[int] = []
+    def test_a_sample_estimates_the_chars_of_all_pages(self):
+        # Two middle pages of 100 read (the reader stops once they fill the sample).
+        _, chars, estimated = fs._pages_sample(["x" * 400, "x" * 400], [400, 400], 100, 500)
+        assert estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
+        assert fs._pages_sample(["ab", "cd"], [2, 2], 2, 500) == ("ab cd", 6, False)
+        # A page cut by the reader counts at its length before the cut.
+        _, chars, _ = fs._pages_sample(["x" * 500], [5_000_000], 100, 500)
+        assert chars == 500_000_000
 
-        def page(i):
-            read.append(i)
-            return "x" * 400
+    def test_a_pdf_sample_holds_at_most_twice_max_chars_here(
+        self, tmp_path, monkeypatch, fake_pdf_library
+    ):
+        """A middle page that expands is cut in the reader, before this
+        process holds it; the estimate still counts all of it."""
+        fake_pdf_library(
+            fitz="""
+            class _Page:
+                def get_text(self, sort=False):
+                    return "y" * 5_000_000
 
-        _, chars, estimated = fs._middle_pages(100, page, 500)
-        assert read == [50, 51] and estimated and chars == 40_100  # (800 + 2) / 2 pages * 100
+            class _Doc:
+                def __len__(self):
+                    return 10
+
+                def __getitem__(self, i):
+                    return _Page()
+
+            def open(*args, **kwargs):
+                return _Doc()
+            """
+        )
+        held = []
+        real = fs.middle_sample
+        monkeypatch.setattr(fs, "middle_sample", lambda text, n: held.append(len(text)) or real(text, n))
+        path = tmp_path / "bomb.pdf"
+        path.write_bytes(b"%PDF-1.4")
+        sample, chars, estimated = fs.sample_file(path, 1000)
+        assert sample == "y" * 1000 and held == [1000]
+        assert estimated and chars == 50_000_000
+
+    async def test_preview_and_ingest_read_pdfs_in_a_child_process(self, tmp_path, monkeypatch):
+        """Both read a PDF in a child process (``sample_pdf_isolated``,
+        ``read_pdf_isolated``), never in this process."""
+        pytest.importorskip("pypdf")
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        calls = []
+
+        def recording(name):
+            real = getattr(pdf_loader, name)
+
+            def call(data, **kwargs):
+                calls.append((name, kwargs))
+                return real(data, **kwargs)
+
+            return call
+
+        for name in ("read_pdf_isolated", "sample_pdf_isolated"):
+            monkeypatch.setattr(fs, name, recording(name))
+        root = tmp_path / "pdfs"
+        root.mkdir()
+        _text_pdf(root / "r.pdf", 9)
+        result = await toolkit(FakeRAG(), root).preview_files()
+        assert result.files[0].sample.startswith("page4")
+        # max_chars: the preview default; max_bytes: max_file_bytes.
+        assert calls == [
+            (
+                "sample_pdf_isolated",
+                {"name": "r.pdf", "max_chars": 1000, "pages": 3, "max_bytes": 50 * 1024 * 1024},
+            )
+        ]
+        calls.clear()
+        doc = fs.document_from_bytes("r.pdf", (root / "r.pdf").read_bytes())
+        assert "page8" in doc.text and calls == [("read_pdf_isolated", {"name": "r.pdf"})]
+
+    async def test_a_pdf_whose_reader_hangs_is_an_error_not_a_hang(
+        self, tmp_path, monkeypatch, fake_pdf_library
+    ):
+        from graphrag_sdk.ingestion.loaders import pdf_loader
+
+        fake_pdf_library(
+            fitz="""
+            import time
+
+            def open(*args, **kwargs):
+                time.sleep(120)
+            """
+        )
+        monkeypatch.setattr(pdf_loader, "PDF_SAMPLE_SECONDS", 1)
+        monkeypatch.setattr(pdf_loader, "PDF_PARSE_SECONDS", 1)
+        root = tmp_path / "pdfs"
+        root.mkdir()
+        (root / "slow.pdf").write_bytes(b"%PDF-1.4 slow")
+        result = await toolkit(FakeRAG(), root).preview_files()
+        assert "took more than 1 s to read" in (result.files[0].error or "")
+        with pytest.raises(LoaderError, match="took more than 1 s to read"):
+            fs.document_from_bytes("slow.pdf", b"%PDF-1.4 slow")
 
 
 class TestFileSizeCap:
@@ -1646,6 +1814,140 @@ class TestOpenConfined:
             fs.open_confined(corpus, "notes/a.md", max_bytes=100)
 
 
+def _posix_opened_path(fd: int):
+    """What ``files._opened_path`` reads on Windows, read on POSIX: the open
+    file's path as the system names it now."""
+    import sys
+    from pathlib import Path
+
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+        return Path(raw.split(b"\0", 1)[0].decode())
+    return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="stands in for Windows on POSIX")
+class TestOpenConfinedWithoutDirFd:
+    """The Windows path, run on POSIX: the file is opened by name, then its
+    own path must be the path that was checked."""
+
+    @pytest.fixture(autouse=True)
+    def by_name(self, monkeypatch):
+        monkeypatch.setattr(fs, "_FD_WALK", False)
+        monkeypatch.setattr(fs, "_opened_path", _posix_opened_path)
+
+    @pytest.fixture
+    def root(self, corpus):
+        return fs.resolve_root(corpus)
+
+    @staticmethod
+    def swap_after_the_check(monkeypatch, swap):
+        """Run ``swap`` between the containment check and the open."""
+        check = fs._inside
+
+        def checked(root, path):
+            inside = check(root, path)
+            monkeypatch.setattr(fs, "_inside", check)
+            swap()
+            return inside
+
+        monkeypatch.setattr(fs, "_inside", checked)
+
+    @staticmethod
+    def folder_to(root, target):
+        def swap():
+            (root / "notes").rename(root / "old_notes")
+            (root / "notes").symlink_to(target, target_is_directory=True)
+
+        return swap
+
+    @pytest.fixture
+    def elsewhere(self, root):
+        folder = root.parent / "elsewhere"
+        folder.mkdir()
+        (folder / "b.md").write_text("OUTSIDE SECRET")
+        return folder
+
+    def test_reads_a_file_under_the_root(self, root):
+        assert fs.read_confined(root, "notes/b.md") == b"# Beta\n\nBeta body."
+
+    def test_without_the_check_a_swapped_folder_is_followed(self, root, elsewhere, monkeypatch):
+        # What the check is for: opening by name follows the link swapped in.
+        monkeypatch.setattr(fs, "_opened_path", lambda fd: None)
+        self.swap_after_the_check(monkeypatch, self.folder_to(root, elsewhere))
+        assert fs.read_confined(root, "notes/b.md") == b"OUTSIDE SECRET"
+
+    def test_a_folder_swapped_after_the_check_is_refused(self, root, elsewhere, monkeypatch):
+        self.swap_after_the_check(monkeypatch, self.folder_to(root, elsewhere))
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_a_leaf_swapped_after_the_check_is_refused(self, root, monkeypatch):
+        def swap():
+            (root / "notes" / "b.md").unlink()
+            (root / "notes" / "b.md").symlink_to(root.parent / "outside.md")
+
+        self.swap_after_the_check(monkeypatch, swap)
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_a_swap_to_a_hidden_file_inside_the_root_is_refused(self, root, monkeypatch):
+        def swap():
+            (root / "notes" / "b.md").unlink()
+            (root / "notes" / "b.md").symlink_to(root / ".secret.md")
+
+        self.swap_after_the_check(monkeypatch, swap)
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_a_link_swapped_in_before_the_open_is_refused(self, root):
+        # Swapped after canonical_file() validated the path, before the open:
+        # resolving the path now leads to the hidden file, under the root.
+        (root / "notes" / "b.md").unlink()
+        (root / "notes" / "b.md").symlink_to(root / ".secret.md")
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+    def test_an_unreadable_open_path_is_refused(self, root, monkeypatch):
+        def fail(fd):
+            raise OSError("no path")
+
+        monkeypatch.setattr(fs, "_opened_path", fail)
+        with pytest.raises(ToolError, match="no longer a file under the files root"):
+            fs.read_confined(root, "notes/b.md")
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        (r"\\?\C:\docs\a.md", r"C:\docs\a.md"),
+        (r"\\?\UNC\srv\share\a.md", r"\\srv\share\a.md"),
+        (r"C:\docs\a.md", r"C:\docs\a.md"),
+        ("/srv/docs/a.md", "/srv/docs/a.md"),
+    ],
+)
+def test_the_extended_length_prefix_is_dropped(path, expected):
+    assert fs._strip_extended_prefix(path) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="GetFinalPathNameByHandleW is Windows-only")
+def test_the_opened_path_is_spelled_as_the_validated_path(tmp_path):
+    # open_confined requires the opened file's path to be root / rel exactly,
+    # with root from resolve_root and rel from canonical_file.
+    root = fs.resolve_root(tmp_path)
+    (root / "Notes").mkdir()
+    (root / "Notes" / "A.md").write_text("x")
+    rel = fs.canonical_file(root, "notes/a.md")
+    fd = os.open(root / rel, os.O_RDONLY)
+    try:
+        assert fs._opened_path(fd) == root / rel
+    finally:
+        os.close(fd)
+    assert fs.read_confined(root, rel) == b"x"
+
+
 class TestDocumentFromBytes:
     def test_markdown_keeps_its_structure(self):
         doc = fs.document_from_bytes("notes/a.md", b"# Title\r\n\nBody text.\r\n")
@@ -1661,6 +1963,23 @@ class TestDocumentFromBytes:
     def test_non_utf8_is_a_loader_error(self):
         with pytest.raises(LoaderError, match="not UTF-8"):
             fs.document_from_bytes("bad.txt", b"\xff\xfe bad")
+
+    def test_a_pdf_is_read_within_the_pdf_limits(self, tmp_path, monkeypatch):
+        pytest.importorskip("pypdf")
+        from functools import partial
+
+        from graphrag_sdk.ingestion.loaders.pdf_loader import read_pdf_isolated
+
+        _text_pdf(tmp_path / "r.pdf", 3)
+        data = (tmp_path / "r.pdf").read_bytes()
+        assert "page2" in fs.document_from_bytes("r.pdf", data).text
+        monkeypatch.setattr(fs, "read_pdf_isolated", partial(read_pdf_isolated, max_pages=2))
+        # Refused as over the limit, not reported as a PDF that failed to parse.
+        with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has 3 pages, over max_pages=2\.$"):
+            fs.document_from_bytes("r.pdf", data)
+        monkeypatch.setattr(fs, "read_pdf_isolated", partial(read_pdf_isolated, max_chars=20))
+        with pytest.raises(LoaderError, match=r"^PDF 'r.pdf' has more than max_chars=20 "):
+            fs.document_from_bytes("r.pdf", data)
 
 
 class TestPreviewConfinement:

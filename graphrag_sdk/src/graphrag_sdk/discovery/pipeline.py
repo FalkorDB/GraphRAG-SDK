@@ -124,7 +124,7 @@ def _default_loader_for(source: str) -> LoaderStrategy:
     lower = source.lower()
     if lower.endswith(".pdf"):
         return PdfLoader()
-    if lower.endswith(".md"):
+    if lower.endswith((".md", ".markdown")):
         return MarkdownLoader()
     return TextLoader()
 
@@ -979,8 +979,16 @@ async def discover_grounded(
     # ``existing.merge(discovered)`` below.
     existing_labels = {e.label for e in existing.entities} if existing is not None else set()
     relation_scope = detected_types | existing_labels
-    # Same blocking-I/O concern as ``catalog.lookup`` above.
-    all_relations = await asyncio.to_thread(catalog.relations_among, relation_scope)
+    # The filter below keeps only relations touching a newly detected type,
+    # so with none detected the lookup cannot contribute anything. Skipping
+    # it keeps an empty corpus from failing on a cold or unreachable
+    # catalog (DBpediaCatalog's Schema.org fallback fetch is the obvious
+    # case) instead of returning the empty ontology the corpus implies.
+    if detected_types:
+        # Same blocking-I/O concern as ``catalog.lookup`` above.
+        all_relations = await asyncio.to_thread(catalog.relations_among, relation_scope)
+    else:
+        all_relations = []
     relations = [
         r
         for r in all_relations

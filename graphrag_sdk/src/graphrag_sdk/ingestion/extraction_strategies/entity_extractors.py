@@ -300,6 +300,15 @@ def label_for_type(raw_type: str, allowed_types: list[str]) -> str:
     return UNKNOWN_LABEL
 
 
+def _json_text(item: dict[str, Any], key: str) -> str:
+    """Return ``item[key]`` as stripped text, with a missing key or JSON null as "".
+
+    ``str(None)`` would turn an LLM's ``null`` into the literal text "None".
+    """
+    value = item.get(key)
+    return "" if value is None else str(value).strip()
+
+
 def _parse_confidence(item: dict[str, Any]) -> float | None:
     """Extract confidence from a prediction dict.
 
@@ -988,11 +997,11 @@ class LLMExtractor(EntityExtractor):
         for item in data:
             if not isinstance(item, dict):
                 continue
-            name = str(item.get("name", "")).strip()
+            name = _json_text(item, "name")
             if not is_valid_entity_name(name):
                 continue
-            raw_type = str(item.get("type", "")).strip()
-            description = str(item.get("description", "")).strip()
+            raw_type = _json_text(item, "type")
+            description = _json_text(item, "description")
 
             confidence = _parse_confidence(item)
             if confidence is not None and confidence < threshold:

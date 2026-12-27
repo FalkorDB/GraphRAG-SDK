@@ -80,9 +80,25 @@ class ColumnProfile:
         return self.total > 0 and self.filled == self.total and self.distinct == self.total
 
 
-# A leading zero followed by a digit: "02134", "00501". A number never keeps
-# one, so the value is a code, and reading it as a number would drop the zero.
-_ZERO_PADDED = re.compile(r"^\s*[-+]?0\d")
+# Text that parses as a number once its spaces are stripped, but is a code:
+# - a leading zero followed by a digit: "02134", "00501";
+# - an underscore, which Python allows between digits: "2024_01" is 202401;
+# - spaces between digits that do not group thousands: "+44 20 7946 0958".
+# A number never keeps any of them, so reading the value as one would lose them.
+_CODE = re.compile(r"^\s*[-+]?0\d|_|\d[ \u00a0]+\d")
+# "1 234 567", "1 234,5" and "1 234e3", as many European exports write a number.
+_SPACED_THOUSANDS = re.compile(
+    r"^\s*[-+]?(?!0)\d{1,3}([ \u00a0]\d{3})+([.,]\d+)?([eE][-+]?\d+)?\s*$"
+)
+# A code of digits alone. Since Python 3.11 "20240101_123456" also parses as a
+# date with a time, and a DATE would keep only its day. Matched on stripped text:
+# a trailing \s* would overlap with the spaces inside and backtrack quadratically.
+_DIGIT_CODE = re.compile(r"^[-+]?\d[\d_ \u00a0]*([.,]\d+)?$")
+
+
+def _is_code(value: str) -> bool:
+    """True when reading ``value`` as a number would lose part of it."""
+    return bool(_CODE.search(value)) and not _SPACED_THOUSANDS.match(value)
 
 
 # Digits with optional sign, separators and exponent, matched against stripped
@@ -122,14 +138,18 @@ def _types_holding(values: list[str]) -> frozenset[str]:
     if not filled:
         return frozenset(holding)
     # Zip codes, phone numbers and padded account codes parse as numbers and
-    # lose their leading zeros on the way. That is a code, not a quantity.
-    padded = any(_ZERO_PADDED.match(str(value)) for value in filled)
+    # lose their leading zeros or spaces on the way. That is a code, not a quantity.
+    codes = [str(value) for value in filled if _is_code(str(value))]
+    lossy = {"INTEGER", "FLOAT"} if codes else set()
+    if any(_DIGIT_CODE.match(code.strip()) for code in codes):
+        lossy.add("DATE")
     # A whole number past the int64 range is not an INTEGER FalkorDB can store,
     # and as a FLOAT it would round, so two distinct ids could load as one
     # value. Such a column stays STRING, which keeps every digit.
-    oversized = any(_is_oversized_integer(value) for value in filled)
+    if any(_is_oversized_integer(value) for value in filled):
+        lossy |= {"INTEGER", "FLOAT"}
     for candidate in _TYPE_ORDER:
-        if candidate == "STRING" or ((padded or oversized) and candidate in ("INTEGER", "FLOAT")):
+        if candidate == "STRING" or candidate in lossy:
             continue
         probe = Column("probe", candidate)
         try:

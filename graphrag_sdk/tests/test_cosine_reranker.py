@@ -35,6 +35,20 @@ class TestCosineReranker:
         # (exact match of query text)
         assert reranked.items[0].content == "Who is Alice?"
 
+    def test_negative_top_k_is_rejected(self):
+        """A negative limit is not a limit: -1 sliced off the last item only."""
+        with pytest.raises(ValueError, match="top_k must be zero or more"):
+            CosineReranker(embedder=MockEmbedder(dimension=8), top_k=-1)
+
+    async def test_zero_top_k_returns_no_items(self):
+        """Zero is a real limit: no item is returned, not every item."""
+        reranker = CosineReranker(embedder=MockEmbedder(dimension=8), top_k=0)
+        result = RetrieverResult(items=[RetrieverResultItem(content="Alice", score=0.5)])
+        ctx = Context(tenant_id="test")
+
+        reranked = await reranker.rerank("Who is Alice?", result, ctx)
+        assert reranked.items == []
+
     async def test_rerank_top_k_limits(self):
         embedder = MockEmbedder(dimension=8)
         reranker = CosineReranker(embedder=embedder, top_k=2)

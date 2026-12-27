@@ -411,6 +411,24 @@ class TestGraphExtractionStep2Parsing:
         ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
         assert len(rels) == 0  # "he" is in stoplist
 
+    def test_parse_null_fields_are_not_the_text_none(self):
+        content = json.dumps(
+            {
+                "entities": [
+                    {"name": "Alice", "type": "Person", "description": None},
+                    {"name": "Bob", "type": "Person", "description": "Engineer"},
+                    {"name": None, "type": "Person", "description": "No name"},
+                ],
+                "relationships": [
+                    {"source": "Alice", "target": "Bob", "type": "KNOWS", "description": None},
+                    {"source": None, "target": "Bob", "type": "KNOWS", "description": ""},
+                ],
+            }
+        )
+        ents, rels = GraphExtraction._parse_step2_response(content, ["Person"], "chunk-0")
+        assert [(e.name, e.description) for e in ents] == [("Alice", ""), ("Bob", "Engineer")]
+        assert [(r.source, r.target, r.description) for r in rels] == [("Alice", "Bob", "")]
+
     def test_parse_rejects_slash_types(self):
         content = json.dumps(
             {

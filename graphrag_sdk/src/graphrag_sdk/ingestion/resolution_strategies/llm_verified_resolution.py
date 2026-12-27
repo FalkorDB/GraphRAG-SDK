@@ -337,7 +337,8 @@ def _encoding():
 
 
 def _count_tokens(text: str) -> int:
-    return len(_encoding().encode(text))
+    # Entity text is document text: a literal <|endoftext|> counts as text.
+    return len(_encoding().encode(text, disallowed_special=()))
 
 
 # Asking about several pairs in one call is ~14x cheaper, but the single-pair

@@ -15,10 +15,10 @@ import logging
 import os
 import re
 import unicodedata
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
@@ -41,6 +41,7 @@ from graphrag_sdk.core.models import (
 from graphrag_sdk.core.providers import Embedder, LLMInterface
 from graphrag_sdk.ingestion.loaders.base import LoaderStrategy
 from graphrag_sdk.retrieval.strategies.multi_path import MultiPathRetrieval
+from graphrag_sdk.storage.ontology_store import OntologyStore
 from graphrag_sdk.tools import files as fs
 from graphrag_sdk.tools import graph_ops as ops
 from graphrag_sdk.tools.errors import ToolError
@@ -61,6 +62,7 @@ from graphrag_sdk.tools.models import (
     EvidenceRef,
     Fact,
     FinalizeReport,
+    IncompleteWrites,
     IngestedDocument,
     IngestResult,
     OntologyResult,
@@ -195,6 +197,31 @@ class _FixedPlan:
         return list(self._paths)
 
 
+_T = TypeVar("_T")
+
+
+async def _in_thread(func: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+    """``func(*args, **kwargs)`` in a worker thread, as :func:`asyncio.to_thread`
+    runs it, except that a cancel waits for the thread to finish.
+
+    A thread cannot be stopped. With ``to_thread`` alone a cancelled call
+    returns while its thread runs on, so the MCP server's
+    ``max_concurrent_calls`` slot is freed early, and a client could start
+    and cancel calls to run more file and PDF work at once than the limit
+    allows. Here the cancel goes on only once the thread is done.
+    """
+    work = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):  # cancelled again
+                await asyncio.wait({work})
+        if not work.cancelled():
+            work.exception()  # retrieved: the cancel wins, nothing is logged
+        raise
+
+
 class _ConfinedLoader(LoaderStrategy):
     """The default loader for a file, reading it only from inside the root.
 
@@ -222,11 +249,11 @@ class _ConfinedLoader(LoaderStrategy):
                     f"{Path(source).name!r} is not under the files root.",
                     hint="Pass paths relative to the files root.",
                 ) from None
-        data = await asyncio.to_thread(
+        data = await _in_thread(
             fs.read_confined, self._root, rel, self._max_bytes, root_id=self._root_id
         )
         # Parsed as its name says (a.md -> Markdown), like GraphRAG's default loaders.
-        doc = await asyncio.to_thread(fs.document_from_bytes, rel, data)
+        doc = await _in_thread(fs.document_from_bytes, rel, data)
         info = doc.document_info.model_copy(update={"path": source})
         return doc.model_copy(update={"document_info": info})
 
@@ -425,18 +452,133 @@ def _failed(rel: str, exc: BaseException) -> IngestedDocument:
     )
 
 
+def _incomplete(res: Any) -> IncompleteWrites | None:
+    """What an ingest or update result reports missing; ``None`` if nothing.
+
+    The pipeline does not raise when a model call fails or a write comes up
+    short: it keeps what it wrote, lists the shortfall in
+    ``metadata["incomplete_writes"]`` and withholds the content hash.
+    """
+    return IncompleteWrites.from_metadata(getattr(res, "metadata", None), res.chunks_indexed)
+
+
 def _ingested(path: str, res: Any, status: str, plan: dict[str, Any] | None) -> IngestedDocument:
     meta = getattr(res, "metadata", None) or {}
+    incomplete = _incomplete(res)
     return IngestedDocument(
         path=path,
         document_id=res.document_info.uid,
-        status=status,
+        status="incomplete" if incomplete is not None else status,
         chunks_indexed=res.chunks_indexed,
         nodes_created=res.nodes_created,
         relationships_created=res.relationships_created,
         plan=plan,
         pruned=PrunedTypes.from_report(meta.get("pruned")),
+        incomplete=incomplete,
     )
+
+
+def _incomplete_hint(out: IngestResult) -> str | None:
+    """Advice for documents stored with writes missing; ``None`` if there are none.
+
+    The counts say which chunks lost what, not why: entity extraction may run
+    on a local model, relation extraction may fail after an LLM answered the
+    entity step, and a chunk has no embedding whether the embedding call or
+    the vector write failed. State the counts and possible causes without
+    attributing a failure to a provider. The cause itself is in the server log.
+
+    A document stored incompletely has no content hash for this input (an
+    update removes it; an in-place ingest of new text may keep the earlier
+    text's), so ingesting it again does not skip it based on the content hash.
+    Text is retried with the same input, which takes the same path (in place,
+    or replacing with ``reextract``). A batch of files is retried with only
+    its incomplete files: repeating the whole batch with ``reextract`` would
+    extract the files that completed again and could leave them short in turn.
+    """
+    stored = [(d.incomplete, d.chunks_indexed) for d in out.documents if d.incomplete is not None]
+    if out.incomplete is not None:
+        stored.append((out.incomplete, out.chunks_indexed))
+    if not stored:
+        return None
+    what = "The document was" if out.document_id is not None else f"{len(stored)} file(s) were"
+    hints = [f"{what} stored incompletely (see incomplete)."]
+    chunks = sum(n for _, n in stored)
+    entities = sum(i.extraction_failed for i, _ in stored)
+    relations = sum(i.relations_failed for i, _ in stored)
+    embeddings = sum(i.not_embedded for i, _ in stored)
+    skipped = sum(i.chunks_skipped for i, _ in stored)
+    lost = []
+    if entities:
+        lost.append(f"entity extraction failed for {entities} of {chunks} chunk(s)")
+    if relations:
+        lost.append(f"relation extraction failed for {relations} of {chunks} chunk(s)")
+    if embeddings:
+        lost.append(f"{embeddings} of {chunks} chunk(s) were not embedded")
+    if skipped:
+        lost.append(f"extraction skipped {skipped} chunk(s) because of the latency budget")
+    if out.document_id is not None:
+        again = "call ingest again with the same input"
+    else:
+        incomplete = [d.path for d in out.documents if d.incomplete is not None]
+        files = ", ".join(repr(p) for p in incomplete[:10])
+        if len(incomplete) > 10:
+            files += f" and {len(incomplete) - 10} more"
+        again = (
+            f"call ingest again with only the incomplete file(s) ({files}); "
+            "reextract is not needed, and the files that completed need no retry"
+        )
+    if not lost:
+        hints.append(f"Some graph writes came up short; {again}.")
+        return " ".join(hints)
+    summary = "; ".join(lost)
+    hints.append(f"{summary[0].upper()}{summary[1:]}.")
+    if skipped:
+        hints.append("Allow more time for extraction before retrying.")
+        if not (entities or relations or embeddings):
+            return " ".join([*hints, f"Then {again}."])
+    # A document of this call stored in full shows the setup works, if it had
+    # chunks: an empty one made no model calls.
+    complete = any(
+        d.status in ("ingested", "reextracted", "updated") and d.chunks_indexed > 0
+        for d in out.documents
+    )
+    every_entity = 0 < chunks <= entities
+    # Only the relation count: a chunk whose entity step failed still gets a
+    # relation step, which may have succeeded.
+    every_relation = 0 < chunks <= relations
+    every_embedding = 0 < chunks <= embeddings
+    if not complete and (every_entity or every_embedding):
+        causes = []
+        if every_entity:
+            causes.append(
+                "the local entity extractor or the model provider (API key, model, quota)"
+            )
+        elif every_relation:
+            causes.append("the model provider refusing calls (API key, model, quota)")
+        if every_embedding:
+            causes.append(
+                "the embedding provider refusing calls or the database refusing the vector writes"
+            )
+        hints.append(
+            "A failure on every chunk points to the setup rather than a passing problem: "
+            f"possible causes include {', or '.join(causes)}. Check the server log for the cause. "
+            f"Tell the user; once it is fixed, {again}."
+        )
+    elif not complete and every_relation:
+        hints.append(
+            "Relation extraction failed on every chunk. With entities from a local model "
+            "(the default) that can be the model provider refusing calls (API key, model, "
+            "quota); with an LLM extractor the model answered the entity step and is "
+            "rejecting these requests instead. The server log has the cause. To complete "
+            f"it, {again}; if it fails the same way, tell the user."
+        )
+    else:
+        hints.append(
+            "A failure on some chunks is usually passing (a rate limit, an unusable answer; "
+            f"the server log has the cause). To complete it, {again}; tell the user if it "
+            "keeps failing."
+        )
+    return " ".join(hints)
 
 
 class GraphRAGToolkit:
@@ -580,17 +722,30 @@ class GraphRAGToolkit:
         Derives ``graph_name = f"{base_config.graph_name}__{tenant_id}"`` and
         constructs a dedicated GraphRAG the toolkit owns (closed by
         :meth:`aclose` / ``async with``).
+
+        A tenant ID of ``ontology``, or one ending in ``__ontology``, is
+        refused: its graph name would be another graph's ontology graph
+        (``<graph>__ontology``): tenant ``acme__ontology`` would read and
+        write tenant ``acme``'s ontology, and tenant ``ontology`` the base
+        graph's.
         """
         if not _TENANT_RE.fullmatch(tenant_id):
             raise ValueError(
                 "tenant_id must match ^[A-Za-z0-9_-]{1,64}$ (it becomes part "
                 f"of the graph name); got {tenant_id!r}"
             )
+        graph_name = f"{base_config.graph_name}__{tenant_id}"
+        suffix = OntologyStore.ONTOLOGY_GRAPH_SUFFIX
+        if graph_name.endswith(suffix):
+            owner = graph_name[: -len(suffix)]
+            raise ValueError(
+                f"tenant_id {tenant_id!r} would name the graph {graph_name!r}, which "
+                f"holds the ontology of the graph {owner!r}. A tenant ID may not be "
+                f"{suffix.lstrip('_')!r} or end in {suffix!r}."
+            )
         from graphrag_sdk.api.main import GraphRAG  # local import: avoid cycle
 
-        config = dataclasses.replace(
-            base_config, graph_name=f"{base_config.graph_name}__{tenant_id}"
-        )
+        config = dataclasses.replace(base_config, graph_name=graph_name)
         rag = GraphRAG(
             connection=config,
             llm=llm,
@@ -1016,7 +1171,7 @@ class GraphRAGToolkit:
         # Checked off the event loop, so a long answer does not stall other
         # sessions, against a copy that evidence added meanwhile cannot change.
         ledger = self._ledger.snapshot()
-        checked = await asyncio.to_thread(ground_answer, inp.answer, ledger)
+        checked = await _in_thread(ground_answer, inp.answer, ledger)
         sources = [
             EvidenceRef(n=ev.n, tool=ev.tool, kind=ev.kind, content=ev.content, source=ev.source)
             for ev in checked.citations(ledger)
@@ -1093,7 +1248,7 @@ class GraphRAGToolkit:
         root = self._require_root("preview_files")
         inp = PreviewFilesInput(pattern=pattern, offset=offset, limit=limit, max_chars=max_chars)
         try:
-            rels = await asyncio.to_thread(fs.list_files, root, inp.pattern)
+            rels = await _in_thread(fs.list_files, root, inp.pattern)
         except ValueError as exc:
             raise ToolError(str(exc), hint="Use a glob relative to the files root.") from None
         types: dict[str, int] = {}
@@ -1109,8 +1264,8 @@ class GraphRAGToolkit:
             real = None
             async with gate:
                 try:
-                    real = await asyncio.to_thread(fs.canonical_file, root, rel)
-                    text, chars, estimated, size = await asyncio.to_thread(
+                    real = await _in_thread(fs.canonical_file, root, rel)
+                    text, chars, estimated, size = await _in_thread(
                         fs.sample_confined,
                         root,
                         real,
@@ -1119,7 +1274,7 @@ class GraphRAGToolkit:
                         root_id=self._files_root_id,
                     )
                 except Exception as exc:  # one unreadable file must not fail the page
-                    size = 0 if real is None else await asyncio.to_thread(_lstat_size, root, real)
+                    size = 0 if real is None else await _in_thread(_lstat_size, root, real)
                     return DocSample(path=rel, type=kind, size_bytes=size, error=_file_error(exc))
             return DocSample(
                 path=rel,
@@ -1339,13 +1494,15 @@ class GraphRAGToolkit:
                     )
                 unchanged = (result.metadata or {}).get("skipped_unchanged")
                 status = "unchanged" if unchanged else "ingested"
+            incomplete = _incomplete(result)
             out = IngestResult(
                 document_id=result.document_info.uid,
-                status=status,
+                status="incomplete" if incomplete is not None else status,
                 chunks_indexed=result.chunks_indexed,
                 nodes_created=result.nodes_created,
                 relationships_created=result.relationships_created,
                 pruned=PrunedTypes.from_report(result.metadata.get("pruned")),
+                incomplete=incomplete,
             )
         else:
             out, failed_after_write = await self._ingest_files(
@@ -1354,7 +1511,7 @@ class GraphRAGToolkit:
         # Only a document written needs a finalize: an unchanged one or a file
         # refused before writing does not, but a file that failed later may
         # have left nodes behind.
-        written = ("ingested", "reextracted", "updated")
+        written = ("ingested", "reextracted", "updated", "incomplete")
         wrote = out.status in written or any(d.status in written for d in out.documents)
         wrote = wrote or failed_after_write
         finalize_error = None
@@ -1407,7 +1564,7 @@ class GraphRAGToolkit:
                 or os.path.isabs(record.path or "")
             )
             if record is not None and not from_file and self._files_root is not None:
-                from_file = await asyncio.to_thread(_names_file, self._files_root, document_id)
+                from_file = await _in_thread(_names_file, self._files_root, document_id)
         if from_file:
             message = (
                 f"Document id {document_id!r} starts with 'file:', which is kept for files."
@@ -1489,8 +1646,8 @@ class GraphRAGToolkit:
         try:
             # A file's document id ("file:a.md") is accepted as its path, but a
             # real path that starts with "file:" is taken as given.
-            entries = await asyncio.to_thread(_strip_file_ids, root, entries)
-            rels = await asyncio.to_thread(fs.resolve_files, root, entries)
+            entries = await _in_thread(_strip_file_ids, root, entries)
+            rels = await _in_thread(fs.resolve_files, root, entries)
             # Sources are paths relative to the root; document ids are those
             # paths under FILE_ID_PREFIX, so text cannot take a file's id.
             planner = RuleBasedIngestionPlanner(
@@ -1499,7 +1656,7 @@ class GraphRAGToolkit:
             )
         except ValueError as exc:
             raise ToolError(str(exc), hint="Fix the plan rules.") from None
-        await asyncio.to_thread(fs.check_sizes, root, rels, self._max_file_bytes)
+        await _in_thread(fs.check_sizes, root, rels, self._max_file_bytes)
         loader = _ConfinedLoader(root, self._max_file_bytes, self._files_root_id)
         errors: list[BaseException] = []
         found: dict[str, IngestedDocument] = {}
@@ -1626,6 +1783,9 @@ class GraphRAGToolkit:
 
     def _ingest_hint(self, out: IngestResult) -> str | None:
         hints: list[str] = []
+        incomplete = _incomplete_hint(out)
+        if incomplete:
+            hints.append(incomplete)
         if out.failed:
             hints.append(f"{out.failed} file(s) failed; see each document's error.")
         if out.pruned is not None and out.pruned.missing_types:

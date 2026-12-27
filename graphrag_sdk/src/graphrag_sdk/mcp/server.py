@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import sys
 import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -195,6 +196,21 @@ def guide_for(toolkit: GraphRAGToolkit) -> str:
 MAX_RESULT_CHARS = 40_000
 # Evidence ledgers kept for HTTP sessions identified only by id.
 MAX_SESSIONS = 1024
+#: Most SSE connections served at once; one more is answered ``503``.
+MAX_CONNECTIONS = 32
+#: Most tool calls run at once, across all clients; one more is answered at
+#: once with a "busy" error, so the client can try again.
+MAX_CONCURRENT_CALLS = 16
+#: Most bytes of one SSE message POST (a tool call's JSON: an ``ingest`` of
+#: 200,000 characters, each sent as a ``\\uXXXX`` pair, fits); a larger body
+#: is answered ``413`` before it is read whole.
+MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+#: Most SSE message POSTs being read or handed to their stream at once; one
+#: more is answered ``503`` before its body is read.
+MAX_PENDING_MESSAGES = 64
+#: Most seconds an SSE message POST may take to send its whole body; past
+#: it, ``408``. Read when the SSE app is built.
+MESSAGE_READ_SECONDS = 30.0
 _LONG_STRING_CHARS = 1000
 
 
@@ -436,6 +452,157 @@ class _ToolFailed(Exception):
     """Raised inside an mcp 1.x handler so the client receives isError."""
 
 
+def _check_limit(name: str, value: int | None) -> int | None:
+    """``value`` if it is a positive whole number or ``None`` (no limit)."""
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"{name} must be a positive whole number or None, not {value!r}.")
+    return value
+
+
+async def _send_busy(send: Any) -> None:
+    """Answer an HTTP request ``503 Service Unavailable``."""
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 503,
+            "headers": [(b"content-type", b"text/plain"), (b"retry-after", b"5")],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"Too many connections"})
+
+
+async def _send_refusal(
+    send: Any, status: int, text: bytes, *, retry: bool = False, allow: bytes | None = None
+) -> None:
+    """Answer a request whose body was not read, and close its connection."""
+    headers = [(b"content-type", b"text/plain"), (b"connection", b"close")]
+    if retry:
+        headers.append((b"retry-after", b"5"))
+    if allow is not None:
+        headers.append((b"allow", allow))
+    await send({"type": "http.response.start", "status": status, "headers": headers})
+    await send({"type": "http.response.body", "body": text})
+
+
+def _content_length(scope: Mapping[str, Any]) -> int | None:
+    for name, value in scope.get("headers", ()):
+        if name.lower() == b"content-length":
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+class _MessageLimits:
+    """The SSE message endpoint behind limits that apply before MCP reads a byte.
+
+    Any other method than POST is answered ``405`` with ``Allow: POST``, as
+    the transport (``mcp`` 2.4) answers it, and before the header check made
+    for a POST. A POST whose headers the transport would refuse (``check_headers``:
+    Content-Type, and Host and Origin on a loopback server) is answered
+    before it takes a place or a byte of its body is read. At most
+    ``max_pending`` POSTs are read or handed to their stream at once (one
+    more is answered ``503``), a body may hold at most ``max_bytes``
+    (``413``, from its Content-Length or as it arrives) and must arrive whole
+    within ``read_seconds`` (``408``). ``max_concurrent_calls`` applies only
+    once MCP has parsed a message into a tool call, so without these a client
+    could hold any number of large or slow bodies in memory first.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        max_bytes: int | None,
+        max_pending: int | None,
+        read_seconds: float | None,
+        check_headers: Callable[[Any], Awaitable[Any]] | None = None,
+    ) -> None:
+        self._app = app
+        self._check_headers = check_headers
+        self._max_bytes = max_bytes
+        self._max_pending = max_pending
+        self._read_seconds = read_seconds
+        self.pending = 0  # on the server's event loop: no await between check and count
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+        if scope.get("method") != "POST":
+            await _send_refusal(send, 405, b"Method Not Allowed", allow=b"POST")
+            return
+        if self._check_headers is not None:
+            refusal = await self._check_headers(scope)
+            if refusal is not None:
+                await _send_refusal(send, refusal.status_code, bytes(refusal.body))
+                return
+        if self._max_pending is not None and self.pending >= self._max_pending:
+            logger.warning(
+                "Refused an MCP message: already reading max_pending_messages=%d.",
+                self._max_pending,
+            )
+            await _send_refusal(send, 503, b"Too many messages in flight", retry=True)
+            return
+        self.pending += 1
+        try:
+            body = await self._read(scope, receive, send)
+            if body is None:
+                return
+            sent = False
+
+            async def replay() -> Any:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await self._app(scope, replay, send)
+        finally:
+            self.pending -= 1
+
+    async def _read(self, scope: Any, receive: Any, send: Any) -> bytes | None:
+        """The whole body, or ``None`` once the request was answered or left."""
+        import anyio
+
+        limit = self._max_bytes
+        declared = _content_length(scope)
+        if limit is not None and declared is not None and declared > limit:
+            await self._too_large(send)
+            return None
+        # One buffer, not a list of the pieces: a body sent a byte at a time
+        # took 90 MiB per MiB as a million small bytes objects.
+        body = bytearray()
+        with anyio.move_on_after(self._read_seconds) as deadline:
+            while True:
+                message = await receive()
+                if message["type"] == "http.disconnect":
+                    return None
+                chunk = message.get("body", b"")
+                if limit is not None and len(body) + len(chunk) > limit:
+                    break
+                body += chunk
+                if not message.get("more_body", False):
+                    return bytes(body)
+        if deadline.cancelled_caught:
+            logger.warning(
+                "Refused an MCP message: its body took more than %g s to arrive.",
+                self._read_seconds,
+            )
+            await _send_refusal(send, 408, b"Message body not received in time")
+        else:
+            await self._too_large(send)
+        return None
+
+    async def _too_large(self, send: Any) -> None:
+        logger.warning(
+            "Refused an MCP message: its body is over max_message_bytes=%d.", self._max_bytes
+        )
+        await _send_refusal(send, 413, b"Message body too large")
+
+
 def bearer_token_guard(app: ASGIApp, token: str) -> ASGIApp:
     """Wrap an ASGI app so every HTTP request must send ``Authorization: Bearer <token>``.
 
@@ -522,6 +689,22 @@ class GraphRAGMCPServer:
             50 MiB); passed to :class:`GraphRAGToolkit`.
         instructions: Server instructions sent to the client; defaults to
             :func:`guide_for` the served tools.
+        max_connections: Most SSE connections served at once (default 32);
+            one more is answered ``503`` before any session is made for it.
+            ``None`` lifts the limit.
+        max_concurrent_calls: Most tool calls run at once across all clients
+            and transports (default 16); one more is answered at once with
+            a "busy" error, so the client can try again. It also bounds the
+            database, model and file work the calls start. ``None`` lifts
+            the limit.
+        max_message_bytes: For SSE: most bytes of one message POST (default
+            4 MiB); a larger one is answered ``413`` before MCP reads it.
+            ``None`` lifts the limit.
+        max_pending_messages: For SSE: most message POSTs being read or
+            handed to their stream at once (default 64); one more is answered
+            ``503``. A body must also arrive whole within
+            :data:`MESSAGE_READ_SECONDS` (30), or ``408``. ``None`` lifts
+            the limit.
     """
 
     def __init__(
@@ -537,7 +720,19 @@ class GraphRAGMCPServer:
         plan_limits: Mapping[str, Any] | None = None,
         max_file_bytes: int | None = MAX_FILE_BYTES,
         instructions: str | None = None,
+        max_connections: int | None = MAX_CONNECTIONS,
+        max_concurrent_calls: int | None = MAX_CONCURRENT_CALLS,
+        max_message_bytes: int | None = MAX_MESSAGE_BYTES,
+        max_pending_messages: int | None = MAX_PENDING_MESSAGES,
     ) -> None:
+        self._max_connections = _check_limit("max_connections", max_connections)
+        self._max_concurrent_calls = _check_limit("max_concurrent_calls", max_concurrent_calls)
+        self._max_message_bytes = _check_limit("max_message_bytes", max_message_bytes)
+        self._max_pending_messages = _check_limit("max_pending_messages", max_pending_messages)
+        # Counted on the event loop the server runs on: no await between a
+        # check and its count, so no lock is needed.
+        self._open_connections = 0
+        self._calls_running = 0
         self._rag = rag
         self._name = name
         self._auth_token = auth_token or None
@@ -644,7 +839,31 @@ class GraphRAGMCPServer:
     async def call_tool(
         self, name: str, arguments: dict[str, Any] | None, session: Any = None
     ) -> tuple[str, bool]:
-        """Run tool ``name`` for ``session``; returns ``(text, is_error)``."""
+        """Run tool ``name`` for ``session``; returns ``(text, is_error)``.
+
+        With ``max_concurrent_calls`` calls already running, the call is not
+        run: it is answered at once with an error saying to try again.
+        """
+        limit = self._max_concurrent_calls
+        if limit is not None and self._calls_running >= limit:
+            logger.warning(
+                "Refused MCP tool call %s: already running max_concurrent_calls=%d.", name, limit
+            )
+            calls = f"{limit} tool call" + ("s" if limit != 1 else "")
+            busy = ToolError(
+                f"The server is busy: it is running {calls}, as many as it runs at once.",
+                hint="Wait for one of your calls to finish, then try again.",
+            )
+            return str(busy), True
+        self._calls_running += 1
+        try:
+            return await self._run_tool(name, arguments, session)
+        finally:
+            self._calls_running -= 1
+
+    async def _run_tool(
+        self, name: str, arguments: dict[str, Any] | None, session: Any
+    ) -> tuple[str, bool]:
         toolkit = self._session_toolkit(session)
         first = toolkit.ledger.next_number
         try:
@@ -723,7 +942,14 @@ class GraphRAGMCPServer:
         return server
 
     async def run(self, transport: Transport = "stdio", **kwargs: Any) -> None:
-        """Run the server over the given transport until the client disconnects."""
+        """Run the server over the given transport until the client disconnects.
+
+        For ``"sse"`` the keyword arguments are ``host``, ``port``, and
+        ``ssl_certfile`` / ``ssl_keyfile`` to serve HTTPS (the key file may be
+        left out when the certificate file holds the key). Off localhost the
+        bearer token is the only credential, so serving plain HTTP there logs
+        a warning: anyone on the network path could read and replay it.
+        """
         _require_mcp()
         server = self._build_server()
         init_options = server.create_initialization_options()
@@ -745,11 +971,23 @@ class GraphRAGMCPServer:
         *,
         host: str = "127.0.0.1",
         port: int = 8080,
-    ) -> None:  # pragma: no cover - network server
+        ssl_certfile: str | None = None,
+        ssl_keyfile: str | None = None,
+    ) -> None:
         import uvicorn  # type: ignore
 
         app = self._sse_app(server, init_options, host=host, port=port)
-        config = uvicorn.Config(app, host=host, port=port, log_level="info")
+        check_sse_tls(ssl_certfile, ssl_keyfile)
+        if host not in _LOOPBACK_HOSTS and not ssl_certfile:
+            logger.warning(_PLAINTEXT_WARNING, host)
+        config = uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            log_level="info",
+            ssl_certfile=ssl_certfile,
+            ssl_keyfile=ssl_keyfile,
+        )
         await uvicorn.Server(config).serve()
 
     def _sse_app(self, server: Any, init_options: Any, *, host: str, port: int) -> Any:
@@ -759,23 +997,46 @@ class GraphRAGMCPServer:
         from starlette.applications import Starlette  # type: ignore
         from starlette.routing import Mount, Route  # type: ignore
 
-        sse = SseServerTransport("/messages/", **sse_security_kwargs(host, port))
+        security = sse_security_kwargs(host, port)
+        sse = SseServerTransport(
+            "/messages/",
+            **security,
+            **_transport_body_limit(SseServerTransport, self._max_message_bytes),
+        )
+        self._message_limits = _MessageLimits(
+            sse.handle_post_message,
+            max_bytes=self._max_message_bytes,
+            max_pending=self._max_pending_messages,
+            read_seconds=MESSAGE_READ_SECONDS,
+            check_headers=_post_header_check(security.get("security_settings")),
+        )
 
         async def handle_sse(scope: Any, receive: Any, send: Any) -> None:
-            with self.connection_scope():
-                try:
-                    async with sse.connect_sse(scope, receive, send) as (read, write):
-                        await server.run(_OwnContextStream(read), write, init_options)
-                except ValueError as exc:
-                    # The transport already answered (bad Host/Origin, 4xx) and logged why.
-                    logger.debug("SSE connection rejected: %s", exc)
+            limit = self._max_connections
+            if limit is not None and self._open_connections >= limit:
+                logger.warning(
+                    "Refused an SSE connection: already serving max_connections=%d.", limit
+                )
+                await _send_busy(send)
+                return
+            self._open_connections += 1
+            try:
+                with self.connection_scope():
+                    try:
+                        async with sse.connect_sse(scope, receive, send) as (read, write):
+                            await server.run(_OwnContextStream(read), write, init_options)
+                    except ValueError as exc:
+                        # The transport already answered (bad Host/Origin, 4xx) and logged why.
+                        logger.debug("SSE connection rejected: %s", exc)
+            finally:
+                self._open_connections -= 1
 
         app: Any = Starlette(
             routes=[
                 # A plain ASGI app, not a request/response endpoint: the transport
                 # sends the whole response, so nothing may be sent after it.
                 Route("/sse", endpoint=_AsgiApp(handle_sse), methods=["GET"]),
-                Mount("/messages/", app=sse.handle_post_message),
+                Mount("/messages/", app=self._message_limits),
             ]
         )
         if self._auth_token:
@@ -844,6 +1105,56 @@ def check_sse_binding(host: str, auth_token: str | None) -> None:
             f"Refusing to serve MCP over SSE on {host!r} without an auth token. "
             "Set GRAPHRAG_MCP_TOKEN (or pass --token / auth_token=), or bind 127.0.0.1."
         )
+
+
+_PLAINTEXT_WARNING = (
+    "Serving MCP over plain HTTP on %r: the bearer token crosses the network "
+    "unencrypted, and anyone who reads it can replay it until it is changed. Serve "
+    "HTTPS with --ssl-certfile and --ssl-keyfile (ssl_certfile= / ssl_keyfile=), or "
+    "put a TLS-terminating proxy in front."
+)
+
+
+def check_sse_tls(ssl_certfile: str | None, ssl_keyfile: str | None) -> None:
+    """Refuse TLS settings that cannot serve HTTPS: a key file without a
+    certificate file, or a path that is not a file."""
+    if ssl_keyfile and not ssl_certfile:
+        raise ValueError(
+            "An SSL key file was given without its certificate: "
+            "pass --ssl-certfile (ssl_certfile=) too."
+        )
+    for flag, path in (("--ssl-certfile", ssl_certfile), ("--ssl-keyfile", ssl_keyfile)):
+        if path and not os.path.isfile(path):
+            raise ValueError(f"{flag} {path!r} is not a file.")
+
+
+def _post_header_check(settings: Any) -> Callable[[Any], Awaitable[Any]] | None:
+    """The transport's own check of a message POST's headers, run on a scope:
+    an error response, or None. It reads no body, so :class:`_MessageLimits`
+    runs it first: a request the transport would refuse (a rebound Host or
+    Origin, a body that is not JSON) takes no place and has nothing read.
+    ``mcp`` releases without transport security have none."""
+    try:
+        from mcp.server.transport_security import TransportSecurityMiddleware
+        from starlette.requests import Request  # type: ignore
+    except ImportError:  # pragma: no cover - older mcp
+        return None
+    security = TransportSecurityMiddleware(settings)
+
+    async def check(scope: Any) -> Any:
+        return await security.validate_request(Request(scope), is_post=True)
+
+    return check
+
+
+def _transport_body_limit(transport: type, max_bytes: int | None) -> dict[str, Any]:
+    """The SSE transport's own cap on a message body, set to ``max_bytes``
+    (``None``: no cap), so it does not refuse what :class:`_MessageLimits`
+    allows: ``mcp`` 2.3 added one, 4 MiB by default. Earlier releases have
+    none to set."""
+    if "max_request_body_size" not in inspect.signature(transport.__init__).parameters:
+        return {}
+    return {"max_request_body_size": sys.maxsize if max_bytes is None else max_bytes}
 
 
 def sse_security_kwargs(host: str, port: int) -> dict[str, Any]:
