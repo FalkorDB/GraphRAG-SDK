@@ -1515,25 +1515,34 @@ def _mock_urlopen_fixture(*args, **kwargs):
     return io.BytesIO(_SCHEMA_ORG_FIXTURE)
 
 
+# The two vocabularies DBpedia types an entity with. A bare name in the
+# fixtures below is a ``dbo:`` type.
+_TYPE_PREFIXES = {
+    "dbo": "http://dbpedia.org/ontology/",
+    "schema": "http://schema.org/",
+}
+
+
 # DBpedia SPARQL result fixture for ``link_entity``.
 # Real Spotlight/SPARQL responses use this exact JSON shape.
-def _dbpedia_sparql_fixture(types: list[str]) -> bytes:
-    """Synthesise a SPARQL-results JSON payload for the given dbo: types."""
+def _dbpedia_sparql_fixture(types: list[str], query: str) -> bytes:
+    """Synthesise a SPARQL-results JSON payload for the given types.
+
+    Like the endpoint, it leaves out the vocabularies ``query`` filters out.
+    """
+    uris = []
+    for t in types:
+        vocabulary, _, local = t.rpartition(":")
+        prefix = _TYPE_PREFIXES[vocabulary or "dbo"]
+        if f'"{prefix}"' in query:
+            uris.append(f"{prefix}{local}")
     return json.dumps(
         {
             "head": {"link": [], "vars": ["type"]},
             "results": {
                 "distinct": False,
                 "ordered": True,
-                "bindings": [
-                    {
-                        "type": {
-                            "type": "uri",
-                            "value": f"http://dbpedia.org/ontology/{t}",
-                        }
-                    }
-                    for t in types
-                ],
+                "bindings": [{"type": {"type": "uri", "value": uri}} for uri in uris],
             },
         }
     ).encode("utf-8")
@@ -1569,7 +1578,7 @@ def _make_mock_urlopen(*, sparql_types_for: dict[str, list[str]] | None = None):
                     name = candidate
                     break
             types = sparql_types_for.get(name or "", []) if name else []
-            return io.BytesIO(_dbpedia_sparql_fixture(types))
+            return io.BytesIO(_dbpedia_sparql_fixture(types, decoded))
         raise ValueError(f"unexpected URL in mock urlopen: {url}")
 
     return _mock
@@ -1595,7 +1604,8 @@ class TestDBpediaCatalog:
         mock = _make_mock_urlopen(
             sparql_types_for={
                 "Albert Einstein": ["Person", "Scientist"],
-                "Acme": ["Organization"],
+                "Apple Inc.": ["schema:Organization", "Company", "Agent", "Organisation"],
+                "Lake Superior": ["schema:Place", "Place", "Lake"],
             }
         )
         cache_path = tmp_path / "schema_org.json"
@@ -1606,6 +1616,14 @@ class TestDBpediaCatalog:
         """SPARQL response is parsed into local-name types."""
         types = catalog.link_entity("Albert Einstein")
         assert types == ["Person", "Scientist"]
+
+    def test_link_entity_returns_the_schema_org_name_of_a_type(self, catalog) -> None:
+        """DBpedia spells it ``Organisation``, which Schema.org does not have."""
+        types = catalog.link_entity("Apple Inc.")
+        assert [t for t in types if catalog.lookup(t)] == ["Organization"]
+
+    def test_link_entity_lists_a_name_both_vocabularies_use_once(self, catalog) -> None:
+        assert catalog.link_entity("Lake Superior") == ["Place", "Lake"]
 
     def test_link_entity_empty_string_short_circuits(self, catalog) -> None:
         assert catalog.link_entity("") == []
@@ -2011,6 +2029,38 @@ class TestDiscoverGrounded:
             seed=42,
         )
         assert {"Person", "Organization"} <= {e.label for e in ontology.entities}
+
+    @pytest.mark.asyncio
+    async def test_from_sources_with_dbpedia_finds_organizations(self, tmp_path: Path) -> None:
+        """An organization DBpedia knows reaches the ontology, with its relations."""
+        from unittest.mock import patch
+
+        from graphrag_sdk.discovery.catalog import DBpediaCatalog
+
+        text = "Tim Cook works at Apple Inc."
+        src = tmp_path / "doc.txt"
+        src.write_text(text)
+        mock = _make_mock_urlopen(
+            sparql_types_for={
+                "Tim Cook": ["schema:Person", "Person"],
+                "Apple Inc.": ["schema:Organization", "Company", "Agent", "Organisation"],
+            }
+        )
+        with patch("graphrag_sdk.discovery.catalog.urllib.request.urlopen", new=mock):
+            ontology = await Ontology.from_sources(
+                str(src),
+                method="grounded",
+                catalog=DBpediaCatalog(cache_path=tmp_path / "schema_org.json"),
+                entity_extractor=self._FakeExtractor([["Tim Cook", "Apple Inc."]]),
+                sample_chunks_per_doc=1,
+                concurrency=1,
+                chunker=FixedChunker([text]),
+                seed=42,
+            )
+        assert {e.label for e in ontology.entities} == {"Person", "Organization"}
+        assert [(r.label, r.patterns) for r in ontology.relations] == [
+            ("WORKS_FOR", [("Person", "Organization")])
+        ]
 
     @pytest.mark.asyncio
     async def test_from_sources_grounded_requires_catalog(self, tmp_path: Path) -> None:

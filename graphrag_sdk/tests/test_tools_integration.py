@@ -381,6 +381,41 @@ OFFLINE_LIMITS = {
 }
 
 
+async def test_retry_repairs_an_incomplete_file(real_falkordb_rag_factory, tmp_path):
+    from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
+
+    from .conftest import MockEmbedder
+
+    class RecoveringEmbedder(MockEmbedder):
+        available = False
+
+        def embed_query(self, text: str, **kwargs):
+            if not self.available:
+                raise RuntimeError("Embedding provider unavailable")
+            return super().embed_query(text, **kwargs)
+
+    embedder = RecoveringEmbedder()
+    path = "ibuprofen.txt"
+    (tmp_path / path).write_text(FOLDER["reports/ibuprofen.txt"])
+    rag = real_falkordb_rag_factory(
+        llm=_routing_llm(), resolver=ExactMatchResolution(), embedder=embedder
+    )
+    tk = GraphRAGToolkit(rag, files_root=tmp_path, plan_limits=OFFLINE_LIMITS)
+
+    first = (await tk.ingest(files=[path])).documents[0]
+    assert first.status == "incomplete"
+    assert first.incomplete is not None and first.incomplete.not_embedded == 1
+    before = await rag._graph_store.get_document_record(f"file:{path}")
+    assert before is not None and before.content_hash is None
+
+    embedder.available = True
+    retry = (await tk.ingest(files=[path])).documents[0]
+    assert retry.status == "updated" and retry.incomplete is None
+    after = await rag._graph_store.get_document_record(f"file:{path}")
+    assert after is not None and after.content_hash
+    assert (await tk.ingest(files=[path])).documents[0].status == "unchanged"
+
+
 async def test_agent_ingests_a_folder(real_falkordb_rag_factory, tmp_path):
     from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
 

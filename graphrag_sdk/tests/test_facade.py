@@ -2269,7 +2269,7 @@ class TestGraphRAGUpdate:
 
         assert result.no_op is False
         assert result.replaced_existing is True
-        assert any(s.startswith("chunks indexed 0/") for s in result.metadata["incomplete_writes"])
+        assert any(s.startswith("chunks embedded 0/") for s in result.metadata["incomplete_writes"])
         # The cutover still happens — crash-safety is untouched — but uncertified.
         graphrag._graph_store.rollforward_cutover.assert_awaited_once()
         assert graphrag._graph_store.rollforward_cutover.await_args.kwargs["content_hash"] is None
