@@ -1017,7 +1017,12 @@ class LLMExtractor(EntityExtractor):
         try:
             data = self._load_response_json(response.content)
         except ValueError as exc:
-            raise ExtractionError(f"LLM NER returned {exc} for chunk {source_chunk_id}") from exc
+            # Raised, not returned empty: GraphExtraction counts a raising
+            # extractor as a failed chunk, and an empty list would read as
+            # "found nothing".
+            raise ExtractionError(
+                f"LLM NER returned a malformed entities reply ({exc}) for chunk {source_chunk_id}"
+            ) from exc
         return self._parse_entities_data(data, entity_types, source_chunk_id, self._threshold)
 
     @staticmethod
@@ -1025,15 +1030,17 @@ class LLMExtractor(EntityExtractor):
         """The NER reply as its list of entity records.
 
         The prompt asks for a JSON array; an object holding it under
-        ``entities`` is accepted too. An empty reply, or prose with no JSON
-        in it ("There are no entities in this text."), is read as no
-        entities: a chunk without entities answers that way on every retry.
+        ``entities`` is accepted too. An empty reply, an empty object, or
+        prose with no JSON in it ("There are no entities in this text."), is
+        read as no entities: a chunk without entities answers that way on
+        every retry.
         Raises ``ValueError`` for anything else: malformed, cut off at the
         output limit (a cut-off array, string or literal does not parse, nor
         does a code fence with nothing after it),
-        another JSON type, an object without an ``entities`` array, or a
-        non-empty array with no named entity object (``["Alice"]``,
-        ``[{}]``). Such a reply is lost; it does not
+        another JSON type, a non-empty object without an ``entities`` array
+        (including an ``entities`` field that is ``null``, a number or a
+        string, #422), or a non-empty array with no named entity object
+        (``["Alice"]``, ``[{}]``). Such a reply is lost; it does not
         mean the chunk has no entities.
         """
         text = _strip_markdown_fences(content)
@@ -1046,6 +1053,8 @@ class LLMExtractor(EntityExtractor):
                 return []
             raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
         if isinstance(data, dict):
+            if not data:
+                return []
             data = data.get("entities")
             if not isinstance(data, list):
                 raise ValueError('a JSON object without an "entities" array')
@@ -1066,14 +1075,34 @@ class LLMExtractor(EntityExtractor):
 
         An unusable reply gives ``[]``. ``extract_entities`` and
         ``GraphExtraction`` do not use this: they tell such a reply apart
-        (:meth:`_load_response_json`) and report the chunk as failed.
+        (:meth:`_parse_ner`) and report the chunk as failed.
+        """
+        return LLMExtractor._parse_ner(content, entity_types, source_chunk_id, threshold)[0]
+
+    @staticmethod
+    def _parse_ner(
+        content: str,
+        entity_types: list[str],
+        source_chunk_id: str,
+        threshold: float = 0.75,
+    ) -> tuple[list[ExtractedEntity], bool]:
+        """Parse the NER response into ``(entities, malformed)``.
+
+        ``malformed`` is True when the reply is unusable
+        (:meth:`_load_response_json` rejects it), for example an object whose
+        ``entities`` field is ``null``, a number or a string: that is a broken
+        reply, not a valid empty result (#422, #425). An empty array, an empty
+        object or prose without JSON is not malformed.
         """
         try:
             data = LLMExtractor._load_response_json(content)
         except ValueError as exc:
             logger.warning("LLM NER returned %s, skipping chunk %s", exc, source_chunk_id)
-            return []
-        return LLMExtractor._parse_entities_data(data, entity_types, source_chunk_id, threshold)
+            return [], True
+        return (
+            LLMExtractor._parse_entities_data(data, entity_types, source_chunk_id, threshold),
+            False,
+        )
 
     @staticmethod
     def _parse_entities_data(

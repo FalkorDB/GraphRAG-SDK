@@ -210,8 +210,12 @@ class BackfillExecutor:
         # backpressuring the producer too eagerly.
         queue: asyncio.Queue[ChunkContext | None] = asyncio.Queue(maxsize=self._concurrency * 2)
 
+        # Set before cancelling the workers, so a worker whose merge_fn
+        # swallowed the cancellation still exits instead of taking more work.
+        stopping = False
+
         async def _worker() -> None:
-            while True:
+            while not stopping:
                 ctx = await queue.get()
                 try:
                     if ctx is None:
@@ -240,12 +244,21 @@ class BackfillExecutor:
                     queue.task_done()
 
         workers = [asyncio.create_task(_worker()) for _ in range(self._concurrency)]
-        async for ctx in chunks:
-            await queue.put(ctx)
-        # One sentinel per worker — graceful stop after the queue drains.
-        for _ in workers:
-            await queue.put(None)
-        await asyncio.gather(*workers)
+        try:
+            async for ctx in chunks:
+                await queue.put(ctx)
+            # One sentinel per worker — graceful stop after the queue drains.
+            for _ in workers:
+                await queue.put(None)
+            await asyncio.gather(*workers)
+        finally:
+            # No-op after a normal drain. If the chunk source raised (or the
+            # run was cancelled), no sentinels are coming: stop the workers
+            # before the error reaches the caller.
+            stopping = True
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
 
         result.elapsed_s = time.monotonic() - start
         logger.info(

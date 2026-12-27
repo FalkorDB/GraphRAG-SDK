@@ -369,6 +369,48 @@ def _ontology_has_attributes(ontology: Ontology) -> bool:
     return has_entity_attrs or has_relation_attrs
 
 
+def _json_list(data: dict[str, Any], key: str) -> tuple[list[Any], bool]:
+    """``(items, malformed)`` for ``data[key]``.
+
+    ``data.get(key, [])`` only covers a missing key. A model that answers
+    ``"relationships": null`` made the loop raise ``TypeError`` and abort the
+    ingest (#422), and a string would be walked one character at a time.
+
+    A JSON array comes back as itself, and a missing key as ``[]`` (nothing
+    was claimed). Any other value is ``[]`` with ``malformed=True``, so the
+    caller can report the field as incomplete instead of as a valid empty
+    result: an empty array and a broken field must not look alike.
+    """
+    if key not in data:
+        return [], False
+    value = data[key]
+    if isinstance(value, list):
+        return value, False
+    return [], True
+
+
+#: What FalkorDB can store as an integer.
+_INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
+
+
+def _to_integer(value: Any) -> int:
+    """``value`` as an int, exact for ints and integer strings.
+
+    Only other values (``30.0``, ``"30.5"``) go through ``float``, which cannot
+    hold every integer above 2**53. Raises ``ValueError`` or ``OverflowError``
+    when there is no such integer, or FalkorDB could not store it.
+    """
+    try:
+        number = value if isinstance(value, int) else int(str(value))
+    except ValueError:
+        # int() of inf raises OverflowError, which used to fail the whole
+        # ingest (#421); NaN raises ValueError.
+        number = int(float(value))
+    if not _INT64_MIN <= number <= _INT64_MAX:
+        raise OverflowError("outside the signed 64-bit range")
+    return number
+
+
 def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
     """Coerce ``value`` to ``prop_type``. Returns ``(ok, coerced)``.
 
@@ -384,12 +426,7 @@ def _coerce_attribute_value(value: Any, prop_type: str) -> tuple[bool, Any]:
         if pt == "INTEGER":
             if isinstance(value, bool):
                 return False, None
-            number = float(value)
-            # int() of inf raises OverflowError, which used to fail the whole
-            # ingest (#421); NaN raises ValueError. Drop both like any bad value.
-            if not math.isfinite(number):
-                return False, None
-            return True, int(number)
+            return True, _to_integer(value)
         if pt == "FLOAT":
             if isinstance(value, bool):
                 return False, None
@@ -614,7 +651,8 @@ class GraphExtraction(ExtractionStrategy):
             declared, and that path *does* restrict the prompt and prune
             non-conforming edges. Pass ``[]`` to restore the old
             open-vocabulary behaviour where the model invents every label.
-        max_concurrency: Maximum parallel LLM calls.
+        max_concurrency: Maximum parallel LLM calls. ``None`` uses the
+            default; a value below 1 is rejected.
     """
 
     def __init__(
@@ -636,6 +674,8 @@ class GraphExtraction(ExtractionStrategy):
         self.relation_types = _clean_relation_labels(
             list(DEFAULT_RELATION_TYPES) if relation_types is None else list(relation_types)
         )
+        if max_concurrency is not None and max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
         self._max_concurrency = max_concurrency
 
     async def prepare(self) -> None:
@@ -888,9 +928,19 @@ class GraphExtraction(ExtractionStrategy):
                     continue
 
                 assert item.response is not None
-                verified_ents, rels = self._parse_step2_response(
+                verified_ents, rels, step2_malformed = self._parse_step2(
                     item.response.content, entity_types, chunk.uid, ontology
                 )
+                if step2_malformed:
+                    # The valid field's records are kept below. The broken one
+                    # is reported, not read as a valid empty array. A chunk
+                    # that already failed step 1 is not double-counted.
+                    ctx.log(
+                        f"Step 2 verify+rels returned a malformed field for chunk {chunk.index}",
+                        logging.WARNING,
+                    )
+                    if chunk.uid not in failed_chunk_uids:
+                        relation_failed_chunk_uids.add(chunk.uid)
                 if chunk_texts[chunk_idx] != chunk.text:
                     # The model's evidence offsets index the resolved text it
                     # read, not the stored chunk, and cannot be moved onto it.
@@ -1081,6 +1131,27 @@ class GraphExtraction(ExtractionStrategy):
     ) -> tuple[list[ExtractedEntity], list[ExtractedRelation]]:
         """Parse the step 2 LLM response (verified entities + relationships).
 
+        See :meth:`_parse_step2` for the same parse with a malformed-field flag.
+        """
+        entities, relations, _ = GraphExtraction._parse_step2(
+            content, entity_types, source_chunk_id, ontology
+        )
+        return entities, relations
+
+    @staticmethod
+    def _parse_step2(
+        content: str,
+        entity_types: list[str],
+        source_chunk_id: str,
+        ontology: Ontology | None = None,
+    ) -> tuple[list[ExtractedEntity], list[ExtractedRelation], bool]:
+        """Parse the step 2 LLM response (verified entities + relationships).
+
+        The third element is ``True`` when ``entities`` or ``relationships``
+        is present but not a JSON array (``null``, a number, a string). The
+        valid field's records are still returned, so the caller can keep
+        them and report the chunk's step 2 as incomplete.
+
         When ``ontology`` declares attributes for an entity / relation type, every
         prose-extractable declared attribute (see :func:`_prose_extractable`)
         appears in the record's ``attributes`` dict, with ``None`` for values the
@@ -1094,10 +1165,10 @@ class GraphExtraction(ExtractionStrategy):
             data = json.loads(text)
         except json.JSONDecodeError:
             logger.warning("Step 2 returned invalid JSON for chunk %s", source_chunk_id)
-            return [], []
+            return [], [], False
 
         if not isinstance(data, dict):
-            return [], []
+            return [], [], False
 
         ent_props_by_label: dict[str, dict[str, Attribute]] = {}
         rel_props_by_label: dict[str, dict[str, Attribute]] = {}
@@ -1115,7 +1186,8 @@ class GraphExtraction(ExtractionStrategy):
 
         # Parse entities
         entities: list[ExtractedEntity] = []
-        for item in data.get("entities", []):
+        entity_items, entities_malformed = _json_list(data, "entities")
+        for item in entity_items:
             if not isinstance(item, dict):
                 continue
             name = _json_text(item, "name")
@@ -1146,7 +1218,8 @@ class GraphExtraction(ExtractionStrategy):
 
         # Parse relationships
         relations: list[ExtractedRelation] = []
-        for item in data.get("relationships", []):
+        relation_items, relations_malformed = _json_list(data, "relationships")
+        for item in relation_items:
             if not isinstance(item, dict):
                 continue
             source = _json_text(item, "source")
@@ -1185,7 +1258,7 @@ class GraphExtraction(ExtractionStrategy):
                 )
             )
 
-        return entities, relations
+        return entities, relations, entities_malformed or relations_malformed
 
     # ── Aggregation ──────────────────────────────────────────────
 

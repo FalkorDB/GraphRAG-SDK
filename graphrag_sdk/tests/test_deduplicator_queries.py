@@ -37,6 +37,7 @@ class TestNormalizeEntityName:
             ("Jardín Mecánico", "Jardin Mecanico"),
             ("Ayuntamiento de Calarosa.", "ayuntamiento de calarosa"),
             ("  Cape  Morrow   Light ", "Cape Morrow Light"),
+            ("ﾊﾞﾘ", "バリ"),
         ],
     )
     def test_variants_fold_together(self, a: str, b: str) -> None:
@@ -48,6 +49,15 @@ class TestNormalizeEntityName:
             "Elias Whitford"
         )
 
+    @pytest.mark.parametrize(
+        "a,b",
+        [("Model 1.5", "Model 15"), ("1.12.2020", "11.2.2020"), ("Python 3.10", "Python 31.0")],
+    )
+    def test_a_dot_between_digits_is_not_an_abbreviation_mark(self, a: str, b: str) -> None:
+        """A merged "Model 15" is an alias of "Model 1.5", not a spelling of it (#424)."""
+        assert normalize_entity_name(a) != normalize_entity_name(b)
+        assert normalize_entity_name("A.I. 2.0") == normalize_entity_name("AI 2.0")
+
     def test_an_all_article_name_does_not_normalize_to_empty(self) -> None:
         assert normalize_entity_name("The") != ""
 
@@ -57,6 +67,9 @@ class TestNormalizeEntityName:
             ("東京", "大阪"),
             ("القاهرة", "بغداد"),
             ("東京", "Tokyo"),
+            ("パリ", "バリ"),
+            ("कमल", "कमला"),
+            ("มานี", "มานิ"),
         ],
     )
     def test_non_latin_names_do_not_collapse_together(self, a: str, b: str) -> None:

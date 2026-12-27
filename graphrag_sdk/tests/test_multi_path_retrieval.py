@@ -1747,6 +1747,31 @@ class TestChunksAlignedWithIngestion:
         embedder.aembed_documents.assert_awaited_once()
         assert embedder.aembed_documents.call_args[0][0] == [f"text {i}" for i in range(5, 10)]
 
+    async def test_rerank_ranks_a_failed_embedding_below_a_negative_score(self):
+        # With no stored vectors every candidate is embedded; a failed text
+        # comes back as [] from the split retry and must not outrank a real
+        # vector, even one pointing away from the question.
+        embedder = MagicMock()
+        embedder.aembed_documents = AsyncMock(return_value=[[], [-0.5, 0.75**0.5]])
+        candidates = {"failed": "text a", "valid": "text b"}
+
+        ranked = await rerank_chunks(embedder, [1.0, 0.0], candidates, 1)
+
+        assert ranked == ["text b"]
+
+    async def test_rerank_ranks_a_missing_vector_below_an_opposite_one(self):
+        # A stored vector exactly opposite the question scores -1.0, the
+        # lowest real cosine; a candidate whose embedding failed still ranks
+        # after it.
+        embedder = MagicMock()
+        embedder.aembed_documents = AsyncMock(return_value=[[]])
+        candidates = {"failed": "text a", "opposite": "text b"}
+        stored = {"opposite": [-1.0, 0.0]}
+
+        ranked = await rerank_chunks(embedder, [1.0, 0.0], candidates, 1, stored_embeddings=stored)
+
+        assert ranked == ["text b"]
+
 
 class TestEntityLookupDetails:
     async def test_short_acronyms_skip_the_contains_pass(self, mp_graph_store, mp_vector_store):
