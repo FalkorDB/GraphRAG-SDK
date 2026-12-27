@@ -124,26 +124,25 @@ class TestTypesAreReadNotGuessed:
     @pytest.mark.parametrize(
         "values",
         [
+            ["1.0", "2.5"],
+            ["1e3", "0.5"],
+            ["9223372036854775807.5", "1.5"],
             ["9223372036854775808.0", "1.5"],
             ["1e19", "2.5"],
-            ["-9223372036854775809.000", "1"],
-            ["1.0", "9.223372036854775808E18"],
+            ["5.972e24", "7.342e22", "9.38e20"],
+            ["1e20"],
+            ["-1.5E+30", "1"],
         ],
     )
-    def test_a_decimal_spelling_of_a_whole_number_past_int64_stays_a_string(self, values):
-        """``...808.0`` and ``1e19`` are whole numbers past int64 too; as FLOAT
-        ``...808.0`` and ``...809.0`` would load as one value."""
-        rows = [{"c": v} for v in values]
-        profile = profile_columns(batch_of(rows))[0]
-        assert profile.inferred_type == "STRING"
-        assert "FLOAT" not in profile.parses_as
-
-    @pytest.mark.parametrize(
-        "values", [["1.0", "2.5"], ["1e3", "0.5"], ["9223372036854775807.5", "1.5"]]
-    )
-    def test_in_range_or_fractional_decimals_are_still_floats(self, values):
+    def test_a_float_spelling_stays_a_float_whatever_its_size(self, values):
+        """A decimal point or exponent spells a float, approximate by nature, so
+        ``5.972e24`` is a FLOAT measurement rather than an oversized id."""
         rows = [{"c": v} for v in values]
         assert profile_columns(batch_of(rows))[0].inferred_type == "FLOAT"
+
+    def test_a_grouped_integer_past_int64_stays_a_string(self):
+        rows = [{"c": "18,446,744,073,709,551,616"}, {"c": "1"}]
+        assert profile_columns(batch_of(rows))[0].inferred_type == "STRING"
 
     def test_text_cells_are_not_parsed_as_numbers(self):
         from graphrag_sdk.ingestion.mapping_proposal import _is_oversized_integer

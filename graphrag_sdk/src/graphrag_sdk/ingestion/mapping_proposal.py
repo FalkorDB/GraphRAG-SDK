@@ -27,7 +27,6 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -101,27 +100,27 @@ def _is_code(value: str) -> bool:
     return bool(_CODE.search(value)) and not _SPACED_THOUSANDS.match(value)
 
 
-# Digits with optional sign, separators and exponent, matched against stripped
-# text (linear time: no two parts of the pattern can match the same character).
-# Anything else cannot be a whole number, so profiling skips the parse instead of
-# raising on every text cell.
-_NUMERIC_LOOKING = re.compile(r"[-+]?[\d.,_ \u00a0]+(?:[eE][-+]?\d+)?")
+# An integer spelling: digits with optional sign and grouping separators, matched
+# against stripped text (linear time: one character class). A decimal point or an
+# exponent spells a float, which is approximate by nature, so ``5.972e24`` stays
+# FLOAT; anything else is text, and profiling skips the parse instead of raising
+# on every text cell.
+_INTEGER_LOOKING = re.compile(r"[-+]?[\d,_ \u00a0]+")
 
 
 def _is_oversized_integer(value: object) -> bool:
-    """A whole number FalkorDB cannot store as an integer (outside int64).
+    """A value written as an integer that FalkorDB cannot store (outside int64).
 
-    Read exactly, so ``9223372036854775808.0`` and ``1e19`` count as the whole
-    numbers they are, while ``1.5`` (not whole) and ``1.0`` (in range) do not.
+    Only integer spellings count: ``9223372036854775808`` and
+    ``18,446,744,073,709,551,616`` do, while ``1e19`` and ``5.972e24`` are
+    floats and do not.
     """
     text = str(value).strip()
-    if not _NUMERIC_LOOKING.fullmatch(text) or not any(c.isdigit() for c in text):
+    if not _INTEGER_LOOKING.fullmatch(text) or not any(c.isdigit() for c in text):
         return False
     try:
-        number = Decimal(_normalise_number(text, integral=True))
-    except (ValueError, InvalidOperation):
-        return False
-    if not number.is_finite() or number != number.to_integral_value():
+        number = int(_normalise_number(text, integral=True))
+    except ValueError:
         return False
     return not _INT64_MIN <= number <= _INT64_MAX
 
@@ -143,7 +142,7 @@ def _types_holding(values: list[str]) -> frozenset[str]:
     lossy = {"INTEGER", "FLOAT"} if codes else set()
     if any(_DIGIT_CODE.match(code.strip()) for code in codes):
         lossy.add("DATE")
-    # A whole number past the int64 range is not an INTEGER FalkorDB can store,
+    # An integer past the int64 range is not an INTEGER FalkorDB can store,
     # and as a FLOAT it would round, so two distinct ids could load as one
     # value. Such a column stays STRING, which keeps every digit.
     if any(_is_oversized_integer(value) for value in filled):

@@ -295,7 +295,10 @@ class Column:
                 # here and failed at the write, after the document and chunks
                 # were already stored (#428).
                 if not _INT64_MIN <= whole <= _INT64_MAX:
-                    raise ValueError("outside the signed 64-bit range FalkorDB stores")
+                    raise ValueError(
+                        "outside the signed 64-bit integer range FalkorDB stores; "
+                        "declare the column STRING to keep every digit"
+                    )
                 return whole
             if self.type == "FLOAT":
                 value = float(raw) if not isinstance(raw, str) else float(_normalise_number(raw))

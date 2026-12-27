@@ -400,7 +400,9 @@ class TestCastingRefusesValuesThatPoisonQueries:
     def test_an_integer_outside_int64_is_rejected(self, raw):
         """#428: FalkorDB stores signed 64-bit integers, so a bigger one failed at
         the write, after the document and chunks were already stored."""
-        with pytest.raises(MappingError, match="'headcount' declares INTEGER .*64-bit"):
+        with pytest.raises(
+            MappingError, match="'headcount' declares INTEGER .*64-bit.*declare the column STRING"
+        ):
             Column("headcount", "INTEGER").cast(raw)
 
     @pytest.mark.parametrize("raw", ["9223372036854775807", "-9223372036854775808", -(2**63)])
