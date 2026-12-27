@@ -1032,6 +1032,12 @@ class TestMarkdownReferenceDefinitions:
     def test_a_definition_next_to_a_block_is_kept_once(self, text, expected):
         assert [(kind, content) for kind, content, _ in self._elements(text)] == expected
 
+    def test_definitions_count_toward_the_token_budget(self):
+        # No parser tokens, but one element each: 50 of them pass a budget of 49.
+        text = "".join(f"[r{n}]: /{n}\n\n" for n in range(50))
+        assert len(MarkdownLoader(max_tokens=50)._parse_markdown(text)) == 50
+        assert MarkdownLoader(max_tokens=49)._parse_markdown(text) == []
+
     async def test_the_url_reaches_the_structural_chunks(self, ctx, tmp_path):
         path = tmp_path / "links.md"
         path.write_text("Read the [guide][docs].\n\n[docs]: https://example.com/guide\n")

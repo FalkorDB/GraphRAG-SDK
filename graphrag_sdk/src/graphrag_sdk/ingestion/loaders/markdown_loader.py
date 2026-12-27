@@ -126,7 +126,8 @@ class MarkdownLoader(LoaderStrategy):
     Link reference definitions (``[docs]: https://...``) are kept as paragraphs.
 
     A file of more than ``max_lines`` lines, or one whose parse would make
-    more than ``max_tokens`` parser tokens, is read as plain text (no
+    more than ``max_tokens`` parser tokens (each link reference definition
+    counts as one), is read as plain text (no
     elements): a few kilobytes of nested lists or table rows can make millions
     of tokens, and so gigabytes of memory, before any later limit runs.
     ``None`` lifts a limit.
@@ -213,8 +214,13 @@ class MarkdownLoader(LoaderStrategy):
         env: dict[str, Any] = {}
         try:
             tokens = md.parse(text, env)
+            definition_lines = _definition_lines(env)
             # The rule checks before each block; the last one may pass it.
-            if self.max_tokens is not None and len(tokens) > self.max_tokens:
+            # A definition makes no token but may make an element: count it as one.
+            if (
+                self.max_tokens is not None
+                and len(tokens) + len(definition_lines) > self.max_tokens
+            ):
                 raise _OverBudget
         except _OverBudget:
             logger.warning(
@@ -262,7 +268,7 @@ class MarkdownLoader(LoaderStrategy):
                     )
                 )
 
-        definitions = deque(_definition_lines(env))
+        definitions = deque(definition_lines)
 
         def _emit_definitions(before: int) -> None:
             """Emit the definitions above line ``before``. Ones on lines that
