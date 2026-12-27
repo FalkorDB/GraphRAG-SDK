@@ -721,6 +721,20 @@ class TestGraphStoreUpsertRelationships:
         assert not caplog.records
         assert len(upsert_calls(mock_connection)) == 2
 
+    @pytest.mark.parametrize("rows", [[], [[]], [[float("nan")]], [[float("inf")]]])
+    async def test_a_reply_without_a_count_counts_as_written(
+        self, graph_store, mock_connection, caplog, rows
+    ):
+        async def reply(cypher, params=None):
+            return MagicMock(result_set=[] if _is_index_housekeeping(cypher) else rows)
+
+        mock_connection.query = AsyncMock(side_effect=reply)
+        rels = [GraphRelationship(start_node_id="a", end_node_id="b", type="KNOWS")]
+        with caplog.at_level("WARNING"):
+            assert await graph_store.upsert_relationships(rels) == 1
+        assert not caplog.records
+        assert len(upsert_calls(mock_connection)) == 1
+
     async def test_upsert_sanitizes_control_chars_in_batch_params(
         self, graph_store, mock_connection
     ):

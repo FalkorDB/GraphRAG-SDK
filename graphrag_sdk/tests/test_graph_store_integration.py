@@ -357,7 +357,7 @@ class TestChangedFactDropsItsEmbedding:
 
 class TestRelationshipCount:
     @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
-    async def test_a_missing_endpoint_is_not_counted(self, store, rel_type):
+    async def test_a_missing_endpoint_is_not_counted(self, store, rel_type, caplog):
         end_label = "Chunk" if rel_type == "MENTIONED_IN" else "Person"
         await store.upsert_nodes(
             [
@@ -375,6 +375,8 @@ class TestRelationshipCount:
         assert await store.upsert_relationships(rels) == 2
         result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
         assert result.result_set[0][0] == 1
+        # The batch query counted these, not the per-item fallback.
+        assert "Batch upsert failed" not in caplog.text
 
     @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN", "KNOWS"])
     async def test_two_nodes_with_one_id_do_not_hide_a_missing_endpoint(self, store, rel_type):

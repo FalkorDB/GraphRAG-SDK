@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import unicodedata
 from collections.abc import Sequence
 from typing import Any, NamedTuple
@@ -137,10 +138,12 @@ def _reported_count(result: Any, attempted: int) -> int:
     """The number a write query's ``RETURN`` reports, at most ``attempted``.
     An aggregate always returns a row, so a reply without a number is from a
     store that does not count, and is read as everything written. So is no
-    reply at all (``None``), which a custom connection may return."""
+    reply at all (``None``), an empty row or a non-finite number, which a
+    custom connection may return."""
     rows = getattr(result, "result_set", None)
-    value = rows[0][0] if isinstance(rows, list) and rows else None
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    row = rows[0] if isinstance(rows, list) and rows else None
+    value = row[0] if isinstance(row, list | tuple) and row else None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         return attempted
     return min(int(value), attempted)
 
