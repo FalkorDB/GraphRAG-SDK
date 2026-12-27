@@ -1325,7 +1325,7 @@ class RerankingStrategy(ABC):
 CosineReranker(embedder: Embedder, top_k: int = 15)
 ```
 
-Populates `RetrieverResultItem.score`.
+Populates `RetrieverResultItem.score` with the cosine similarity to the query. When a candidate has no vector (its embedding failed), `score` is `None` and the item ranks last, below every scored item. Check for `None` before doing arithmetic on `score`.
 
 ---
 

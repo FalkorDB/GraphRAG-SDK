@@ -70,6 +70,27 @@ class TestCosineReranker:
         reranked = await reranker.rerank("test", result, ctx)
         assert len(reranked.items) == 0
 
+    @pytest.mark.parametrize("missing", [[], None])
+    async def test_failed_embedding_ranks_below_a_negative_score(self, missing):
+        class FailingEmbedder(MockEmbedder):
+            async def aembed_documents(self, texts, **kwargs):
+                return [[1.0, 0.0], missing, [-0.5, 0.75**0.5]]
+
+        reranker = CosineReranker(embedder=FailingEmbedder(), top_k=5)
+
+        items = [
+            RetrieverResultItem(content="text a"),
+            RetrieverResultItem(content="text b"),
+        ]
+        result = RetrieverResult(items=items)
+        ctx = Context(tenant_id="test")
+
+        reranked = await reranker.rerank("query", result, ctx)
+
+        assert [item.content for item in reranked.items] == ["text b", "text a"]
+        assert reranked.items[0].score == pytest.approx(-0.5)
+        assert reranked.items[1].score is None
+
     async def test_scores_set(self):
         embedder = MockEmbedder(dimension=8)
         reranker = CosineReranker(embedder=embedder, top_k=5)
