@@ -22,6 +22,8 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
@@ -2125,3 +2127,76 @@ async def test_a_dropped_table_attribute_stays_dropped_on_reopen(
 
     assert "employees__age" not in await _alice(reopened)
     assert "employees__age" not in await _person_attributes(reopened)
+
+
+@pytest.mark.parametrize("new_name", ["years", "employees__years"])
+async def test_a_rename_survives_reopening_with_the_original_declaration(
+    real_falkordb_rag_factory, llm, tmp_path, caplog, new_name
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.rename_attribute("Person", "employees__age", new_name)
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=ExactMatchResolution(),
+        ontology=Ontology(tables=[_STAFF]),
+        connection=first._conn.config,
+    )
+    attributes = await _person_attributes(reopened)
+
+    assert (await _alice(reopened))[new_name] == 30
+    assert "no longer declares" not in caplog.text
+    assert new_name in attributes
+    assert "employees__age" not in attributes
+
+    await reopened.ingest(_write_staff(csv, 31))
+
+    alice = await _alice(reopened)
+    assert alice[new_name] == 31
+    assert "employees__age" not in alice
+
+
+async def test_drop_table_leaves_a_renamed_property_on_other_nodes(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    rag = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await rag.ingest(_write_staff(tmp_path / "employees.csv", 30))
+    await rag.rename_attribute("Person", "employees__age", "age")
+    await rag._conn.query("CREATE (:Person:__Entity__ {id: 'bob', name: 'Bob', age: 50})")
+
+    await rag.drop_table("employees.csv")
+
+    result = await rag._conn.query("MATCH (p:Person) RETURN p.name, p.age")
+    ages = dict(result.result_set)
+    assert ages["Bob"] == 50
+    assert ages.get("Alice") is None
+    assert "age" in await _person_attributes(rag)
+
+
+async def test_removing_a_renamed_column_from_the_declaration_leaves_other_nodes(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(tmp_path / "employees.csv", 30))
+    await first.rename_attribute("Person", "employees__age", "age")
+    await first._conn.query("CREATE (:Person:__Entity__ {id: 'bob', name: 'Bob', age: 50})")
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=ExactMatchResolution(),
+        ontology=Ontology(tables=[replace(_STAFF, properties={}, stored_as={})]),
+        connection=first._conn.config,
+    )
+    await reopened.get_ontology()
+
+    result = await reopened._conn.query("MATCH (p:Person) RETURN p.name, p.age")
+    ages = dict(result.result_set)
+    assert ages == {"Alice": None, "Bob": 50}

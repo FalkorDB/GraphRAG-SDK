@@ -621,7 +621,8 @@ class GraphRAG:
         # mapping against the stored one. Storing the new one first makes that
         # diff compare a mapping against itself, so a dropped column reports as
         # no change and its property stays on every node it was written to.
-        declared_tables = list(self.ontology.tables) or list(loaded.tables)
+        own_tables = self._with_stored_renames(self.ontology.tables, loaded.tables)
+        declared_tables = own_tables or list(loaded.tables)
         declared_relationship_tables = list(self.ontology.relationship_tables) or list(
             loaded.relationship_tables
         )
@@ -646,7 +647,7 @@ class GraphRAG:
                 self._relationship_tables_being_declared = being_declared
                 try:
                     await self._check_the_declaration_before_writing(
-                        list(self.ontology.tables), being_declared, types=types
+                        own_tables, being_declared, types=types
                     )
                 finally:
                     self._relationship_tables_being_declared = []
@@ -715,6 +716,31 @@ class GraphRAG:
             )
 
         self._ontology_initialized = True
+
+    @staticmethod
+    def _with_stored_renames(
+        declared: Sequence[TableMapping], stored: Sequence[TableMapping]
+    ) -> list[TableMapping]:
+        """``declared``, each keeping the ``stored_as`` names its stored mapping has.
+
+        :meth:`rename_attribute` records a rename only in the graph. Without
+        this, the original declaration reads as having dropped the new name,
+        and registering it deletes the values. A ``stored_as`` entry in the
+        declaration itself wins.
+        """
+        by_signature = {mapping.signature: mapping for mapping in stored if mapping.stored_as}
+        result: list[TableMapping] = []
+        for mapping in declared:
+            previous = by_signature.get(mapping.signature)
+            if previous is not None and previous.label == mapping.label:
+                kept = {
+                    prop: name
+                    for prop, name in previous.stored_as.items()
+                    if prop in mapping.properties
+                }
+                mapping = dataclasses.replace(mapping, stored_as={**kept, **mapping.stored_as})
+            result.append(mapping)
+        return result
 
     async def get_ontology(self) -> Ontology:
         """Return the persisted global ontology.
@@ -1086,8 +1112,8 @@ class GraphRAG:
 
         A table mapping that writes ``old_name`` is updated to write
         ``new_name`` (see ``TableMapping.stored_as``), so re-ingests and later
-        instances use the new name. A declaration passed as ``ontology=`` still
-        wins over the stored mapping, so update it in your code too.
+        instances use the new name, including instances given the original
+        declaration as ``ontology=``.
 
         Refused while a relationship table resolves an endpoint by
         ``old_name``: its stored mapping still names the old key. Drop the
@@ -1445,7 +1471,7 @@ class GraphRAG:
             entities_deleted += deleted.entities_deleted
         touched, released = await self._retract_table(mapping)
         for label, property_name in self._signed_properties_of(mapping):
-            await self._ontology_store.drop_entity_property(label, property_name)
+            await self._undeclare_table_property(mapping, label, property_name)
         await self._ontology_store.drop_table_mapping(mapping.source)
         self._natural_mappings.pop(os.path.basename(os.path.normpath(source)), None)
         self._mapping_changes.discard(mapping.source)
@@ -1557,6 +1583,40 @@ class GraphRAG:
             None,
         )
 
+    async def _drop_table_property(
+        self,
+        mapping: TableMapping,
+        label: str,
+        property_name: str,
+        ids: Sequence[str] | None = None,
+    ) -> int:
+        """Remove one property ``mapping`` wrote from the nodes of ``label``.
+
+        A ``<signature>__`` name can only be this table's. A name from
+        ``stored_as`` can be on other nodes too, so it is removed only from
+        nodes holding the table's row key.
+        """
+        having = None
+        if not property_name.startswith(f"{mapping.signature}__"):
+            row = record_mapping_for(mapping).nodes[0]
+            having = row.signed(row.key_property)
+        return await self._graph_store.drop_node_property(
+            label, property_name, ids=ids, having=having
+        )
+
+    async def _undeclare_table_property(
+        self, mapping: TableMapping, label: str, property_name: str
+    ) -> None:
+        """Take a property ``mapping`` wrote out of the ontology.
+
+        A ``stored_as`` name stays declared while other nodes still hold it.
+        """
+        if not property_name.startswith(
+            f"{mapping.signature}__"
+        ) and await self._graph_store.has_node_property(label, property_name):
+            return
+        await self._ontology_store.drop_entity_property(label, property_name)
+
     @staticmethod
     def _signed_properties_of(mapping: TableMapping) -> list[tuple[str, str]]:
         """Every ``(label, property)`` the table writes under its signature.
@@ -1605,9 +1665,7 @@ class GraphRAG:
         touched = released = 0
         for scope in scopes:
             for label, property_name in self._signed_properties_of(mapping):
-                touched += await self._graph_store.drop_node_property(
-                    label, property_name, ids=scope
-                )
+                touched += await self._drop_table_property(mapping, label, property_name, ids=scope)
             for node in own.nodes:
                 peers = [n for other in others for n in other.nodes if n.label == node.label]
                 released += await self._graph_store.release_entity_keys(
@@ -3045,9 +3103,14 @@ class GraphRAG:
         before = set(self._signed_properties_of(previous))
         after = set(self._signed_properties_of(mapping))
         still_declared = record_mapping_for(mapping).nodes
-        for label, property_name in sorted(before - after):
-            touched = await self._graph_store.drop_node_property(label, property_name)
-            await self._ontology_store.drop_entity_property(label, property_name)
+        # stored_as names first: finding their nodes takes the row key, which
+        # this loop may be about to remove.
+        prefix = f"{previous.signature}__"
+        for label, property_name in sorted(
+            before - after, key=lambda pair: (pair[1].startswith(prefix), pair)
+        ):
+            touched = await self._drop_table_property(previous, label, property_name)
+            await self._undeclare_table_property(previous, label, property_name)
             if touched:
                 # WARNING, not INFO: this is the one place a redeclaration
                 # deletes data, and INFO never reaches an unconfigured logger.
