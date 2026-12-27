@@ -582,6 +582,29 @@ class TableMapping:
                     f"TableMapping({self.source!r}) stores {prop!r} as {stored!r}, which "
                     "cannot be written by a table: use an identifier the SDK does not own"
                 )
+        if self.stored_as:
+            self._check_stored_as_targets()
+
+    def _check_stored_as_targets(self) -> None:
+        """Refuse a ``stored_as`` name that another value is, or could be, written to."""
+        prefix = f"{self.signature}__"
+        keys = [self.key_column, *(link.by for link in self.links if link.to == self.label)]
+        taken = {self.signed_name(safe_property_name(key)) for key in keys}
+        taken |= {self.signed_name(p) for p in self.properties if p not in self.stored_as}
+        for prop, stored in self.stored_as.items():
+            problem = None
+            if stored == "descriptions":
+                problem = "a name the SDK owns"
+            elif "__" in stored and not stored.startswith(prefix):
+                problem = f"outside this table's {prefix!r} prefix"
+            elif stored in taken:
+                problem = "already used by the key or another property"
+            if problem:
+                raise MappingError(
+                    f"TableMapping({self.source!r}) stores {prop!r} as {stored!r}, "
+                    f"which is {problem}"
+                )
+            taken.add(stored)
 
     @property
     def key_column(self) -> str:

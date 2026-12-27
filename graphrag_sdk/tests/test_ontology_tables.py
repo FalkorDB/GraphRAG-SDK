@@ -671,3 +671,29 @@ class TestRenameAndDropReachTheMapping:
             await rag.rename_attribute("Person", "hr__age", new_name)
 
         rag._graph_store.rename_node_property.assert_not_awaited()
+
+
+class TestStoredAsTargets:
+    """``stored_as`` writes an exact name, so it must not land on another one."""
+
+    @pytest.mark.parametrize(
+        "stored_as",
+        [
+            {"age": "same", "title": "same"},
+            {"age": "employees__title"},
+            {"age": "employees__employee_id"},
+            {"age": "hr__age"},
+            {"age": "descriptions"},
+        ],
+        ids=["duplicate", "another-property", "key", "other-table", "reserved"],
+    )
+    def test_a_target_that_would_overwrite_is_refused(self, stored_as):
+        with pytest.raises(ValueError, match="stores"):
+            TableMapping(
+                source="employees.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                properties={"age": "age", "title": "job_title"},
+                stored_as=stored_as,
+            )
