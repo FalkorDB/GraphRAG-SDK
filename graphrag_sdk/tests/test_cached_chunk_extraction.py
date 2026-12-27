@@ -1783,3 +1783,42 @@ class TestPerChunkFallbackScope:
         assert strategy.cached_chunk_count == 0, "both chunks must fall back"
         assert strategy.extracted_chunk_count == 2
         assert sorted(c.uid for c in inner.calls[0].chunks) == ["new-1", "new-2"]
+
+
+class TestIncompleteStoredDocument:
+    async def test_document_without_hash_is_extracted_again(self, ontology, ctx):
+        """CodeRabbit on #489: an ingest whose chunk extraction failed keeps the
+        chunk but withholds the content_hash. That chunk has no mention rows,
+        like a chunk that succeeded with no entities, so reusing it would report
+        no failure and the update cutover would stamp the hash."""
+        store = FakeGraphStore(
+            chunk_texts=[("old-1", "alpha")],
+            entity_rows=[
+                ChunkEntityRow(
+                    chunk_id="old-1",
+                    entity_id="alice__person",
+                    label="Person",
+                    name="Alice",
+                    type="Person",
+                    source_chunk_ids=["old-1"],
+                ),
+            ],
+        )
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1", reuse_stored_chunks=False)
+
+        await strategy.extract(TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx)
+
+        assert len(inner.calls) == 1
+        assert [c.uid for c in inner.calls[0].chunks] == ["new-1"]
+        assert (strategy.cached_chunk_count, strategy.extracted_chunk_count) == (0, 1)
+
+    async def test_reuse_stays_on_by_default(self, ontology, ctx):
+        store = FakeGraphStore(chunk_texts=[("old-1", "alpha")])
+        inner = RecordingExtractor()
+        strategy = CachedChunkExtraction(inner, store, "doc-1")
+
+        await strategy.extract(TextChunks(chunks=[_chunk("alpha", 0, "new-1")]), ontology, ctx)
+
+        assert inner.calls == []
+        assert strategy.cached_chunk_count == 1

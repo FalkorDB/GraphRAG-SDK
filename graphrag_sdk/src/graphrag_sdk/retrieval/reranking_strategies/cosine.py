@@ -19,8 +19,7 @@ class CosineReranker(RerankingStrategy):
     """Rerank retrieval results by cosine similarity to the query.
 
     Batch-embeds the query and all item contents, computes cosine
-    similarity, and returns the top_k items sorted by similarity. An item
-    whose embedding failed ranks last, with a score of ``None``.
+    similarity, and returns the top_k items sorted by similarity.
 
     Args:
         embedder: Embedding provider for vectorising texts.
@@ -55,11 +54,12 @@ class CosineReranker(RerankingStrategy):
         if q_norm == 0:
             return RetrieverResult(items=result.items[: self._top_k], metadata=result.metadata)
 
-        scored: list[tuple[int, float | None]] = []
+        scored: list[tuple[int, float]] = []
+        unscored: list[tuple[int, None]] = []
         for i, vec in enumerate(vectors[1:]):
-            # A failed embedding comes back as [] or None: there is no score.
-            if vec is None or len(vec) == 0:
-                scored.append((i, None))
+            if not vec:
+                # No embedding: there is nothing to compare, so rank it last.
+                unscored.append((i, None))
                 continue
             v = np.array(vec)
             v_norm = np.linalg.norm(v)
@@ -69,17 +69,16 @@ class CosineReranker(RerankingStrategy):
                 sim = float(np.dot(query_vec, v) / (q_norm * v_norm))
                 scored.append((i, sim))
 
-        # Unscored items sort below every similarity, including -1.0.
-        scored.sort(key=lambda x: float("-inf") if x[1] is None else x[1], reverse=True)
+        scored.sort(key=lambda x: x[1], reverse=True)
 
         items = []
-        for idx, score in scored[: self._top_k]:
+        for idx, sim in [*scored, *unscored][: self._top_k]:
             original = result.items[idx]
             items.append(
                 RetrieverResultItem(
                     content=original.content,
                     metadata=original.metadata,
-                    score=score,
+                    score=sim,
                 )
             )
 
