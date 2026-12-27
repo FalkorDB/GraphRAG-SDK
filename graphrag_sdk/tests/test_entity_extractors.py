@@ -81,8 +81,16 @@ class TestLLMExtractor:
             "```json",
             "```json\n",
             "```",
+            "```j",
+            "```js",
+            "```jso\n",
             "null null",
             "1 2",
+            "null,",
+            "true, false",
+            "1, 2",
+            "]",
+            "}",
         ],
         ids=[
             "malformed",
@@ -98,8 +106,16 @@ class TestLLMExtractor:
             "fence_only",
             "fence_only_newline",
             "bare_fence_only",
+            "fence_cut_in_tag_j",
+            "fence_cut_in_tag_js",
+            "fence_cut_in_tag_jso",
             "two_nulls",
             "two_numbers",
+            "null_comma",
+            "literals_with_comma",
+            "numbers_with_comma",
+            "closing_bracket",
+            "closing_brace",
         ],
     )
     async def test_unusable_reply_raises(self, reply):
@@ -124,6 +140,7 @@ class TestLLMExtractor:
             "There are no entities.",
             "1 entity found.",
             "0 entities",
+            "Note: none, sorry.",
         ],
         ids=[
             "array",
@@ -134,6 +151,7 @@ class TestLLMExtractor:
             "short_prose",
             "prose_starting_with_number",
             "prose_number_then_word",
+            "prose_with_punctuation",
         ],
     )
     async def test_reply_without_entities_returns_empty(self, reply):

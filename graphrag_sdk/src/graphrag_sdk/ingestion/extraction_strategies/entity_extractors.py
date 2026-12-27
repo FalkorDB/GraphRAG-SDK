@@ -315,6 +315,7 @@ def _json_text(item: dict[str, Any], key: str) -> str:
 
 
 _JSON_NUMBER_PREFIX = re.compile(r"[-+0-9.eE]+")
+_JSON_SEPARATORS = re.compile(r"[\s,:]+")
 
 
 def _is_json_scalar_token(token: str) -> bool:
@@ -328,14 +329,15 @@ def _is_prose(text: str) -> bool:
     """Whether a reply that is not JSON is free text rather than cut-off JSON.
 
     Empty text is prose. Text holding a bracket, brace or quote, or made up
-    only of JSON literals and numbers (``nul``, ``null null``, ``1 2``), is
-    cut-off or malformed JSON, not a statement.
+    only of JSON literals and numbers, alone or joined by JSON punctuation
+    (``nul``, ``null null``, ``1, 2``, ``null,``), is cut-off or malformed
+    JSON, not a statement.
     """
     if not text:
         return True
-    if any(c in text for c in '[{"'):
+    if any(c in text for c in '[]{}"'):
         return False
-    return not all(_is_json_scalar_token(token) for token in text.split())
+    return not all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token)
 
 
 def _json_type_name(value: Any) -> str:
@@ -1036,7 +1038,7 @@ class LLMExtractor(EntityExtractor):
         every retry.
         Raises ``ValueError`` for anything else: malformed, cut off at the
         output limit (a cut-off array, string or literal does not parse, nor
-        does a code fence with nothing after it),
+        does a code fence with nothing or part of a ``json`` tag after it),
         another JSON type, a non-empty object without an ``entities`` array
         (including an ``entities`` field that is ``null``, a number or a
         string, #422), or a non-empty array with no named entity object
@@ -1047,9 +1049,10 @@ class LLMExtractor(EntityExtractor):
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            # A fence with nothing in it was cut off before its payload.
+            # A fence with nothing in it, or only part of its ``json`` tag
+            # (```` ```js ````), was cut off before its payload.
             fenced = content.strip().startswith("```")
-            if _is_prose(text) and not (fenced and not text):
+            if _is_prose(text) and not (fenced and "json".startswith(text.lower())):
                 return []
             raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
         if isinstance(data, dict):
