@@ -119,6 +119,12 @@ def test_a_row_takes_the_header_of_its_own_table_and_only_its_line():
     assert evidence_text(text, find_spans(text, "Paris")) == "City | Pop … Paris | 2M"
 
 
+def test_the_header_of_a_second_table_takes_no_header_from_the_first():
+    text = "Name | Role\n--- | ---\nAlice | CEO\n| City | Pop |\n|---|---|\n| Paris | 2M |\n"
+    assert evidence_text(text, find_spans(text, "City")) == "| City | Pop |"
+    assert evidence_text(text, find_spans(text, "Paris")) == "| City | Pop | … | Paris | 2M |"
+
+
 def test_a_pipe_line_without_separator_is_not_a_table():
     text = "| just a line | with pipes |\n| another | line |\n"
     assert evidence_text(text, find_spans(text, "another")) == "| another | line |"

@@ -91,6 +91,12 @@ def _table_header(text: str, pos: int) -> tuple[int, int] | None:
     lo, hi = _line_at(text, pos)
     if not _is_table_row(text[lo:hi]) or _TABLE_SEPARATOR.match(text[lo:hi]):
         return None
+    if hi < len(text):
+        next_lo, next_hi = _line_at(text, hi + 1)
+        if _TABLE_SEPARATOR.match(text[next_lo:next_hi]):
+            # A line right above a separator is a header itself, even with a
+            # table above it.
+            return None
     # Up the rows to the nearest separator ("|---|---|"); the line right above
     # it is the header. A line that is not a row (a blank line, a heading, a
     # list item) ends the table first.
