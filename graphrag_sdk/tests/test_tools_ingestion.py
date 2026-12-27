@@ -346,6 +346,15 @@ class TestRulePlanner:
             assert match_path(pattern, "a/" * 60 + "b" * 30 + ".md") is False
         assert time.perf_counter() - start < 2
 
+    def test_file_name_fallback_is_prepared_once_per_pattern(self):
+        from graphrag_sdk.ingestion import ingestion_planner
+
+        ingestion_planner._compile_name_glob.cache_clear()
+        for path in ("docs/a.pdf", "docs/b.pdf", "docs/c.pdf"):
+            assert match_path("**/*.md", path) is False
+        info = ingestion_planner._compile_name_glob.cache_info()
+        assert (info.misses, info.hits) == (1, 2)
+
     def test_double_star_inside_a_bracket_is_not_a_segment(self):
         """``[!/**/]`` is a character class: dropping its ``**/`` would widen it."""
         assert match_path("docs/[!/**/]a.md", "docs/*a.md") is False

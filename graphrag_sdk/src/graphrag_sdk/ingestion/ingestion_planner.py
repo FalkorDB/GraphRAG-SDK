@@ -958,6 +958,17 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("(?s:" + "".join(regex) + ")\\Z")
 
 
+@functools.lru_cache(maxsize=256)
+def _compile_name_glob(pattern: str) -> re.Pattern[str] | None:
+    """The regex for ``pattern`` with every ``**/`` dropped, to try against
+    the file name, or ``None`` when that form is empty or still has a ``/``."""
+    chunks, gaps = _glob_parts(pattern)
+    flat = "".join(c + ("*" if g == "*" else "") for c, g in zip(chunks, gaps + [""]))
+    if flat and "/" not in flat:
+        return _compile_glob(flat)
+    return None
+
+
 def _translate_chunk(chunk: str) -> str:
     translated = fnmatch.translate(chunk)
     # Strip fnmatch's "(?s:" prefix and ")\Z" suffix.
@@ -978,10 +989,9 @@ def match_path(pattern: str, path: str) -> bool:
         return False
     if _compile_glob(pattern).match(path) or _compile_glob("*/" + pattern).match(path):
         return True
-    chunks, gaps = _glob_parts(pattern)
-    flat = "".join(c + ("*" if g == "*" else "") for c, g in zip(chunks, gaps + [""]))
-    if flat and "/" not in flat:
-        return bool(_compile_glob(flat).match(path.rsplit("/", 1)[-1]))
+    name_glob = _compile_name_glob(pattern)
+    if name_glob is not None:
+        return bool(name_glob.match(path.rsplit("/", 1)[-1]))
     return False
 
 
