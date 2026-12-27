@@ -1586,17 +1586,20 @@ class TestIngestNeedsExclusive:
     )
     async def test_cleanup_ahead_needs_the_graph_alone(self, graphrag, leftover):
         self._store(graphrag, leftover)
-        assert await graphrag._ingest_needs_exclusive("d") is True
+        _, alone = await graphrag._ingest_preflight("d")
+        assert alone is True
 
     @pytest.mark.parametrize("leftover", ["new document", "nothing"])
     async def test_a_plain_ingest_does_not(self, graphrag, leftover):
         self._store(graphrag, leftover)
-        assert await graphrag._ingest_needs_exclusive("d") is False
+        record, alone = await graphrag._ingest_preflight("d")
+        assert alone is False
+        assert record == await graphrag._graph_store.get_document_record("d")
 
     async def test_a_batch_defers_such_a_source_before_phase0(self, graphrag):
         from graphrag_sdk.api.main import _DeferredHandoff
 
-        graphrag._ingest_needs_exclusive = AsyncMock(return_value=True)
+        graphrag._ingest_preflight = AsyncMock(return_value=(None, True))
         graphrag._phase0_recover_prior_operations = AsyncMock()
         with pytest.raises(_DeferredHandoff):
             await graphrag._ingest_single("d", text="t", document_id="d", _defer_handoff=True)
@@ -1616,11 +1619,8 @@ class TestWritersLock:
         order: list[str] = []
         gates = {"a": asyncio.Event()}
 
-        async def needs_exclusive(document_id: str) -> bool:
-            return document_id == "b"  # b is hashless: replaced through update()
-
         async def locked(source, *, document_id, _defer_handoff, **kw):
-            if _defer_handoff and await needs_exclusive(document_id):
+            if _defer_handoff and document_id == "b":  # hashless: replaced via update()
                 raise _DeferredHandoff
             order.append(f"{document_id} in")
             if document_id in gates:
@@ -1655,10 +1655,8 @@ class TestWritersLock:
         async def locked(*a, **kw):
             seen.append((writers._updating, writers._ingests))
 
-        graphrag._graph_store.get_document_record = AsyncMock(
-            return_value=DocumentRecord(path="t.csv", content_hash="h") if stored else None
-        )
-        graphrag._ingest_needs_exclusive = AsyncMock(return_value=recovery)
+        record = DocumentRecord(path="t.csv", content_hash="h") if stored else None
+        graphrag._ingest_preflight = AsyncMock(return_value=(record, recovery))
         graphrag._ingest_structured_locked = locked
         await graphrag._ingest_structured("t.csv", MagicMock(), document_id="t")
         assert seen == [(True, 0)] if alone else seen == [(False, 1)]

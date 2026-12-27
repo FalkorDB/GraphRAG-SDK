@@ -654,6 +654,39 @@ class TestIncrementalUpdateInvariants:
         assert record is not None and record.content_hash
         assert await _entity_count(rag, "Zedrick") == 1
 
+    async def test_an_ingest_probes_for_recovery_once(self, real_falkordb_rag_factory):
+        """The check made under the writers' lock is Phase 0's own probes, so
+        an ingest with nothing to recover skips Phase 0 instead of repeating
+        them, and reuses the Document record it read."""
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
+        store = rag._graph_store
+        calls: list[str] = []
+        for name in ("has_pending_delete", "find_pending", "get_cleanup_state"):
+            real = getattr(store, name)
+
+            async def probe(*args, _real=real, _name=name, **kwargs):
+                calls.append(_name)
+                return await _real(*args, **kwargs)
+
+            setattr(store, name, probe)
+        real_record = store.get_document_record
+
+        async def get_document_record(document_id, *args, **kwargs):
+            if document_id == "doc":
+                calls.append("get_document_record")
+            return await real_record(document_id, *args, **kwargs)
+
+        store.get_document_record = get_document_record
+
+        await rag.ingest(
+            text="Zedrick met Marlowe.", document_id="doc", extractor=extractor, resolver=resolver
+        )
+
+        for probe in ("has_pending_delete", "find_pending", "get_cleanup_state"):
+            assert calls.count(probe) == 1, calls
+        # This check's read, and the pipeline's own unchanged-content check.
+        assert calls.count("get_document_record") == 2, calls
+
     async def test_an_update_of_a_document_waits_for_its_ingest(
         self, real_falkordb_rag_factory
     ):

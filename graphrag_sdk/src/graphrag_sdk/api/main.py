@@ -49,6 +49,7 @@ from graphrag_sdk.core.models import (
     DeleteDocumentResult,
     DocumentInfo,
     DocumentOutput,
+    DocumentRecord,
     Entity,
     FinalizeResult,
     GraphNode,
@@ -296,7 +297,7 @@ _DOCUMENTS_HELD: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvar
 
 class _DeferredHandoff(Exception):
     """Raised, before any write, by an ingest that would run orphan cleanup
-    (see :meth:`GraphRAG._ingest_needs_exclusive`) while it may not hold the
+    (see :meth:`GraphRAG._ingest_preflight`) while it may not hold the
     writers' lock alone."""
 
 
@@ -617,7 +618,7 @@ class GraphRAG:
 
         Ingests share it. One that replaces its Document through ``update()``
         or finishes a crashed update's or delete's cleanup (see
-        :meth:`_ingest_needs_exclusive`) holds it alone: that cleanup deletes
+        :meth:`_ingest_preflight`) holds it alone: that cleanup deletes
         entities no Document mentions, as another ingest's are until it links
         them. Bound to the running loop, like :meth:`_ontology_lock`.
         """
@@ -3182,10 +3183,9 @@ class GraphRAG:
         writers = self._writers_lock()
         async with self._document_lock(table_id):
             async with writers.shared():
-                if await self._graph_store.get_document_record(
-                    table_id
-                ) is None and not await self._ingest_needs_exclusive(table_id):
-                    return await run()
+                record, alone = await self._ingest_preflight(table_id)
+                if record is None and not alone:
+                    return await run(_first_write=True)
             async with writers.exclusive():
                 return await run()
 
@@ -3198,6 +3198,7 @@ class GraphRAG:
         record_loader: RecordLoaderStrategy | None = None,
         strict: bool = False,
         ctx: Context | None = None,
+        _first_write: bool = False,
     ) -> StructuredIngestionResult:
         """Write a structured source, re-syncing it if it is already in the graph.
 
@@ -3228,8 +3229,13 @@ class GraphRAG:
         # that crashed past its commit marker still shows a Document, and a
         # cutover that crashed mid-way shows none. Read after recovery, the
         # record says what is actually there.
-        await self._phase0_recover_prior_operations(resolved_id, ctx)
-        existing_record = await self._graph_store.get_document_record(resolved_id)
+        if _first_write:
+            # Checked under the writers' lock (see _ingest_structured): no
+            # Document, and nothing for Phase 0 to recover.
+            existing_record = None
+        else:
+            await self._phase0_recover_prior_operations(resolved_id, ctx)
+            existing_record = await self._graph_store.get_document_record(resolved_id)
         # Same guard the prose path applies. Without it a stable
         # document_id silently rebinds to a different file: measured, a renamed
         # source no-opped on its unchanged hash while Document.path kept pointing
@@ -3619,7 +3625,7 @@ class GraphRAG:
             _defer_handoff: Internal flag — when True, raise
                 :class:`_DeferredHandoff` instead of handing a hashless
                 Document to ``update()`` or running Phase 0's recovery
-                (see :meth:`_ingest_needs_exclusive`); the batch does those
+                (see :meth:`_ingest_preflight`); the batch does those
                 last. When False, such an ingest waits to hold the writers'
                 lock alone (see :meth:`_writers_lock`).
         """
@@ -3684,17 +3690,19 @@ class GraphRAG:
             source if text is None else None, text, None
         )
         self._check_no_pending_marker(resolved_id)
-        # Under the shared hold, a source whose Phase 0 or hand-off would
-        # clean up says so before writing anything: that cleanup deletes
-        # entities no Document mentions, as another ingest's are until it
-        # links them.
-        if _defer_handoff and await self._ingest_needs_exclusive(resolved_id):
-            raise _DeferredHandoff
-        # Phase 0: if a prior update/delete crashed mid-cutover for this
-        # id, finish that recovery before starting a fresh ingest. Cheap
-        # (a few Cypher round-trips with empty result sets) on the common
-        # path where no recovery is needed.
-        await self._phase0_recover_prior_operations(resolved_id, ctx)
+        if _defer_handoff:
+            # Under the shared hold, a source whose Phase 0 or hand-off would
+            # clean up says so before writing anything: that cleanup deletes
+            # entities no Document mentions, as another ingest's are until it
+            # links them. Otherwise Phase 0 has nothing to recover.
+            existing, alone = await self._ingest_preflight(resolved_id)
+            if alone:
+                raise _DeferredHandoff
+        else:
+            # Phase 0: if a prior update/delete crashed mid-cutover for this
+            # id, finish that recovery before starting a fresh ingest.
+            await self._phase0_recover_prior_operations(resolved_id, ctx)
+            existing = await self._graph_store.get_document_record(resolved_id)
         # Path-conflict guard: refuse to silently rebind an existing id to a
         # different source path. Catches accidental aliasing across files;
         # legitimate rebinds should go through ``update()``.
@@ -3711,7 +3719,6 @@ class GraphRAG:
         # respelling the path (``./docs/a.md`` vs ``docs/a.md``) doesn't
         # falsely trip the guard — they resolve to the same id anyway.
         path_for_node = source
-        existing = await self._graph_store.get_document_record(resolved_id)
         if existing is not None:
             existing_path = existing.path or ""
             if existing_path and os.path.normpath(existing_path) != os.path.normpath(path_for_node):
@@ -3731,8 +3738,6 @@ class GraphRAG:
         # result is an UpdateResult, an IngestionResult with
         # replaced_existing=True. auto/planner do not apply on this route.
         if existing is not None and not existing.content_hash:
-            if _defer_handoff:
-                raise _DeferredHandoff
             ctx.log(
                 f"ingest: '{resolved_id}' is in the graph without a content_hash "
                 "(an earlier write was incomplete); replacing it through update()"
@@ -4415,20 +4420,22 @@ class GraphRAG:
         await self._run_post_cutover_cleanup(document_id, ctx)
         await self._graph_store.delete_document_node(document_id)
 
-    async def _ingest_needs_exclusive(self, resolved_id: str) -> bool:
-        """Whether an ``ingest()`` of this id would run orphan cleanup.
+    async def _ingest_preflight(self, resolved_id: str) -> tuple[DocumentRecord | None, bool]:
+        """The stored Document record, and whether an ``ingest()`` of this id
+        would run orphan cleanup.
 
-        It does when the stored Document has no ``content_hash`` (the call
+        It would when the stored Document has no ``content_hash`` (the call
         hands it to ``update()``) or a crashed update or delete left work for
         :meth:`_phase0_recover_prior_operations`. That cleanup deletes
         entities no Document mentions, which is also the state of an entity
         another ingest has written but not yet linked, so such a call must
-        not run beside other writes. Read-only; the same probes Phase 0 makes.
+        not run beside other writes. Read-only. It makes Phase 0's probes, so
+        a caller told there is no such work skips Phase 0 and reuses the record.
         """
         record = await self._graph_store.get_document_record(resolved_id)
         if record is not None and not record.content_hash:
-            return True
-        return bool(
+            return record, True
+        return record, bool(
             await self._graph_store.has_pending_delete(resolved_id)
             or await self._graph_store.find_pending(resolved_id) is not None
             or await self._graph_store.get_cleanup_state(resolved_id) is not None
