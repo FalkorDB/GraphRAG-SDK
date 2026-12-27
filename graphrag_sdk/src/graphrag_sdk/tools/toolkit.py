@@ -1488,10 +1488,29 @@ class GraphRAGToolkit:
                     )
                 status = "reextracted" if result.replaced_existing else "ingested"
             else:
-                async with self._ingest_lock().shared():
-                    result = await self._rag.ingest(
-                        text=inp.text, document_id=inp.document_id, ctx=ctx
-                    )
+                from graphrag_sdk.api.main import GraphRAG  # local import: avoid cycle
+
+                # ingest() hands a Document without a content_hash to update()
+                # and first finishes the cleanup of a crashed update or
+                # delete. Either deletes entities no Document mentions, so
+                # such an ingest holds the lock alone, like an update. Asked
+                # under the shared hold, where no update can run, so the
+                # answer holds when ingest() reads the record again unless
+                # another session ingests this same id meanwhile.
+                doc_id = GraphRAG._resolve_document_id(None, inp.text, inp.document_id)
+                lock = self._ingest_lock()
+                ingested = None
+                async with lock.shared():
+                    if not await self._rag._ingest_needs_exclusive(doc_id):
+                        ingested = await self._rag.ingest(
+                            text=inp.text, document_id=inp.document_id, ctx=ctx
+                        )
+                if ingested is None:
+                    async with lock.exclusive():
+                        ingested = await self._rag.ingest(
+                            text=inp.text, document_id=inp.document_id, ctx=ctx
+                        )
+                result = ingested
                 unchanged = (result.metadata or {}).get("skipped_unchanged")
                 status = "unchanged" if unchanged else "ingested"
             incomplete = _incomplete(result)

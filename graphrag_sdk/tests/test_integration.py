@@ -261,6 +261,73 @@ def resolver(request, embedder):
     return LLMVerifiedResolution(embedder=OrthogonalNameEmbedder())
 
 
+def _names_rag(factory):
+    """A GraphRAG whose extraction names whichever of Zedrick, Quillon and
+    Marlowe a chunk mentions, with no relations: (rag, extractor, resolver)."""
+    import json
+
+    from graphrag_sdk.core.models import ExtractedEntity, LLMResponse
+    from graphrag_sdk.ingestion.extraction_strategies import EntityExtractor, GraphExtraction
+    from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
+
+    from .conftest import MockLLM
+
+    names = ("Zedrick", "Quillon", "Marlowe")
+
+    def named_in(text: str) -> list[str]:
+        return [n for n in names if n in text]
+
+    class _Names(EntityExtractor):
+        async def extract_entities(self, text, entity_types, source_chunk_id):
+            return [
+                ExtractedEntity(
+                    name=n, type="Person", description="d", source_chunk_ids=[source_chunk_id]
+                )
+                for n in named_in(text)
+            ]
+
+    class _Verify(MockLLM):
+        async def ainvoke_messages(self, messages, *, max_retries=3, **kwargs):
+            prompt = " ".join(str(getattr(m, "content", m)) for m in messages)
+            sentence = next(
+                s
+                for s in ("Zedrick met Quillon.", "Quillon stayed home.", "Zedrick met Marlowe.")
+                if s in prompt
+            )
+            entities = [
+                {"name": n, "type": "Person", "description": "d"} for n in named_in(sentence)
+            ]
+            return LLMResponse(content=json.dumps({"entities": entities, "relationships": []}))
+
+    llm = _Verify()
+    resolver = ExactMatchResolution()
+    rag = factory(llm=llm, resolver=resolver)
+    return rag, GraphExtraction(llm, entity_extractor=_Names()), resolver
+
+
+def _hold_after_writing(rag, name: str, release) -> None:
+    """Hold an ingest that has just written the entity ``name``, before it
+    links it to its Document, until ``release`` is set or two seconds pass."""
+    import asyncio
+
+    real_upsert = rag._graph_store.upsert_nodes
+
+    async def upsert_nodes(nodes):
+        written = await real_upsert(nodes)
+        if any(n.properties.get("name") == name for n in nodes):
+            try:
+                await asyncio.wait_for(release.wait(), timeout=2)
+            except asyncio.TimeoutError:
+                # The expected path once such work is deferred: what sets
+                # ``release`` waits until this ingest is written, so it cannot
+                # finish while the ingest is held here. Release it after the
+                # pause.
+                pass
+        return written
+
+    rag._graph_store.upsert_nodes = upsert_nodes
+
+
 async def _entity_count(rag, name: str) -> int:
     """Count :__Entity__ nodes by name.
 
@@ -480,54 +547,8 @@ class TestIncrementalUpdateInvariants:
         deletes an entity no Document mentions. b links Zedrick to its Document
         only after writing him, so a cleanup in that gap deleted him for good."""
         import asyncio
-        import json
 
-        from graphrag_sdk.core.models import ExtractedEntity, LLMResponse
-        from graphrag_sdk.ingestion.extraction_strategies import (
-            EntityExtractor,
-            GraphExtraction,
-        )
-        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
-            ExactMatchResolution,
-        )
-
-        from .conftest import MockLLM
-
-        names = ("Zedrick", "Quillon", "Marlowe")
-
-        def named_in(text: str) -> list[str]:
-            return [n for n in names if n in text]
-
-        class _Names(EntityExtractor):
-            async def extract_entities(self, text, entity_types, source_chunk_id):
-                return [
-                    ExtractedEntity(
-                        name=n, type="Person", description="d", source_chunk_ids=[source_chunk_id]
-                    )
-                    for n in named_in(text)
-                ]
-
-        class _Verify(MockLLM):
-            async def ainvoke_messages(self, messages, *, max_retries=3, **kwargs):
-                prompt = " ".join(str(getattr(m, "content", m)) for m in messages)
-                sentence = next(
-                    s
-                    for s in (
-                        "Zedrick met Quillon.",
-                        "Quillon stayed home.",
-                        "Zedrick met Marlowe.",
-                    )
-                    if s in prompt
-                )
-                entities = [
-                    {"name": n, "type": "Person", "description": "d"} for n in named_in(sentence)
-                ]
-                return LLMResponse(content=json.dumps({"entities": entities, "relationships": []}))
-
-        llm = _Verify()
-        resolver = ExactMatchResolution()
-        extractor = GraphExtraction(llm, entity_extractor=_Names())
-        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
         a, b = tmp_path / "a.txt", tmp_path / "b.txt"
         a.write_text("Zedrick met Quillon.")
         await rag.ingest(str(a), extractor=extractor, resolver=resolver)
@@ -538,7 +559,7 @@ class TestIncrementalUpdateInvariants:
         # Hold b between writing Zedrick and linking him until a's update()
         # has finished, the interleaving that lost him.
         updated = asyncio.Event()
-        real_update, real_upsert = rag.update, rag._graph_store.upsert_nodes
+        real_update = rag.update
 
         async def update(*args, **kwargs):
             try:
@@ -546,25 +567,86 @@ class TestIncrementalUpdateInvariants:
             finally:
                 updated.set()
 
-        async def upsert_nodes(nodes):
-            written = await real_upsert(nodes)
-            if any(n.properties.get("name") == "Zedrick" for n in nodes):
-                try:
-                    await asyncio.wait_for(updated.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    # The expected path once hand-offs are deferred: a's
-                    # update() waits until b is written, so it cannot finish
-                    # while b is held here. Release b after the pause.
-                    pass
-            return written
-
         rag.update = update
-        rag._graph_store.upsert_nodes = upsert_nodes
+        _hold_after_writing(rag, "Zedrick", updated)
 
         results = await rag.ingest([str(a), str(b)], extractor=extractor, resolver=resolver)
 
         assert not any(isinstance(r, Exception) for r in results), results
         assert getattr(results[0], "replaced_existing", False)
+        assert await _entity_count(rag, "Zedrick") == 1, "a's cleanup deleted b's entity"
+
+    async def test_batch_recovery_waits_for_siblings_before_orphan_cleanup(
+        self, real_falkordb_rag_factory, tmp_path
+    ):
+        """ingest([a, b]) where an update() of a crashed past its commit point,
+        leaving Phase 0 to roll it forward and clean up Zedrick and Quillon,
+        while b mentions Zedrick. That cleanup deletes an entity no Document
+        mentions, so it must not run while b has written Zedrick but not yet
+        linked him either."""
+        import asyncio
+
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
+        a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+        a.write_text("Zedrick met Quillon.")
+        await rag.ingest(str(a), extractor=extractor, resolver=resolver)
+        a_id = rag._resolve_document_id(str(a), None, None)
+        record = await rag._graph_store.get_document_record(a_id)
+        assert record is not None and record.path
+
+        # What an update() of a leaves when it crashes after its commit
+        # marker: a COMMITTED pending whose cleanup state names a's entities.
+        conn = rag._graph_store._conn
+        candidates = [
+            row[0]
+            for row in (
+                await conn.query(
+                    "MATCH (e:__Entity__)-[:MENTIONED_IN]->(:Chunk)<-[:PART_OF]-"
+                    "(:Document {id: $id}) RETURN DISTINCT e.id",
+                    {"id": a_id},
+                )
+            ).result_set
+        ]
+        old_chunks = [
+            row[0]
+            for row in (
+                await conn.query(
+                    "MATCH (:Document {id: $id})-[:PART_OF]->(c:Chunk) RETURN c.id",
+                    {"id": a_id},
+                )
+            ).result_set
+        ]
+        assert len(candidates) == 2, "test setup: a mentions Zedrick and Quillon"
+        pending_id = f"{a_id}__pending__crash001"
+        await conn.query(
+            "CREATE (p:Document {id: $pid, path: $path, content_hash: 'h'})"
+            "-[:PART_OF]->(:Chunk {id: 'crash-chunk-1', text: 'new'})",
+            {"pid": pending_id, "path": record.path},
+        )
+        await rag._graph_store.set_pending_cleanup_state(pending_id, candidates, old_chunks)
+        assert await rag._graph_store.mark_pending_committed(pending_id) == 1
+        a.write_text("Quillon stayed home.")
+        b.write_text("Zedrick met Marlowe.")
+
+        # Hold b between writing Zedrick and linking him until a's Phase 0
+        # has finished.
+        recovered = asyncio.Event()
+        real_phase0 = rag._phase0_recover_prior_operations
+
+        async def phase0(resolved_id, ctx):
+            try:
+                return await real_phase0(resolved_id, ctx)
+            finally:
+                if resolved_id == a_id:
+                    recovered.set()
+
+        rag._phase0_recover_prior_operations = phase0
+        _hold_after_writing(rag, "Zedrick", recovered)
+
+        results = await rag.ingest([str(a), str(b)], extractor=extractor, resolver=resolver)
+
+        assert not any(isinstance(r, Exception) for r in results), results
+        assert await rag._graph_store.find_pending(a_id) is None, "a's crash was not recovered"
         assert await _entity_count(rag, "Zedrick") == 1, "a's cleanup deleted b's entity"
 
     async def test_concurrent_updates_preserve_shared_entity(

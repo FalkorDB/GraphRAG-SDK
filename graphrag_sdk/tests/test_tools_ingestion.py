@@ -640,6 +640,10 @@ class FakeRAG:
             metadata=meta,
         )
 
+    async def _ingest_needs_exclusive(self, document_id: str) -> bool:
+        record = self.records.get(document_id)
+        return record is not None and not record.content_hash
+
     async def ingest(self, source=None, *, text=None, document_id=None, planner=None, **kw):
         if text is not None:
             self.calls.append(("ingest_text", (text, document_id)))
@@ -2114,6 +2118,24 @@ class TestIngestsAndUpdatesDoNotOverlap:
         assert rag.entered == ["a"]
         rag.gates["a"].set()
         await asyncio.gather(ingest, update)
+        assert rag.entered == ["a", "b"] and rag.peak == 1
+        assert _lock_is_free(tk)
+
+    async def test_a_text_ingest_that_replaces_a_hashless_document_runs_alone(self, corpus):
+        """ingest() hands a Document without a content_hash to update(), so the
+        text ingest that does so waits for running ingests, like an update."""
+        rag = _Held()
+        rag.records["b"] = DocumentRecord(path="b")  # an earlier write was incomplete
+        rag.gates["a"] = asyncio.Event()
+        tk = toolkit(rag, corpus)
+        first = asyncio.create_task(tk.ingest(text="A", document_id="a"))
+        await _settle()
+        second = asyncio.create_task(tk.new_session().ingest(text="B", document_id="b"))
+        await _settle()
+        assert rag.entered == ["a"]
+        assert tk._ingest_lock()._updates_waiting == 1
+        rag.gates["a"].set()
+        await asyncio.gather(first, second)
         assert rag.entered == ["a", "b"] and rag.peak == 1
         assert _lock_is_free(tk)
 

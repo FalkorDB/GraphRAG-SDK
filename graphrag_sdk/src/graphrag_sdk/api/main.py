@@ -3520,7 +3520,9 @@ class GraphRAG:
                 and config write (caller handles them after the batch).
             _defer_handoff: Internal flag — when True, raise
                 :class:`_DeferredHandoff` instead of handing a hashless
-                Document to ``update()``; the batch does it last.
+                Document to ``update()`` or running Phase 0's recovery
+                (see :meth:`_ingest_needs_exclusive`); the batch does those
+                last.
         """
         if ctx is None:
             ctx = Context()
@@ -3536,6 +3538,11 @@ class GraphRAG:
             source if text is None else None, text, None
         )
         self._check_no_pending_marker(resolved_id)
+        # A batch's first pass leaves to its second, with the hand-offs, a
+        # source whose Phase 0 would clean up: that cleanup deletes entities
+        # no Document mentions, as a sibling's are until it links them.
+        if _defer_handoff and await self._ingest_needs_exclusive(resolved_id):
+            raise _DeferredHandoff
         # Phase 0: if a prior update/delete crashed mid-cutover for this
         # id, finish that recovery before starting a fresh ingest. Cheap
         # (a few Cypher round-trips with empty result sets) on the common
@@ -3750,8 +3757,9 @@ class GraphRAG:
         # update()'s orphan cleanup deletes an entity no Document mentions. A
         # sibling links its entities to its Document only after writing them,
         # so a hand-off running alongside could delete one the sibling still
-        # needs. Hand-offs therefore run after every other source is written,
-        # one after another.
+        # needs. Hand-offs, and sources whose Phase 0 has a crashed operation
+        # to finish, therefore run after every other source is written, one
+        # after another.
         async def _one(src: str, defer: bool) -> IngestionResult | Exception | None:
             async with sem:
                 try:
@@ -4259,6 +4267,25 @@ class GraphRAG:
         # state properties.
         await self._run_post_cutover_cleanup(document_id, ctx)
         await self._graph_store.delete_document_node(document_id)
+
+    async def _ingest_needs_exclusive(self, resolved_id: str) -> bool:
+        """Whether an ``ingest()`` of this id would run orphan cleanup.
+
+        It does when the stored Document has no ``content_hash`` (the call
+        hands it to ``update()``) or a crashed update or delete left work for
+        :meth:`_phase0_recover_prior_operations`. That cleanup deletes
+        entities no Document mentions, which is also the state of an entity
+        another ingest has written but not yet linked, so such a call must
+        not run beside other writes. Read-only; the same probes Phase 0 makes.
+        """
+        record = await self._graph_store.get_document_record(resolved_id)
+        if record is not None and not record.content_hash:
+            return True
+        return bool(
+            await self._graph_store.has_pending_delete(resolved_id)
+            or await self._graph_store.find_pending(resolved_id) is not None
+            or await self._graph_store.get_cleanup_state(resolved_id) is not None
+        )
 
     async def _phase0_recover_prior_operations(self, resolved_id: str, ctx: Context) -> None:
         """Phase 0 — handle recoverable leftovers from a prior crashed

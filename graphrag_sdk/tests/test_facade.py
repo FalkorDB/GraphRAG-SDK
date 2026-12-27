@@ -1557,6 +1557,52 @@ class TestGraphRAGBatchIngest:
         assert isinstance(result, IngestionResult)
 
 
+class TestIngestNeedsExclusive:
+    """An ingest that would run orphan cleanup: a batch's first pass defers it
+    and the toolkit runs it with the ingest lock held alone."""
+
+    @staticmethod
+    def _store(graphrag, leftover: str):
+        from graphrag_sdk.core.models import DocumentRecord
+
+        store = graphrag._graph_store
+        store.get_document_record = AsyncMock(
+            return_value=None
+            if leftover == "new document"
+            else DocumentRecord(path="d", content_hash=None if leftover == "no hash" else "h")
+        )
+        store.has_pending_delete = AsyncMock(return_value=leftover == "pending delete")
+        store.find_pending = AsyncMock(
+            return_value=("COMMITTED", "d__pending__x", "h")
+            if leftover == "committed update"
+            else None
+        )
+        store.get_cleanup_state = AsyncMock(
+            return_value=(["e1"], ["c1"]) if leftover == "cleanup state" else None
+        )
+
+    @pytest.mark.parametrize(
+        "leftover", ["no hash", "pending delete", "committed update", "cleanup state"]
+    )
+    async def test_cleanup_ahead_needs_the_graph_alone(self, graphrag, leftover):
+        self._store(graphrag, leftover)
+        assert await graphrag._ingest_needs_exclusive("d") is True
+
+    @pytest.mark.parametrize("leftover", ["new document", "nothing"])
+    async def test_a_plain_ingest_does_not(self, graphrag, leftover):
+        self._store(graphrag, leftover)
+        assert await graphrag._ingest_needs_exclusive("d") is False
+
+    async def test_a_batch_defers_such_a_source_before_phase0(self, graphrag):
+        from graphrag_sdk.api.main import _DeferredHandoff
+
+        graphrag._ingest_needs_exclusive = AsyncMock(return_value=True)
+        graphrag._phase0_recover_prior_operations = AsyncMock()
+        with pytest.raises(_DeferredHandoff):
+            await graphrag._ingest_single("d", text="t", document_id="d", _defer_handoff=True)
+        graphrag._phase0_recover_prior_operations.assert_not_awaited()
+
+
 class TestGraphRAGBatchIngestPartialFailure:
     """A7: per-source failures must surface via the result list, not abort the batch."""
 
