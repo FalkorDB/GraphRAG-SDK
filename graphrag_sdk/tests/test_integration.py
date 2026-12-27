@@ -581,6 +581,41 @@ class TestIncrementalUpdateInvariants:
         assert getattr(results[0], "replaced_existing", False)
         assert await _entity_count(rag, "Zedrick") == 1, "a's cleanup deleted b's entity"
 
+    async def test_a_replacement_waits_for_another_documents_ingest(
+        self, real_falkordb_rag_factory
+    ):
+        """The batch case with two separate ingest() calls: a is hashless and
+        its new text drops Zedrick, b mentions Zedrick. a's update() must not
+        run its orphan cleanup while b has written Zedrick but not linked him."""
+        import asyncio
+
+        rag, extractor, resolver = _names_rag(real_falkordb_rag_factory)
+        strategies = {"extractor": extractor, "resolver": resolver}
+        await rag.ingest(text="Zedrick met Quillon.", document_id="a", **strategies)
+        await rag._graph_store.query_raw("MATCH (d:Document) REMOVE d.content_hash")
+
+        held, updated = asyncio.Event(), asyncio.Event()
+        real_update = rag.update
+
+        async def update(*args, **kwargs):
+            try:
+                return await real_update(*args, **kwargs)
+            finally:
+                updated.set()
+
+        rag.update = update
+        _hold_after_writing(rag, "Zedrick", updated, held)
+
+        b = asyncio.create_task(
+            rag.ingest(text="Zedrick met Marlowe.", document_id="b", **strategies)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+        a = await rag.ingest(text="Quillon stayed home.", document_id="a", **strategies)
+        await b
+
+        assert getattr(a, "replaced_existing", False)
+        assert await _entity_count(rag, "Zedrick") == 1, "a's cleanup deleted b's entity"
+
     async def test_a_second_ingest_of_a_document_waits_for_the_first(
         self, real_falkordb_rag_factory
     ):

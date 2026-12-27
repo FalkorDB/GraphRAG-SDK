@@ -640,18 +640,8 @@ class FakeRAG:
             metadata=meta,
         )
 
-    def _defer_if_replacing(self, document_id: str | None) -> None:
-        """Like GraphRAG.ingest(): a stored Document without a content_hash
-        goes to update(), which a caller deferring hand-offs is told first."""
-        from graphrag_sdk.api.main import _HANDOFFS_DEFERRED, _DeferredHandoff
-
-        record = self.records.get(document_id or "")
-        if record is not None and not record.content_hash and _HANDOFFS_DEFERRED.get():
-            raise _DeferredHandoff
-
     async def ingest(self, source=None, *, text=None, document_id=None, planner=None, **kw):
         if text is not None:
-            self._defer_if_replacing(document_id)
             self.calls.append(("ingest_text", (text, document_id)))
             res = self._result(document_id or "doc", None)
             res.metadata["pruned"] = self.pruned.get("text", {})
@@ -2087,8 +2077,6 @@ class _Held(FakeRAG):
             self.active -= 1
 
     async def ingest(self, source=None, *, document_id=None, **kw):
-        if kw.get("text") is not None:
-            self._defer_if_replacing(document_id)  # before it writes anything
         await self._hold(document_id)
         return await super().ingest(source, document_id=document_id, **kw)
 
@@ -2126,24 +2114,6 @@ class TestIngestsAndUpdatesDoNotOverlap:
         assert rag.entered == ["a"]
         rag.gates["a"].set()
         await asyncio.gather(ingest, update)
-        assert rag.entered == ["a", "b"] and rag.peak == 1
-        assert _lock_is_free(tk)
-
-    async def test_a_text_ingest_that_replaces_a_hashless_document_runs_alone(self, corpus):
-        """ingest() hands a Document without a content_hash to update(), so the
-        text ingest that does so waits for running ingests, like an update."""
-        rag = _Held()
-        rag.records["b"] = DocumentRecord(path="b")  # an earlier write was incomplete
-        rag.gates["a"] = asyncio.Event()
-        tk = toolkit(rag, corpus)
-        first = asyncio.create_task(tk.ingest(text="A", document_id="a"))
-        await _settle()
-        second = asyncio.create_task(tk.new_session().ingest(text="B", document_id="b"))
-        await _settle()
-        assert rag.entered == ["a"]
-        assert tk._ingest_lock()._updates_waiting == 1
-        rag.gates["a"].set()
-        await asyncio.gather(first, second)
         assert rag.entered == ["a", "b"] and rag.peak == 1
         assert _lock_is_free(tk)
 

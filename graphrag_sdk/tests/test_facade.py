@@ -1593,15 +1593,6 @@ class TestIngestNeedsExclusive:
         self._store(graphrag, leftover)
         assert await graphrag._ingest_needs_exclusive("d") is False
 
-    async def test_a_caller_deferring_handoffs_is_told_before_phase0(self, graphrag):
-        from graphrag_sdk.api.main import _DeferredHandoff, _deferring_handoffs
-
-        graphrag._ingest_needs_exclusive = AsyncMock(return_value=True)
-        graphrag._phase0_recover_prior_operations = AsyncMock()
-        with _deferring_handoffs(), pytest.raises(_DeferredHandoff):
-            await graphrag._ingest_single("d", text="t", document_id="d")
-        graphrag._phase0_recover_prior_operations.assert_not_awaited()
-
     async def test_a_batch_defers_such_a_source_before_phase0(self, graphrag):
         from graphrag_sdk.api.main import _DeferredHandoff
 
@@ -1610,6 +1601,67 @@ class TestIngestNeedsExclusive:
         with pytest.raises(_DeferredHandoff):
             await graphrag._ingest_single("d", text="t", document_id="d", _defer_handoff=True)
         graphrag._phase0_recover_prior_operations.assert_not_awaited()
+        assert graphrag._writers_lock()._ingests == 0  # its shared hold is given back
+
+
+class TestWritersLock:
+    """An ingest that runs orphan cleanup holds the writers' lock alone: it
+    waits for running ingests of other documents, and later ones wait for it."""
+
+    async def test_a_replacement_waits_for_other_documents_ingests(self, graphrag):
+        import asyncio
+
+        from graphrag_sdk.api.main import _DeferredHandoff
+
+        order: list[str] = []
+        gates = {"a": asyncio.Event()}
+
+        async def needs_exclusive(document_id: str) -> bool:
+            return document_id == "b"  # b is hashless: replaced through update()
+
+        async def locked(source, *, document_id, _defer_handoff, **kw):
+            if _defer_handoff and await needs_exclusive(document_id):
+                raise _DeferredHandoff
+            order.append(f"{document_id} in")
+            if document_id in gates:
+                await gates[document_id].wait()
+            order.append(f"{document_id} out")
+
+        graphrag._ingest_single_locked = locked
+        a = asyncio.create_task(graphrag._ingest_single("a", text="t", document_id="a"))
+        await asyncio.sleep(0.01)
+        b = asyncio.create_task(graphrag._ingest_single("b", text="t", document_id="b"))
+        await asyncio.sleep(0.01)
+        c = asyncio.create_task(graphrag._ingest_single("c", text="t", document_id="c"))
+        await asyncio.sleep(0.01)
+        assert order == ["a in"]  # b waits for a; c waits behind b
+        gates["a"].set()
+        await asyncio.gather(a, b, c)
+        assert order == ["a in", "a out", "b in", "b out", "c in", "c out"]
+
+    @pytest.mark.parametrize(
+        ("stored", "recovery", "alone"),
+        [(False, False, False), (True, False, True), (False, True, True)],
+        ids=["first-write", "resync", "recovery"],
+    )
+    async def test_a_table_holds_it_alone_to_resync_or_recover(
+        self, graphrag, stored, recovery, alone
+    ):
+        from graphrag_sdk.core.models import DocumentRecord
+
+        writers = graphrag._writers_lock()
+        seen: list[tuple[bool, int]] = []
+
+        async def locked(*a, **kw):
+            seen.append((writers._updating, writers._ingests))
+
+        graphrag._graph_store.get_document_record = AsyncMock(
+            return_value=DocumentRecord(path="t.csv", content_hash="h") if stored else None
+        )
+        graphrag._ingest_needs_exclusive = AsyncMock(return_value=recovery)
+        graphrag._ingest_structured_locked = locked
+        await graphrag._ingest_structured("t.csv", MagicMock(), document_id="t")
+        assert seen == [(True, 0)] if alone else seen == [(False, 1)]
 
 
 class TestDocumentLock:

@@ -15,7 +15,7 @@ import logging
 import os
 import re
 import unicodedata
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -31,6 +31,7 @@ from graphrag_sdk.core.exceptions import (
     ModelLoadError,
     ReadOnlyViolation,
 )
+from graphrag_sdk.core.locks import SharedExclusiveLock
 from graphrag_sdk.core.models import (
     RESERVED_NODE_LABELS,
     DocumentOutput,
@@ -127,64 +128,6 @@ _MULTIPATH_PATH = {
 _ALL_MULTIPATH_PATHS = frozenset(_MULTIPATH_PATH.values())
 #: Paths that find the entities links walk from.
 _SEED_PATHS = frozenset({"facts", "exact_names", "fuzzy_names"})
-
-
-class _IngestLock:
-    """Ingests share it; an update holds it alone.
-
-    ``update()``'s orphan cleanup deletes an entity no chunk mentions, which
-    is also the state of an entity an ingest running beside it has written but
-    not yet linked. So an update waits for the running ingests, and ingests
-    wait while it runs. An update that is waiting goes before ingests that
-    come after it, so a stream of ingests cannot hold it off. A hold is given
-    back on error and on cancellation.
-    """
-
-    def __init__(self) -> None:
-        self._cond = asyncio.Condition()
-        self._ingests = 0
-        self._updating = False
-        self._updates_waiting = 0
-
-    @contextlib.asynccontextmanager
-    async def shared(self) -> AsyncIterator[None]:
-        """Held by an ingest: other ingests may hold it too, an update may not."""
-        async with self._cond:
-            await self._cond.wait_for(lambda: not self._updating and not self._updates_waiting)
-            self._ingests += 1
-        try:
-            yield
-        finally:
-            self._ingests -= 1
-            await self._wake()
-
-    @contextlib.asynccontextmanager
-    async def exclusive(self) -> AsyncIterator[None]:
-        """Held by an update: nothing else holds it meanwhile."""
-        async with self._cond:
-            self._updates_waiting += 1
-            try:
-                await self._cond.wait_for(lambda: not self._updating and not self._ingests)
-            except BaseException:
-                self._updates_waiting -= 1
-                # The ingests this update held back may go now.
-                self._cond.notify_all()
-                raise
-            self._updates_waiting -= 1
-            self._updating = True
-        try:
-            yield
-        finally:
-            self._updating = False
-            await self._wake()
-
-    async def _wake(self) -> None:
-        async def notify() -> None:
-            async with self._cond:
-                self._cond.notify_all()
-
-        # Shielded, so a holder cancelled on its way out still wakes the others.
-        await asyncio.shield(notify())
 
 
 class _FixedPlan:
@@ -1488,29 +1431,13 @@ class GraphRAGToolkit:
                     )
                 status = "reextracted" if result.replaced_existing else "ingested"
             else:
-                # local import: avoid cycle
-                from graphrag_sdk.api.main import _DeferredHandoff, _deferring_handoffs
-
-                # ingest() hands a Document without a content_hash to update()
-                # and first finishes the cleanup of a crashed update or
-                # delete. Either deletes entities no Document mentions, so it
-                # must hold the lock alone, like an update. Under the shared
-                # hold, ingest() raises instead, before writing anything, and
-                # the call is made again holding the lock alone. It decides
-                # after any other ingest of this id has finished, so the
-                # answer cannot go stale before it acts on it.
-                lock = self._ingest_lock()
-                try:
-                    async with lock.shared():
-                        with _deferring_handoffs():
-                            result = await self._rag.ingest(
-                                text=inp.text, document_id=inp.document_id, ctx=ctx
-                            )
-                except _DeferredHandoff:
-                    async with lock.exclusive():
-                        result = await self._rag.ingest(
-                            text=inp.text, document_id=inp.document_id, ctx=ctx
-                        )
+                # A Document without a content_hash makes ingest() replace it
+                # through update(); GraphRAG then waits for every other ingest
+                # to finish, these included, before its cleanup runs.
+                async with self._ingest_lock().shared():
+                    result = await self._rag.ingest(
+                        text=inp.text, document_id=inp.document_id, ctx=ctx
+                    )
                 unchanged = (result.metadata or {}).get("skipped_unchanged")
                 status = "unchanged" if unchanged else "ingested"
             incomplete = _incomplete(result)
@@ -1608,16 +1535,16 @@ class GraphRAGToolkit:
             self._shared[name] = held
         return held[1]
 
-    def _ingest_lock(self) -> _IngestLock:
+    def _ingest_lock(self) -> SharedExclusiveLock:
         """The ingest / update lock shared by every session copy of this toolkit.
 
-        Ingests share it and an update holds it alone (see :class:`_IngestLock`);
+        Ingests share it and an update holds it alone (see :class:`SharedExclusiveLock`);
         remade when the running loop changes, like :meth:`_lock`.
         """
         loop = asyncio.get_running_loop()
         held = self._shared.get("ingest_lock")
         if held is None or held[0] is not loop:
-            held = (loop, _IngestLock())
+            held = (loop, SharedExclusiveLock())
             self._shared["ingest_lock"] = held
         return held[1]
 

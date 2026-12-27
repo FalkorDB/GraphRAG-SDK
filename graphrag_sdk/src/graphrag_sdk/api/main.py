@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import contextvars
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
@@ -15,7 +15,7 @@ import logging
 import os
 import re
 import warnings
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, Literal, NoReturn, cast, overload
 from uuid import uuid4
 
@@ -39,6 +39,7 @@ from graphrag_sdk.core.exceptions import (
     LatencyBudgetExceededError,
     LoaderError,
 )
+from graphrag_sdk.core.locks import SharedExclusiveLock
 from graphrag_sdk.core.models import (
     ApplyChangesResult,
     Attribute,
@@ -284,26 +285,9 @@ _QUESTION_REWRITE_PROMPT = (
 
 
 class _DeferredHandoff(Exception):
-    """A batch source that must go through ``update()`` once its siblings are written."""
-
-
-_HANDOFFS_DEFERRED: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "graphrag_handoffs_deferred", default=False
-)
-
-
-@contextlib.contextmanager
-def _deferring_handoffs() -> Iterator[None]:
-    """Within this block, an ``ingest()`` that would run orphan cleanup (see
-    :meth:`GraphRAG._ingest_needs_exclusive`) raises :class:`_DeferredHandoff`
-    before writing anything. For a caller holding a lock that other writers
-    share, such as the toolkit's: it then calls again holding the lock alone.
-    """
-    token = _HANDOFFS_DEFERRED.set(True)
-    try:
-        yield
-    finally:
-        _HANDOFFS_DEFERRED.reset(token)
+    """Raised, before any write, by an ingest that would run orphan cleanup
+    (see :meth:`GraphRAG._ingest_needs_exclusive`) while it may not hold the
+    writers' lock alone."""
 
 
 class GraphRAG:
@@ -457,9 +441,10 @@ class GraphRAG:
         # Serialises the ontology writers; see _ontology_lock().
         self._ontology_write_lock: asyncio.Lock | None = None
         self._ontology_write_loop: asyncio.AbstractEventLoop | None = None
-        # Serialises ingest()'s hand-offs to update(); see _replace_lock().
-        self._replace_write_lock: asyncio.Lock | None = None
-        self._replace_write_loop: asyncio.AbstractEventLoop | None = None
+        # Ingests share it; one that runs orphan cleanup holds it alone. See
+        # _writers_lock().
+        self._writers: SharedExclusiveLock | None = None
+        self._writers_loop: asyncio.AbstractEventLoop | None = None
         # One lock per document id being ingested; see _document_lock().
         self._document_locks: dict[str, list[Any]] = {}
         self._document_locks_loop: asyncio.AbstractEventLoop | None = None
@@ -617,19 +602,20 @@ class GraphRAG:
             self._ontology_write_loop = loop
         return self._ontology_write_lock
 
-    def _replace_lock(self) -> asyncio.Lock:
-        """The lock ``ingest()`` holds while it hands a document to ``update()``.
+    def _writers_lock(self) -> SharedExclusiveLock:
+        """Every ``ingest()`` on this GraphRAG holds it.
 
-        A batch ingests in parallel, but updates run one at a time unless the
-        caller has checked that they share no entity (see ``apply_changes``'
-        ``update_concurrency``). Bound to the running loop, like
-        :meth:`_ontology_lock`.
+        Ingests share it. One that replaces its Document through ``update()``
+        or finishes a crashed update's or delete's cleanup (see
+        :meth:`_ingest_needs_exclusive`) holds it alone: that cleanup deletes
+        entities no Document mentions, as another ingest's are until it links
+        them. Bound to the running loop, like :meth:`_ontology_lock`.
         """
         loop = asyncio.get_running_loop()
-        if self._replace_write_lock is None or self._replace_write_loop is not loop:
-            self._replace_write_lock = asyncio.Lock()
-            self._replace_write_loop = loop
-        return self._replace_write_lock
+        if self._writers is None or self._writers_loop is not loop:
+            self._writers = SharedExclusiveLock()
+            self._writers_loop = loop
+        return self._writers
 
     @contextlib.asynccontextmanager
     async def _document_lock(self, document_id: str) -> AsyncIterator[None]:
@@ -640,7 +626,7 @@ class GraphRAG:
         ``ingest()`` replaces through ``update()``: a second ingest of the same
         id would replace the first mid-write. Ingests of different ids do not
         wait for each other. Within this process only; bound to the running
-        loop, like :meth:`_replace_lock`.
+        loop, like :meth:`_writers_lock`.
         """
         loop = asyncio.get_running_loop()
         if self._document_locks_loop is not loop:
@@ -2493,13 +2479,14 @@ class GraphRAG:
                         "edges, not a Document. Pass the table's source as document_id, "
                         "or none."
                     )
-                return await self._write_relationship_source(
-                    source,
-                    mapping,
-                    record_loader=record_loader,
-                    strict=strict_mapping,
-                    ctx=ctx,
-                )
+                async with self._writers_lock().shared():
+                    return await self._write_relationship_source(
+                        source,
+                        mapping,
+                        record_loader=record_loader,
+                        strict=strict_mapping,
+                        ctx=ctx,
+                    )
             return await self._ingest_structured(
                 source,
                 mapping,
@@ -3153,6 +3140,43 @@ class GraphRAG:
         strict: bool = False,
         ctx: Context | None = None,
     ) -> StructuredIngestionResult:
+        """Write a structured source, holding the writers' lock.
+
+        A table already in the graph is re-synced through ``update()``, and
+        Phase 0 may have a crashed operation to finish: either runs orphan
+        cleanup, so holds the lock alone (see :meth:`_writers_lock`). A first
+        write shares it with other ingests.
+        """
+        table_id = document_id or self._table_document_id(mapping)
+        run = functools.partial(
+            self._ingest_structured_locked,
+            source,
+            mapping,
+            document_id=document_id,
+            record_loader=record_loader,
+            strict=strict,
+            ctx=ctx,
+        )
+        writers = self._writers_lock()
+        async with self._document_lock(table_id):
+            async with writers.shared():
+                if await self._graph_store.get_document_record(
+                    table_id
+                ) is None and not await self._ingest_needs_exclusive(table_id):
+                    return await run()
+            async with writers.exclusive():
+                return await run()
+
+    async def _ingest_structured_locked(
+        self,
+        source: str,
+        mapping: TableMapping,
+        *,
+        document_id: str | None = None,
+        record_loader: RecordLoaderStrategy | None = None,
+        strict: bool = False,
+        ctx: Context | None = None,
+    ) -> StructuredIngestionResult:
         """Write a structured source, re-syncing it if it is already in the graph.
 
         A table is a snapshot, not an addition. Ingesting one that is already
@@ -3574,27 +3598,38 @@ class GraphRAG:
                 :class:`_DeferredHandoff` instead of handing a hashless
                 Document to ``update()`` or running Phase 0's recovery
                 (see :meth:`_ingest_needs_exclusive`); the batch does those
-                last. Also set inside :func:`_deferring_handoffs`.
+                last. When False, such an ingest waits to hold the writers'
+                lock alone (see :meth:`_writers_lock`).
         """
         # Two ingests of one id run one after the other (see _document_lock).
         resolved_id = document_id or self._resolve_document_id(
             source if text is None else None, text, None
         )
+        run = functools.partial(
+            self._ingest_single_locked,
+            source,
+            text=text,
+            document_id=resolved_id,
+            loader=loader,
+            chunker=chunker,
+            extractor=extractor,
+            resolver=resolver,
+            auto=auto,
+            planner=planner,
+            ctx=ctx,
+            _skip_post=_skip_post,
+        )
+        writers = self._writers_lock()
         async with self._document_lock(resolved_id):
-            return await self._ingest_single_locked(
-                source,
-                text=text,
-                document_id=resolved_id,
-                loader=loader,
-                chunker=chunker,
-                extractor=extractor,
-                resolver=resolver,
-                auto=auto,
-                planner=planner,
-                ctx=ctx,
-                _skip_post=_skip_post,
-                _defer_handoff=_defer_handoff or _HANDOFFS_DEFERRED.get(),
-            )
+            try:
+                async with writers.shared():
+                    return await run(_defer_handoff=True)
+            except _DeferredHandoff:
+                if _defer_handoff:
+                    raise
+            # Its orphan cleanup must not run beside another ingest.
+            async with writers.exclusive():
+                return await run(_defer_handoff=False)
 
     async def _ingest_single_locked(
         self,
@@ -3627,9 +3662,10 @@ class GraphRAG:
             source if text is None else None, text, None
         )
         self._check_no_pending_marker(resolved_id)
-        # A batch's first pass leaves to its second, with the hand-offs, a
-        # source whose Phase 0 would clean up: that cleanup deletes entities
-        # no Document mentions, as a sibling's are until it links them.
+        # Under the shared hold, a source whose Phase 0 or hand-off would
+        # clean up says so before writing anything: that cleanup deletes
+        # entities no Document mentions, as another ingest's are until it
+        # links them.
         if _defer_handoff and await self._ingest_needs_exclusive(resolved_id):
             raise _DeferredHandoff
         # Phase 0: if a prior update/delete crashed mid-cutover for this
@@ -3679,25 +3715,25 @@ class GraphRAG:
                 f"ingest: '{resolved_id}' is in the graph without a content_hash "
                 "(an earlier write was incomplete); replacing it through update()"
             )
-            async with self._replace_lock():
-                if text is not None and source == resolved_id:
-                    return await self.update(
-                        text=text,
-                        document_id=resolved_id,
-                        chunker=chunker,
-                        extractor=extractor,
-                        resolver=resolver,
-                        ctx=ctx,
-                    )
+            # Holding the writers' lock alone (see _ingest_single).
+            if text is not None and source == resolved_id:
                 return await self.update(
-                    source,
+                    text=text,
                     document_id=resolved_id,
-                    loader=loader,
                     chunker=chunker,
                     extractor=extractor,
                     resolver=resolver,
                     ctx=ctx,
                 )
+            return await self.update(
+                source,
+                document_id=resolved_id,
+                loader=loader,
+                chunker=chunker,
+                extractor=extractor,
+                resolver=resolver,
+                ctx=ctx,
+            )
 
         doc_info = DocumentInfo(uid=resolved_id, path=path_for_node)
 
