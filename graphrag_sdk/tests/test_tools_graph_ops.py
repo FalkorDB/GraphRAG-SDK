@@ -472,9 +472,22 @@ async def test_expand_triples_shows_list_columns_of_a_table_edge():
     [triple] = await ops.expand_triples(store, ["e1"], hops=1)
     assert triple["fact"].split("; ") == [
         "staff__active: False",
-        "staff__ids: " + ", ".join(["7"] * ops.VECTOR_MIN_LENGTH),
         "staff__levels: 1, 2",
         "staff__long: " + "x" * 200 + ", " + "y" * 98 + "…[truncated]",
         "staff__salary: 100",
         "staff__tags: manager, engineer",
     ]
+
+
+def test_edge_value_text_stops_joining_past_the_cut():
+    class Items(list):
+        read = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                Items.read += 1
+                yield item
+
+    expected = ", ".join(["word"] * 10_000)[:300] + "…[truncated]"
+    assert ops._edge_value_text(Items(["word"] * 10_000)) == expected
+    assert Items.read < 100

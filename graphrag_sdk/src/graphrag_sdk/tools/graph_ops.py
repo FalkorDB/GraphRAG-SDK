@@ -147,13 +147,16 @@ def _path_text(path: Any, max_chars: int) -> str:
 
 def _edge_value_text(value: Any, max_chars: int = 300) -> str:
     """A relationship table's column value as text, ``""`` when there is
-    nothing to show. A list reads as its items, joined. An embedding holds
-    floats, so a long list of integers is shown."""
-    if isinstance(value, list | tuple) and not (
-        _is_vector(value) and any(isinstance(v, float) for v in value)
-    ):
-        items = (_edge_value_text(v, max_chars) for v in value)
-        value = ", ".join(item for item in items if item)
+    nothing to show. A list reads as its items, joined, and stops once past
+    ``max_chars``; a vector is omitted, as in ``to_jsonable``."""
+    if isinstance(value, list | tuple) and not _is_vector(value):
+        text = ""
+        for v in value:
+            if item := _edge_value_text(v, max_chars):
+                text = f"{text}, {item}" if text else item
+                if len(text) > max_chars:
+                    break
+        value = text
     if isinstance(value, str | int | float | bool):
         return str(to_jsonable(value, max_chars=max_chars))
     return ""
