@@ -10,6 +10,7 @@ import hashlib
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -75,15 +76,141 @@ def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._H
     unchanged data to ``update()``'s no-op short circuit.
     """
     digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
-    digest.update(b"\x00columns\x00" + "\x1f".join(columns).encode("utf-8"))
+    digest.update(_RECORD_HASH_VERSION)
+    digest.update(_frame(b"C", b"".join(_encode_cell(column) for column in columns)))
     return digest
 
 
-def _feed_record(digest: hashlib._Hash, columns: list[str], record: dict[str, Any]) -> None:
-    """Fold one record into a digest, reading columns in declared order."""
-    digest.update(b"\x00row\x00")
-    for column in columns:
-        digest.update(f"{column}={record.get(column, '')}\x1f".encode())
+# Bumped whenever the encoding below changes, so a stored hash from an older
+# encoding can never be mistaken for one from this encoding.
+_RECORD_HASH_VERSION = b"\x00records-v2\x00"
+
+
+def _frame(tag: bytes, payload: bytes) -> bytes:
+    """A tag, the payload's length, then the payload: never ambiguous to concatenate."""
+    return tag + len(payload).to_bytes(8, "big") + payload
+
+
+_CONTAINER_TAGS: dict[type, bytes] = {list: b"L", tuple: b"T", dict: b"D"}
+# A column the record lacks, which record_cells() treats unlike an explicit None.
+_MISSING = _frame(b"M", b"")
+_END = object()
+
+
+def _encode_scalar(value: Any, nested: bool = False) -> bytes:
+    """Encode a value that is not an exact list, tuple or dict.
+
+    ``nested`` marks a value inside a container, where it is rendered by repr().
+    """
+    kind = type(value)
+    if value is None:
+        return _frame(b"N", b"")
+    if kind is bool:
+        return _frame(b"B", b"1" if value else b"0")
+    if kind is int:
+        return _frame(b"I", str(value).encode("ascii"))
+    if kind is float:
+        return _frame(b"F", repr(value).encode("ascii"))
+    if kind is str:
+        return _frame(b"S", value.encode("utf-8", "surrogatepass"))
+    if kind is bytes:
+        return _frame(b"Y", value)
+    if kind is bytearray:
+        return _frame(b"A", bytes(value))
+    # Dates, decimals, subclasses of built-ins (a namedtuple, an OrderedDict)
+    # and loader-specific types: the qualified type keeps "2024-01-02" the date
+    # apart from "2024-01-02" the text. A cell reaches the graph through str()
+    # and the chunk text through format(); a container renders its items through
+    # repr(). So a top-level value keeps str() and format(), skipping a default
+    # repr() that carries a per-instance address, and a nested value keeps str()
+    # and repr(). Each is normalised to an exact str, since a subclass's
+    # __str__ may return itself.
+    name = f"{kind.__module__}.{kind.__qualname__}"
+    texts = [name, str.__str__(str(value))]
+    texts.append(str.__str__(repr(value) if nested else format(value, "")))
+    encoded = b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts)
+    # A subclass of a built-in can render two values identically while a cast
+    # (float(raw), int(raw), str(raw)) stores them apart, so the underlying
+    # value is kept too, read through the base type's own methods since the
+    # subclass may override them.
+    if isinstance(value, float):
+        encoded += _frame(b"F", float.__repr__(value).encode("ascii"))
+    elif isinstance(value, int):
+        encoded += _frame(b"I", int.__repr__(value).encode("ascii"))
+    elif isinstance(value, str):
+        encoded += _frame(b"S", str.__str__(value).encode("utf-8", "surrogatepass"))
+    elif isinstance(value, (bytes, bytearray)):
+        encoded += _frame(b"Y", bytes(memoryview(value)))
+    return _frame(b"O", encoded)
+
+
+def _encode_cell(value: Any) -> bytes:
+    """Encode a cell for the content hash so that distinct values never collide.
+
+    Each value carries its exact type, and containers carry their structure.
+    Hashing ``str(value)`` alone made the list ``["red", "blue"]`` and the text
+    ``"['red', 'blue']"`` identical, though a LIST column casts them to
+    different elements and the chunk keeps each verbatim, so ``update()``
+    skipped a real change. Length prefixes stop a cell holding a separator from
+    reproducing the next cell. Equal inputs still encode identically, which the
+    no-op short circuit depends on.
+
+    Containers are walked with an explicit stack, so a deeply nested cell
+    cannot exhaust the interpreter's recursion limit.
+    """
+    if type(value) not in _CONTAINER_TAGS:
+        # Most cells are scalars: skip the container walk's setup.
+        return _encode_scalar(value)
+    root: list[bytes] = []
+    # Each open container: its tag, the items still to encode, the encodings
+    # gathered so far, and its id for cycle detection.
+    stack: list[tuple[bytes, Iterator[Any], list[bytes], int]] = []
+    # Open container id -> its depth on the stack.
+    open_depths: dict[int, int] = {}
+
+    def visit(item: Any, parts: list[bytes]) -> None:
+        tag = _CONTAINER_TAGS.get(type(item))
+        if tag is None:
+            parts.append(_encode_scalar(item, nested=bool(stack)))
+        elif id(item) in open_depths:
+            # A self-containing value: mark the cycle rather than looping forever,
+            # naming which enclosing container it points back to by its depth.
+            parts.append(_frame(b"R", str(open_depths[id(item)]).encode("ascii")))
+        else:
+            open_depths[id(item)] = len(stack)
+            items = chain.from_iterable(item.items()) if tag == b"D" else iter(item)
+            stack.append((tag, items, [], id(item)))
+
+    visit(value, root)
+    while stack:
+        tag, items, parts, item_id = stack[-1]
+        nxt = next(items, _END)
+        if nxt is _END:
+            stack.pop()
+            del open_depths[item_id]
+            (stack[-1][2] if stack else root).append(_frame(tag, b"".join(parts)))
+        else:
+            visit(nxt, parts)
+    return root[0]
+
+
+def _encode_columns(columns: list[str]) -> list[tuple[str, bytes]]:
+    """Pair each column with its encoded name, once per batch rather than per row."""
+    return [(column, _encode_cell(column)) for column in columns]
+
+
+def _feed_record(
+    digest: hashlib._Hash, columns: list[tuple[str, bytes]], record: dict[str, Any]
+) -> None:
+    """Fold one record into a digest, reading columns in declared order.
+
+    ``columns`` comes from :func:`_encode_columns`.
+    """
+    cells = b"".join(
+        name + (_encode_cell(record[column]) if column in record else _MISSING)
+        for column, name in columns
+    )
+    digest.update(_frame(b"W", cells))
 
 
 def records_content_hash(batch: RecordBatch, mapping: RecordMapping) -> str:
@@ -95,8 +222,9 @@ def records_content_hash(batch: RecordBatch, mapping: RecordMapping) -> str:
     than duplicating the algorithm.
     """
     digest = _new_record_digest(mapping, batch.columns)
+    columns = _encode_columns(batch.columns)
     for record in batch:
-        _feed_record(digest, batch.columns, record)
+        _feed_record(digest, columns, record)
     return digest.hexdigest()
 
 
@@ -1064,8 +1192,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         as unchanged would skip an update that was needed.
         """
         digest = _new_record_digest(mapping, batch.columns)
+        columns = _encode_columns(batch.columns)
         for record in batch:
-            _feed_record(digest, batch.columns, record)
+            _feed_record(digest, columns, record)
         result.content_hash = digest.hexdigest()
 
         chunks: list[TextChunk] = []

@@ -2319,7 +2319,9 @@ class GraphRAG:
         replacements after its other sources, one at a time. Unlike a direct
         ``update()``, a chunk that fails extraction does not raise: as for
         any ingest, the document is stored without a hash and the next
-        ingest repairs it.
+        ingest repairs it. And empty content raises ``ValueError`` and keeps
+        the stored version, where ``update()`` would replace it with an
+        empty document.
 
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
