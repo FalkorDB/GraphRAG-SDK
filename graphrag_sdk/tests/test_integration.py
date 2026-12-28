@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-<<<<<<< HEAD
 import asyncio
-=======
 import json
->>>>>>> 9da3495ca9975861afadabeac4ca93a655f2106f
 import os
 
 import pytest
 
+from graphrag_sdk.core.models import LLMResponse
 from graphrag_sdk.core.providers import Embedder
 from graphrag_sdk.ingestion.pipeline import content_hash
 
@@ -1522,6 +1520,31 @@ class TestIncrementalUpdateInvariants:
         )
 
 
+class _WorksAtLLM(MockLLM):
+    """Finds Alice Smith WORKS_AT Acme Corp in every chunk, answering each
+    extraction step by its prompt, until ``failure`` says how to break."""
+
+    failure: str | None = None
+
+    def invoke(self, prompt, **kwargs):
+        if self.failure == "outage":
+            raise RuntimeError("503 model unavailable")
+        entities = [
+            {"name": "Alice Smith", "type": "Person", "description": "", "confidence": 0.99},
+            {"name": "Acme Corp", "type": "Organization", "description": "", "confidence": 0.99},
+        ]
+        step = "step2" if "relationships" in prompt else "step1"
+        works_at = {"source": "Alice Smith", "target": "Acme Corp", "type": "WORKS_AT"}
+        reply = json.dumps(
+            entities
+            if step == "step1"
+            else {"entities": entities, "relationships": [{**works_at, "description": "works"}]}
+        )
+        if self.failure == f"{step}_cut_off":
+            reply = reply[: len(reply) // 2]
+        return LLMResponse(content=reply)
+
+
 async def _document_chunk_texts(rag, document_id: str) -> list[str]:
     result = await rag._graph_store.query_raw(
         "MATCH (:Document {id: $id})-[]-(c:Chunk) RETURN c.text ORDER BY c.text",
@@ -1988,21 +2011,48 @@ class TestIngestOfChangedDocument:
         assert await _document_chunk_texts(rag, "doc") == [v1]
         assert result.metadata["plan"]["plan"] is not None
 
-    async def test_changed_text_with_a_failed_chunk_is_written_without_a_hash(
-        self, real_falkordb_rag_factory, scripted_llm
+    @pytest.mark.parametrize("failure", ["outage", "step1_cut_off", "step2_cut_off"])
+    async def test_changed_text_whose_extraction_fails_keeps_the_stored_version(
+        self, real_falkordb_rag_factory, failure
     ):
-        # ingest() writes what it could extract; routing a changed document
-        # through update() must not turn a failed chunk into an error.
-        llm = scripted_llm([("Acme Corp", "Organization", "v1")])
+        # Replacing deletes the old chunks and the facts only they supported,
+        # so a chunk the model did not answer for must not replace anything.
+        from graphrag_sdk.core.exceptions import ExtractionError
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
+
+        llm = _WorksAtLLM()
         rag = real_falkordb_rag_factory(llm=llm, resolver=None)
-        v2 = "Acme Corp moved to Berlin."
-        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        extractor = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        v1 = "Alice Smith works at Acme Corp."
+        v2 = "Alice Smith works at Acme Corp since 2020."
 
-        await rag.ingest(text=v2, document_id="memo")
+        async def facts():
+            result = await rag._graph_store.query_raw(
+                "MATCH (a)-[r:RELATES]->(b) RETURN a.name, r.rel_type, b.name"
+            )
+            return result.result_set
 
-        assert await _document_chunk_texts(rag, "memo") == [v2]
+        await rag.ingest(text=v1, document_id="memo", extractor=extractor)
+        assert await facts() == [["Alice Smith", "WORKS_AT", "Acme Corp"]]
+
+        llm.failure = failure
+        with pytest.raises(ExtractionError):
+            await rag.ingest(text=v2, document_id="memo", extractor=extractor)
+
+        assert await _document_chunk_texts(rag, "memo") == [v1]
+        assert await facts() == [["Alice Smith", "WORKS_AT", "Acme Corp"]]
         record = await rag._graph_store.get_document_record("memo")
-        assert record.content_hash is None
+        assert record.content_hash == content_hash(v1)
+
+        llm.failure = None
+        result = await rag.ingest(text=v2, document_id="memo", extractor=extractor)
+
+        assert result.replaced_existing is True
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        assert await facts() == [["Alice Smith", "WORKS_AT", "Acme Corp"]]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v2)
 
     async def test_changed_text_deleted_while_waiting_is_written(
         self, real_falkordb_rag_factory, scripted_llm, monkeypatch

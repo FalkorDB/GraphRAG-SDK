@@ -2143,7 +2143,6 @@ class TestTheFinalizeReminderCountsTables:
         assert rag._docs_since_dedup == 0
 
 
-<<<<<<< HEAD
 class TestFirstTableWriteAndAReplacement:
     async def test_replacement_waits_for_a_first_table_write(
         self, real_falkordb_rag_factory, scripted_llm, orgs_csv, monkeypatch
@@ -2283,7 +2282,8 @@ class TestFirstTableWriteAndAReplacement:
         assert await store.find_pending(doc_id) is None
         rows = await _rows(rag, "MATCH (o:Organization) RETURN o.name ORDER BY o.name")
         assert rows == [["Acme Corp"], ["Globex"]]
-=======
+
+
 class TestDistinctKeysStayDistinctInTheGraph:
     """Issue #420, against a real graph: keys that only differ once normalised
     as a name (case, a space for an underscore) are separate entities."""
@@ -3042,7 +3042,6 @@ class TestDistinctKeysStayDistinctInTheGraph:
             links=[Link("REPORTS_TO", to="Person", by="manager_id", name="manager_name")],
         )
         return directory, staff
->>>>>>> 9da3495ca9975861afadabeac4ca93a655f2106f
 
 
 class TestAnEdgeFactFollowsItsRow:

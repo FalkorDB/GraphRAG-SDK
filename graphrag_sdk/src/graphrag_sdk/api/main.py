@@ -2445,12 +2445,12 @@ class GraphRAG:
         document without a content hash (written by an SDK before 1.1.0,
         or by a run that reported incomplete writes) is replaced the same
         way, since its content cannot be compared. A batch runs its
-        replacements after its other sources, one at a time. Unlike a direct
-        ``update()``, a chunk that fails extraction does not raise: as for
-        any ingest, the document is stored without a hash and the next
-        ingest repairs it. And empty content raises ``ValueError`` and keeps
-        the stored version, where ``update()`` would replace it with an
-        empty document.
+        replacements after its other sources, one at a time. As with a
+        direct ``update()``, a chunk that fails extraction raises
+        ``ExtractionError`` and the stored version stays live: replacing it
+        would delete facts the failed chunk could not confirm. Unlike
+        ``update()``, empty content raises ``ValueError`` and keeps the
+        stored version instead of replacing it with an empty document.
 
         Note:
             Call :meth:`finalize` once after all sources are ingested to run
@@ -3916,7 +3916,9 @@ class GraphRAG:
                 # An update may have rebound or rewritten this id while the
                 # ingest waited; the path guard and decision above are then stale.
                 now = await self._graph_store.get_document_record(resolved_id)
+                # Or it failed and left work for Phase 0, as below.
                 moved = _record_identity(now) != _record_identity(existing)
+                moved = moved or await self._has_recovery_state(resolved_id)
                 if not moved:
                     replaced: IngestionResult = await self._update(
                         source if text is None else None,
@@ -3930,7 +3932,6 @@ class GraphRAG:
                         loaded_document=preloaded_document,
                         # Deleted while this waited for the lock: write it afresh.
                         if_missing="ingest",
-                        require_complete_extraction=False,
                         allow_empty=False,
                     )
             if moved:
@@ -4941,7 +4942,6 @@ class GraphRAG:
         strict_mapping: bool = False,
         ctx: Context | None = None,
         loaded_document: DocumentOutput | None = None,
-        require_complete_extraction: bool = True,
         allow_empty: bool = True,
     ) -> UpdateResult:
         """:meth:`update`, optionally given the document already loaded.
@@ -4949,9 +4949,6 @@ class GraphRAG:
         ``loaded_document`` is what ``ingest()`` loaded (and, for a structural
         plan, parsed) before it found the content changed and routed the
         document here, so it is not loaded a second time.
-        ``require_complete_extraction=False`` keeps ingest's contract for that
-        route: a chunk that fails extraction is left out and the document is
-        stored without a hash, so the next ingest repairs it.
         ``allow_empty=False`` refuses empty text instead of replacing the
         document with an empty one, so an ingest cannot wipe it by accident.
         """
@@ -5262,7 +5259,7 @@ class GraphRAG:
             vector_store=self._vector_store,
             ontology=self._global_ontology,
             # The cutover deletes the old chunks and their facts.
-            require_complete_extraction=require_complete_extraction,
+            require_complete_extraction=True,
         )
 
         try:
@@ -5677,7 +5674,9 @@ class GraphRAG:
                 ``add`` step is pure ingestion with no orphan-cleanup
                 race surface; safe to raise.
             update_concurrency: Per-update concurrency for the ``modified``
-                list. **Default is 1, and you almost certainly should not
+                list. Updates on one ``GraphRAG`` instance now run one at a
+                time whatever this is, so raising it has no effect there.
+                **Default is 1, and you almost certainly should not
                 raise it.** v1.1.0's orphan cleanup is correct under
                 concurrent updates only because ``pipeline.run()``
                 guarantees MENTIONED_IN edges are persisted in the graph
