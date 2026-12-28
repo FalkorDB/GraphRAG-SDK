@@ -3291,6 +3291,22 @@ class GraphRAG:
         mapping: TableMapping,
         *,
         document_id: str | None = None,
+        **kwargs: Any,
+    ) -> StructuredIngestionResult:
+        """:meth:`_ingest_table`, one ingest of a table at a time.
+
+        As :meth:`_ingest_single` does for prose: two first ingests of one
+        table would both find no document and write their rows side by side.
+        """
+        async with self._document_locks().hold(document_id or self._table_document_id(mapping)):
+            return await self._ingest_table(source, mapping, document_id=document_id, **kwargs)
+
+    async def _ingest_table(
+        self,
+        source: str,
+        mapping: TableMapping,
+        *,
+        document_id: str | None = None,
         record_loader: RecordLoaderStrategy | None = None,
         strict: bool = False,
         ctx: Context | None = None,

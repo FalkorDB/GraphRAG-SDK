@@ -2191,6 +2191,40 @@ class TestFirstTableWriteAndAReplacement:
         rows = await _rows(rag, "MATCH (o:Organization {name: 'Acme Corp'}) RETURN count(o)")
         assert rows == [[1]]
 
+    async def test_concurrent_first_ingests_of_one_table_do_not_mix(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch
+    ):
+        # Two exports of a table not stored yet arrive together. The second must
+        # re-sync over the first, not write its rows beside the first one's.
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        exports = {
+            "jan": "org_id,name\n1,Acme Corp\n2,Globex\n",
+            "feb": "org_id,name\n2,Globex\n3,Initech\n",
+        }
+        orgs = TableMapping(source="orgs.csv", label="Organization", key="org_id", name="name")
+        rag = real_falkordb_rag_factory(llm=scripted_llm(), resolver=None, ontology=_ontology(orgs))
+        paths = []
+        for month, content in exports.items():
+            path = tmp_path / month / "orgs.csv"
+            path.parent.mkdir()
+            path.write_text(content, encoding="utf-8")
+            paths.append(str(path))
+        original_run = StructuredIngestionPipeline.run
+
+        async def slow_run(self_pipeline, *args, **kwargs):
+            await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", slow_run)
+
+        await asyncio.gather(*(rag.ingest(path) for path in paths))
+
+        rows = await _rows(rag, "MATCH (o:Organization) RETURN o.name ORDER BY o.name")
+        assert rows in ([["Acme Corp"], ["Globex"]], [["Globex"], ["Initech"]]), rows
+        record = await rag._graph_store.get_document_record("orgs.csv")
+        assert record.path == paths[0 if ["Acme Corp"] in rows else 1]
+
     async def test_table_ingest_that_waited_for_an_update_resyncs(
         self, real_falkordb_rag_factory, scripted_llm, orgs_csv, monkeypatch
     ):
