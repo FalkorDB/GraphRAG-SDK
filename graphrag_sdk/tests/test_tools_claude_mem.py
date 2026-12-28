@@ -1318,3 +1318,108 @@ def test_recall_obs_type_filters_batch_and_skips_empty_timeline_fallback() -> No
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_recall_obs_type_skips_semantic_route_and_never_leaks_excluded_types() -> None:
+    """When obs_type is set, recall skips /api/context/semantic even if use_semantic=True."""
+    server, base_url, state = _start_mock_worker()
+    try:
+        client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
+        state.routes["/api/context/semantic"] = (
+            200,
+            {
+                "context": (
+                    "## Relevant Past Work\n"
+                    "- #21 [bugfix] Leaked bugfix detail\n"
+                    "- #22 [discovery] Leaked discovery detail\n"
+                ),
+                "count": 2,
+            },
+        )
+        state.routes["/api/search"] = (
+            200,
+            {
+                "observations": [
+                    {
+                        "id": 10,
+                        "type": "decision",
+                        "title": "Vector index choice",
+                        "text": "Chose HNSW cosine index for GraphRAG recall.",
+                        "project": "graphrag-proj",
+                    }
+                ]
+            },
+        )
+        state.routes["/api/timeline"] = (
+            200,
+            {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "- #10 [decision] Vector index choice\n"
+                            "- #21 [bugfix] Leaked bugfix detail\n"
+                            "- #22 [discovery] Leaked discovery detail\n"
+                        ),
+                    }
+                ]
+            },
+        )
+        state.routes["/api/observations/batch"] = (
+            200,
+            [
+                {
+                    "id": 10,
+                    "type": "decision",
+                    "title": "Vector index choice",
+                    "text": "Chose HNSW cosine index for GraphRAG recall.",
+                    "project": "graphrag-proj",
+                },
+                {
+                    "id": 21,
+                    "type": "bugfix",
+                    "title": "Leaked bugfix detail",
+                    "text": "Excluded bugfix text",
+                    "project": "graphrag-proj",
+                },
+                {
+                    "id": 22,
+                    "type": "discovery",
+                    "title": "Leaked discovery detail",
+                    "text": "Excluded discovery text",
+                    "project": "graphrag-proj",
+                },
+            ],
+        )
+
+        query = "why did we choose this vector index"
+        sync_res = client.recall_sync(query, obs_type="decision", use_semantic=True)
+        assert sync_res.ok is True
+        assert sync_res.used_semantic is False
+        assert sync_res.semantic_context == ""
+        assert [o.id for o in sync_res.observations] == ["10"]
+        assert all(o.obs_type == "decision" for o in sync_res.observations)
+        llm_text = sync_res.to_llm_text(max_chars=2000)
+        assert "Vector index choice" in llm_text
+        assert "Semantic Context" not in llm_text
+        assert "Leaked bugfix" not in llm_text
+        assert "Leaked discovery" not in llm_text
+        assert not any(r["path"] == "/api/context/semantic" for r in state.requests)
+        search_reqs = [r for r in state.requests if r["path"] == "/api/search"]
+        assert len(search_reqs) == 1
+        assert search_reqs[0]["query"].get("obs_type") == ["decision"]
+
+        # Async recall() must behave identically
+        state.requests.clear()
+        async_res = await client.recall(query, obs_type="decision", use_semantic=True)
+        assert async_res.ok is True
+        assert async_res.used_semantic is False
+        assert async_res.semantic_context == ""
+        assert [o.id for o in async_res.observations] == ["10"]
+        assert not any(r["path"] == "/api/context/semantic" for r in state.requests)
+        assert "Leaked bugfix" not in async_res.to_llm_text(max_chars=2000)
+        assert "Leaked discovery" not in async_res.to_llm_text(max_chars=2000)
+    finally:
+        server.shutdown()
+        server.server_close()

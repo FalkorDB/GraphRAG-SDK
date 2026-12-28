@@ -1580,6 +1580,12 @@ class ClaudeMemClient:
         they fall back to ``GET /api/search?format=json``, and when
         ``fallback_to_search`` is ``False`` (or the query is blank) this returns an
         empty success result without making an HTTP request.
+
+        Note: On ``claude-mem v17.18.1``, ``POST /api/context/semantic`` does not
+        filter by request-level ``obs_type`` (the worker reads only
+        ``CLAUDE_MEM_SEMANTIC_INJECT_OBSERVATION_TYPES``). When ``obs_type`` is
+        provided, ``recall_sync()`` and ``recall()`` bypass this route and use
+        lexical ``GET /api/search?format=json`` instead.
         """
         resolved_project = self._require_project(project)
         stripped = query.strip()
@@ -1845,7 +1851,14 @@ class ClaudeMemClient:
         depth_before: int = 2,
         depth_after: int = 2,
     ) -> ClaudeMemRecallResult:
-        """Execute 3-step progressive disclosure: search -> timeline -> batch observations."""
+        """Execute 3-step progressive disclosure: search -> timeline -> batch observations.
+
+        Note: ``POST /api/context/semantic`` in ``claude-mem v17.18.1`` does not
+        filter by ``obs_type``. When ``obs_type`` is provided, ``recall_sync()``
+        bypasses the semantic route and uses lexical ``GET /api/search?format=json``
+        even when ``use_semantic=True`` so excluded observation types cannot leak
+        into ``semantic_context`` or ``to_llm_text()``.
+        """
         resolved_project = self._require_project(project)
         norm_obs_type = _normalize_filter(obs_type)
         allowed_obs_types: set[str] | None = (
@@ -1853,7 +1866,7 @@ class ClaudeMemClient:
             if norm_obs_type
             else None
         )
-        if use_semantic and len(query.strip()) >= 20:
+        if use_semantic and allowed_obs_types is None and len(query.strip()) >= 20:
             search_res = self.semantic_context_sync(
                 query,
                 project=resolved_project,
@@ -2140,6 +2153,10 @@ class ClaudeMemClient:
         fall back to ``GET /api/search?format=json`` when ``fallback_to_search=True``,
         or return an empty success result with zero HTTP requests when
         ``fallback_to_search=False`` (or blank).
+
+        Note: ``POST /api/context/semantic`` in ``claude-mem v17.18.1`` does not
+        filter by request-level ``obs_type``; ``recall()`` uses lexical
+        ``GET /api/search?format=json`` whenever ``obs_type`` is provided.
         """
         return await asyncio.to_thread(
             self.semantic_context_sync,
@@ -2195,7 +2212,12 @@ class ClaudeMemClient:
         depth_before: int = 2,
         depth_after: int = 2,
     ) -> ClaudeMemRecallResult:
-        """Async 3-step progressive disclosure: search -> timeline -> batch."""
+        """Async 3-step progressive disclosure: search -> timeline -> batch.
+
+        Because ``POST /api/context/semantic`` in ``claude-mem v17.18.1`` does not
+        filter by ``obs_type``, providing ``obs_type`` routes directly through
+        lexical ``GET /api/search?format=json`` even when ``use_semantic=True``.
+        """
         return await asyncio.to_thread(
             self.recall_sync,
             query,
