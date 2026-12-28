@@ -108,7 +108,7 @@ def unclaimed_property_name(property_name: str, taken: Container[str]) -> str:
     return f"{property_name}_{ordinal}"
 
 
-_GROUPED = re.compile(r"^-?\d{1,3}(,\d{3})+$")
+_GROUPED = re.compile(r"^[-+]?\d{1,3}(,\d{3})+$")
 
 
 def _normalise_number(raw: str, integral: bool = False) -> str:
@@ -130,6 +130,9 @@ def _normalise_number(raw: str, integral: bool = False) -> str:
       which, so it is refused — unless the column is ``INTEGER``, where a
       fractional part is not on offer and grouping is the only reading left.
       ``1,000`` in an INTEGER column is a thousand.
+
+    A leading sign is read as part of the number, not as a digit: ``+1,234``
+    is as ambiguous as ``1,234`` and ``+1,234,567`` groups like ``1,234,567``.
     """
     text = raw.strip().replace(" ", "").replace("\u00a0", "")
     if "," not in text:
@@ -141,7 +144,7 @@ def _normalise_number(raw: str, integral: bool = False) -> str:
     if text.count(",") > 1 and _GROUPED.match(text):
         return text.replace(",", "")
     head, _, tail = text.rpartition(",")
-    if len(tail) == 3 and head.lstrip("-").isdigit():
+    if len(tail) == 3 and head.lstrip("-+").isdigit():
         if integral:
             return text.replace(",", "")
         raise ValueError(
