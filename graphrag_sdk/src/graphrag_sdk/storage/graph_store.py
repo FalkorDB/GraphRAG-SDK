@@ -175,27 +175,35 @@ def _link_entity(links: str, carry: str = "") -> str:
     """Appended to an entity write that holds the entity as ``n``: create its
     ``MENTIONED_IN`` edges in the same query. ``links`` are
     :meth:`GraphStore._links_by_entity` rows; the reply is read by
-    :func:`_linked`.
+    :func:`_add_linked`.
 
     An edge that exists is left out: it already keeps the entity, and joining
     its texts takes an expression (:func:`_mention_union`) the C engine needs
-    most of a second to compile, here once per entity label."""
+    most of a second to compile, here once per entity label. The reply says if
+    another entity has the same id, under another label: its edge may exist."""
     keep = f", {carry}" if carry else ""
     return (
         f" WITH n{keep} UNWIND {links} AS link "
         "MATCH (c:Chunk {id: link.chunk}) WHERE NOT (n)-[:MENTIONED_IN]->(c) "
         "CREATE (n)-[r:MENTIONED_IN]->(c) "
         f"SET r += link.properties, r.{SAID_VERSION_KEY} = {SAID_VERSION} "
-        "RETURN n.id, collect(c.id)"
+        "WITH n, collect(c.id) AS linked OPTIONAL MATCH (o:__Entity__ {id: n.id}) "
+        "RETURN n.id, linked, sum(CASE WHEN o IS NULL OR o = n THEN 0 ELSE 1 END)"
     )
 
 
-def _linked(result: Any) -> set[tuple[str, str]]:
-    """The (entity, chunk) pairs a :func:`_link_entity` write reports. One row
-    per entity: a row per edge would be cut at the server's result limit
-    (10,000 by default), and the edges past it written a second time."""
-    rows = getattr(result, "result_set", None) or []
-    return {(entity, chunk) for entity, chunks in rows for chunk in chunks}
+def _add_linked(written: set[tuple[str, str]], result: Any) -> None:
+    """Add to ``written`` the (entity, chunk) pairs a :func:`_link_entity` write
+    reports. One row per entity: a row per edge would be cut at the server's
+    result limit (10,000 by default), and the edges past it written a second
+    time. A pair names every entity with that id, so with another one it is
+    taken out: :meth:`GraphStore.upsert_relationships` writes all their edges."""
+    for entity, chunks, others in getattr(result, "result_set", None) or []:
+        pairs = {(entity, chunk) for chunk in chunks}
+        if others:
+            written -= pairs
+        else:
+            written |= pairs
 
 
 #: A node with more descriptions than this is summarised into one by finalize().
@@ -586,8 +594,8 @@ class GraphStore:
 
         Returns:
             The mentions left for :meth:`upsert_relationships`: those whose
-            edge existed, whose chunk does not, or whose entity is not among
-            ``nodes``.
+            edge existed, whose chunk does not, whose entity is not among
+            ``nodes``, or whose entity id another entity has too.
         """
         links = self._links_by_entity(mentions)
         written: set[tuple[str, str]] = set()
@@ -654,6 +662,7 @@ class GraphStore:
             return 0
         if links:
             await self._ensure_label_id_index("Chunk")
+            await self._ensure_label_id_index("__Entity__")
 
         # Group nodes by label
         by_label: dict[str, list[GraphNode]] = {}
@@ -737,7 +746,7 @@ class GraphStore:
                     )
                     count += sum(weight for *_, weight in batch)
                     if has_links:
-                        written |= _linked(result)
+                        _add_linked(written, result)
                 except Exception as exc:
                     logger.warning(
                         f"Batch upsert failed for {safe_label} ({len(batch)} nodes), "
@@ -769,7 +778,7 @@ class GraphStore:
                             result = await self._conn.query(q, params)
                             count += weight
                             if has_links:
-                                written |= _linked(result)
+                                _add_linked(written, result)
                         except Exception as inner_exc:
                             logger.warning(
                                 f"Failed to upsert node {cid} "
@@ -1221,6 +1230,7 @@ class GraphStore:
             return 0
         if links:
             await self._ensure_label_id_index("Chunk")
+            await self._ensure_label_id_index("__Entity__")
         by_label: dict[str, list[dict[str, Any]]] = {}
         for reference in references:
             node_id, label, fallback, properties = ReferenceNode(*reference)
@@ -1271,7 +1281,7 @@ class GraphStore:
                     result = await self._conn.query(query, {"batch": batch})
                     count += len(batch)
                     if links:
-                        written |= _linked(result)
+                        _add_linked(written, result)
                 except Exception as exc:
                     logger.warning(
                         f"Reference upsert failed for [{safe_label}] ({len(batch)} refs): {exc}"

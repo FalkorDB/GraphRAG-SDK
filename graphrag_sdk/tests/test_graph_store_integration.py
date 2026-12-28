@@ -922,6 +922,7 @@ async def test_entities_written_with_their_mentions(graph, monkeypatch, batch_fa
 
         monkeypatch.setattr(graph._conn, "query", failing)
     elsewhere, missing = mention("not-in-this-call", "c0"), mention("a", "missing")
+    shared_id = mention("two", "c1")
     again = mention("a", "c0", description="z")
     left = await graph.upsert_nodes_with_mentions(
         [person("a"), person("b"), person("two"), person("two", "Organization")],
@@ -929,11 +930,11 @@ async def test_entities_written_with_their_mentions(graph, monkeypatch, batch_fa
             mention("a", "c0", description="x"),
             mention("a", "c0", description="y"),
             missing,
-            mention("two", "c1"),
+            shared_id,
             elsewhere,
         ],
     )
-    assert left == [missing, elsewhere]
+    assert left == [missing, shared_id, elsewhere]
     assert await graph.upsert_nodes_with_mentions([person("a")], [again]) == [again]
     assert await graph.upsert_relationships([again]) == 1
     result = await graph.query_raw(
@@ -946,6 +947,37 @@ async def test_entities_written_with_their_mentions(graph, monkeypatch, batch_fa
         ["two", "c1", None],
         ["two", "c1", None],
     ]
+
+
+@pytest.mark.parametrize("call", ["both", "only the new one", "reference"])
+async def test_a_mention_reaches_the_edge_of_each_entity_with_its_id(graph, call):
+    """The new entity's edge is written with it; the edge the other one with
+    that id has already must still get what the mention says, once."""
+    await _chunks(graph, 1)
+    person, organization = (
+        GraphNode(id="two", label=label, properties={"name": "Two"})
+        for label in ("Person", "Organization")
+    )
+    first = _mention("two", "c0", description="old", spans=[0, 3])
+    again = _mention("two", "c0", description="new", spans=[5, 8])
+    assert await graph.upsert_nodes_with_mentions([person], [first]) == []
+
+    for _ in range(2):
+        if call == "reference":
+            left = await graph.upsert_reference_nodes_with_mentions(
+                [ReferenceNode("two", "Organization", "Two")], [again]
+            )
+        else:
+            nodes = [person, organization] if call == "both" else [organization]
+            left = await graph.upsert_nodes_with_mentions(nodes, [again])
+        assert left == [again]
+        assert await graph.upsert_relationships(left) == 1
+
+        result = await graph.query_raw(
+            "MATCH (e:__Entity__)-[m:MENTIONED_IN]->() "
+            "RETURN 'Person' IN labels(e), m.description, m.spans ORDER BY m.description"
+        )
+        assert result.result_set == [[False, "new", [5, 8]], [True, "old | new", [0, 3, 5, 8]]]
 
 
 @pytest.mark.parametrize("kind", ["entities", "references"])
