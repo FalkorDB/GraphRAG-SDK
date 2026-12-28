@@ -606,6 +606,52 @@ class TestStructuredIngest:
             "(Bob Jones, WORKS_AT, Acme (ORG-42))",
         ]
 
+    async def test_a_reference_fallback_is_what_its_row_called_the_node(
+        self, tmp_path, ctx: Context
+    ):
+        """ORG-1 and ORG-2 sit unnamed under their keys. A row calls ORG-2 Acme,
+        another calls ORG-1 "ORG-2" -- the id that name derives is ORG-2's node,
+        whose fallback the first reference has just set. ORG-1 must still fall
+        back to what its own row said."""
+        org = {key: compute_entity_id(key, "Organization") for key in ("ORG-1", "ORG-2")}
+
+        class GraphWithUnnamedOrgs(RecordingGraphStore):
+            async def resolve_by_entity_key(self, label, keys):
+                if label != "Organization":
+                    return {}
+                return {key: [org[key]] for key in keys if key in org}
+
+            async def entity_names(self, label, ids):
+                return {}
+
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\n"
+            "E-1,Alice Smith,ORG-2,Acme\nE-2,Bob Jones,ORG-1,ORG-2\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="staff.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = GraphWithUnnamedOrgs()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(Alice Smith, WORKS_AT, Acme)",
+            "(Bob Jones, WORKS_AT, ORG-2)",
+        ]
+
     async def test_a_self_reference_fact_names_the_row_it_resolves_to(
         self, pipeline, tmp_path, ctx: Context
     ):

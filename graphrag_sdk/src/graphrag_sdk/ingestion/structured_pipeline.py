@@ -1175,6 +1175,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         if matched:
             # The edge now names the node it lands on, as that node is called;
             # what the row called it is the fallback for a node with no name.
+            # Fallbacks come from what the rows said, never from a target this
+            # loop has already renamed: a row's name can derive another's id.
+            said = dict(names)
             for label, refs in by_label.items():
                 targets = [matched[r.id] for r in refs if r.id in matched]
                 found_names = await self.graph_store.entity_names(label, targets)
@@ -1186,8 +1189,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     key = key or reference.properties["entity_key"]
                     if name:
                         names[target] = (_fact_name(target, label, name, key), label, key)
-                    elif reference.id in names:
-                        names[target] = names[reference.id]
+                    elif reference.id in said:
+                        names[target] = said[reference.id]
         if resolved:
             references = [r._replace(id=resolved.get(r.id, r.id)) for r in references]
             for edge in edges:
