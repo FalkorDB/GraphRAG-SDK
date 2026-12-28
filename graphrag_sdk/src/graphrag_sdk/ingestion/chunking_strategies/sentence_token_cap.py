@@ -100,9 +100,7 @@ class SentenceTokenCapChunking(ChunkingStrategy):
         # sentence. Encoding the joiner with the sentence carries the merge at
         # the boundary, so a chunk's token count can be carried forward instead
         # of re-derived from the whole chunk on every append.
-        join_token_counts = [
-            len(enc.encode(" " + s, disallowed_special=())) for s in sentences
-        ]
+        join_token_counts = [len(enc.encode(" " + s, disallowed_special=())) for s in sentences]
 
         def standalone_tokens(i: int) -> int:
             return len(enc.encode(sentences[i], disallowed_special=()))
