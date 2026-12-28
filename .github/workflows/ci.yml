@@ -58,7 +58,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
+      # 3.12 runs the suite once, under coverage; the other versions without.
       - name: Run tests
+        if: matrix.python-version != '3.12'
         run: python -m pytest tests/ -q
       - name: Run tests with coverage (3.12 only)
         if: matrix.python-version == '3.12'
