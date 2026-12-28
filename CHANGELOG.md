@@ -10,12 +10,369 @@ and collected here at release time. Don't edit this file in a pull request.
 
 ## [Unreleased]
 
+## [1.10.0]
+
+This release fixes about 50 problems in ingestion, updates, tables,
+extraction, deduplication and retrieval, many of them silent losses of data.
+It is a minor release because three behaviours change. Ingesting changed
+content under an existing `document_id` now replaces the document, and raises
+instead of replacing it when extraction fails (#541). Updates on one
+`GraphRAG` instance run one at a time (#541). A table row identified only by
+a key with capitals or spaces no longer joins a document's entity unless the
+mapping sets `name=` (#543).
+
+### Changed
+
+- **Updates on one `GraphRAG` instance run one at a time**
+  ([#541](https://github.com/FalkorDB/GraphRAG-SDK/pull/541)), and wait for
+  running ingests, so a cleanup never removes what a concurrent ingest is still
+  writing. Concurrent `update()` calls, and `apply_changes()` with
+  `update_concurrency` above 1, take longer as a result. Ingests of different
+  new documents still run in parallel.
+
 ### Fixed
 
+- **Table relationship facts name the row's entities**
+  ([#397](https://github.com/FalkorDB/GraphRAG-SDK/pull/397), fixes
+  [#369](https://github.com/FalkorDB/GraphRAG-SDK/issues/369)). A link's `fact`
+  now reads `(Alice Smith, WORKS_AT, Acme Corp)` instead of
+  `(Person, WORKS_AT, Organization)` for every row, so relationship search can
+  tell rows apart. An entity with no name is called by its key, and entities that
+  share a name are told apart by key or label. The first `update()` or re-ingest
+  of each existing table after upgrading rewrites it once, and the next
+  `finalize()` embeds its relationships again.
+- **`LiteLLMEmbedder` and `OpenRouterEmbedder` reject an incomplete embedding
+  batch** ([#463](https://github.com/FalkorDB/GraphRAG-SDK/issues/463)). A
+  response missing an index shortened the vector list, so a vector could be
+  stored on a different text. The batch is now split and retried, and a text
+  that still gets no vector is left without one.
+  A vector returned as `null`, or an item with a `null` index, is rejected the
+  same way instead of being stored or failing with `TypeError` (from
+  [#538](https://github.com/FalkorDB/GraphRAG-SDK/pull/538) by @TheCaptainUniverse).
+  With a LiteLLM cache enabled, the batch is first requested once more without
+  reading the cache, and `CosineReranker` ranks candidates without a vector last.
+  A single-text call (`embed_query`, `aembed_query`) that does not get exactly
+  one item back raises `EmbeddingError` instead of `IndexError`; the index of
+  that one item is not checked.
+  **Compatibility:** batch responses must use 0-based `index` values, as in
+  the OpenAI API. A backend that returns 1-based or null indices now gets empty
+  vectors, and one that returns `0` for every item is retried down to one
+  request per text.
+- **Rows of a table no longer share a chunk when a key contains `::`**
+  ([#485](https://github.com/FalkorDB/GraphRAG-SDK/pull/485), fixes
+  [#423](https://github.com/FalkorDB/GraphRAG-SDK/issues/423)). The second row
+  keyed `A` and a row keyed `A::1` got one chunk id, so one row's text was lost.
+  Rows a graph written by 1.9.0 or earlier already lost come back the first time
+  the table is updated or ingested again after upgrading, even if it has not
+  changed.
+- **Integers outside the signed 64-bit range are rejected before any write**
+  ([#486](https://github.com/FalkorDB/GraphRAG-SDK/pull/486), fixes
+  [#428](https://github.com/FalkorDB/GraphRAG-SDK/issues/428)). A declared
+  `INTEGER` column holding such a value raised a `DatabaseError` after the
+  document and chunks were stored; it now raises a `MappingError` and nothing is
+  written. An undeclared column holding such an integer is inferred as `STRING`
+  (previously `INTEGER`), so every digit is kept. Values written as floats, such
+  as `5.972e24`, are still inferred as `FLOAT`.
+- **Extraction reports a `null` or non-array `entities`/`relationships` field
+  as a failed chunk** ([#489](https://github.com/FalkorDB/GraphRAG-SDK/pull/489),
+  fixes [#422](https://github.com/FalkorDB/GraphRAG-SDK/issues/422)) instead of
+  aborting the ingest with a `TypeError` or reading a string as an empty result.
+  Valid records in the other field are kept, the content hash is withheld, and
+  `update()` raises `ExtractionError` before the cutover so the live document
+  stays intact. `update(cache_unchanged_chunks=True)` on a document with no
+  stored content hash now re-extracts every chunk rather than reusing them.
+- **A tab-separated file with a short row is read as tab-separated**
+  ([#491](https://github.com/FalkorDB/GraphRAG-SDK/pull/491), fixes
+  [#443](https://github.com/FalkorDB/GraphRAG-SDK/issues/443)). When the delimiter
+  could not be guessed, `CsvRecordLoader` fell back to comma and read the whole
+  header as one column. It now picks tab when the header splits on tab and not on
+  comma.
+- **A passage whose embedding failed no longer outranks valid passages in
+  chunk reranking** ([#451](https://github.com/FalkorDB/GraphRAG-SDK/issues/451)).
+  When no candidate had a stored vector, a failed embedding (`[]`) scored 0,
+  above every passage with a negative cosine similarity. It now ranks last,
+  also below one that scores exactly -1.0.
+- **`abatch_invoke(max_concurrency=0)` now raises `ValueError`**
+  ([#472](https://github.com/FalkorDB/GraphRAG-SDK/issues/472), item 17).
+  Zero fell back to the instance default, so calls ran concurrently; a zero or
+  negative override is now rejected like it is in the constructor.
+  `GraphExtraction(max_concurrency=...)`, `LLMJudge(max_concurrency=...)` and
+  `LLMVerifiedResolution(max_llm_concurrency=...)` reject a value below 1 when
+  they are constructed, so invalid config fails before ingestion starts instead
+  of failing at resolution or making dedup merge nothing.
+- **`probable_duplicates` reports an initial only where it can be a person's**
+  ([#515](https://github.com/FalkorDB/GraphRAG-SDK/pull/515)). The "one given
+  name written as an initial" rule no longer pairs dates (`10 September 1950` ~
+  `1 November 1950`), names under the SDK's default non-person types
+  (`J Records` ~ `Jive Records` as an Organization), or a short form that adds
+  more than one word (`C. K. Schoonmaker Stone House` ~ `Custom House`). People
+  still match, with one extra middle name allowed (`F. Scott Fitzgerald` ~
+  `Francis Fitzgerald`); custom labels keep the rule.
+- **MCP: a tool that fails because of the model provider, the database or a
+  timeout says so, even when another error wraps it**
+  ([#517](https://github.com/FalkorDB/GraphRAG-SDK/pull/517)). A `retrieve`
+  whose embedding call was refused for a wrong API key failed with "Retry with
+  fewer paths", because the hint came from the `RetrieverError` around the
+  provider's `AuthenticationError`. The server now also looks at what an error
+  was raised from (`raise ... from err`), so that failure points at the server's
+  LLM or embedding setup, and an `ingest` that fails because the extraction
+  model can't load gets the install hint instead of "internal error". An
+  embedding call that times out (`EmbeddingTimeoutError`) gets the timeout hint,
+  as an LLM call that times out already did, not the API-key one; an `ingest`
+  that runs out of time is told to ingest less at a time, not to narrow
+  `top_k`. A `DatabaseError` that only says a query failed, such as "Node upsert
+  failed" while FalkorDB is down, gets the advice of the outage or timeout it
+  was raised from ("check that FalkorDB is running"), not "retry once"; one
+  raised from the server's own reply is still a rejected query. A built-in
+  `ConnectionError` under any other error is reported as a failed network
+  connection, not as the database being down.
+- **The toolkit's and MCP server's `ingest` no longer report a document as
+  ingested when its model calls failed**
+  ([#518](https://github.com/FalkorDB/GraphRAG-SDK/pull/518)). With a key the model provider
+  rejected, the local entity step still wrote entities, every LLM and
+  embedding call failed, and the pipeline withheld the content hash and logged
+  "left incomplete writes", yet `ingest` replied `"status": "ingested"` with
+  `"failed": 0`. A document stored with writes missing now has the status
+  `incomplete` (for text, and per file in `documents`) and an `incomplete`
+  field: the chunks whose entity extraction failed (`extraction_failed`),
+  whose relation extraction failed (`relations_failed`, excluding chunks
+  counted in `extraction_failed`), that were skipped by the extraction
+  latency budget (`chunks_skipped`), and that this run did not embed
+  (`not_embedded`), along with each reported shortfall (`reported`). The hint
+  distinguishes possible local extractor, provider, and database causes
+  without diagnosing them from the counts. Retrying reprocesses the input;
+  allow more time if extraction hit the latency budget. For a batch, the
+  hint names only the incomplete files to retry. The
+  call still succeeds rather than returning an error, since the document's
+  other writes were made. `GraphRAG.ingest()` still returns without raising;
+  its result gains `metadata["chunks_embedded"]`, the chunks this run
+  embedded, beside `chunks_indexed`, which counts the chunks written to the
+  graph. The key is absent when the document was skipped as unchanged, when
+  the chunker produced no chunks, or when there is no embedder; read it with
+  `.get()`.
+- **`Tracer` keeps each span's parent within its own thread or asyncio task**
+  ([#519](https://github.com/FalkorDB/GraphRAG-SDK/pull/519)) instead of nesting
+  spans from concurrent threads or tasks under each other. A span closed in a
+  different task than it was opened in is still recorded. Spans opened in worker
+  threads without a copied context (`ThreadPoolExecutor`, `run_in_executor`) are
+  now separate root spans; use `asyncio.to_thread` to nest them under the caller.
+- **Grounded discovery bounds catalog lookups by `concurrency`**
+  ([#524](https://github.com/FalkorDB/GraphRAG-SDK/pull/524)): with
+  `concurrency=1`, catalog lookups now run one at a time instead of all at once.
+- Fixed `SentenceTokenCapChunking` checking the token cap against the sentences
+  added up instead of the chunk as it is stored, which split chunks that fit.
+  Chunk boundaries therefore shift slightly for text whose sentences do not cost
+  a whole extra token when joined: on a 512 KB document at the default cap of
+  384, 290 chunks become 267.
+- **`HeuristicPathRouter` recognizes non-ASCII entity names**
+  ([#532](https://github.com/FalkorDB/GraphRAG-SDK/pull/532)). Names are now
+  detected by Unicode case instead of an ASCII-only pattern, so questions about
+  José, Łódź, Straße or Москва keep the entity lookup paths.
+- **A failing chunk source no longer leaves backfill workers running**
+  ([#450](https://github.com/FalkorDB/GraphRAG-SDK/issues/450)). If reading
+  chunks raises, or the run is cancelled, the workers are now cancelled and
+  awaited before the error is raised.
+- **`ConnectionConfig` rejects a `retry_count` below 1**
+  ([#536](https://github.com/FalkorDB/GraphRAG-SDK/pull/536)) with a `ValueError`.
+  Zero skipped every database call and reported a failure that never happened.
+- **`CallableChunking` accepts any async callable**
+  ([#537](https://github.com/FalkorDB/GraphRAG-SDK/pull/537), fixes
+  [#441](https://github.com/FalkorDB/GraphRAG-SDK/issues/441)). An object with an
+  async `__call__` failed with `TypeError: 'coroutine' object is not iterable`.
+- **A relationship reply that is cut off or not JSON is a failed chunk**
+  ([#541](https://github.com/FalkorDB/GraphRAG-SDK/pull/541)). It was read as
+  "no relationships" and the document was marked complete, so the lost
+  relationships were never retried. The chunk is now listed in
+  `relation_failed_chunks` and the content hash is withheld; `update()` raises
+  `ExtractionError` and keeps the stored version.
+- **Re-ingesting changed content under an existing `document_id` replaces the
+  document** ([#541](https://github.com/FalkorDB/GraphRAG-SDK/pull/541), fixes
+  [#370](https://github.com/FalkorDB/GraphRAG-SDK/issues/370)). `ingest()` now
+  routes it through `update()`, so the old chunks and the facts only they
+  supported are removed rather than kept beside the new version, and the call
+  returns an `UpdateResult`. If a chunk fails extraction, `ExtractionError` is
+  raised and the stored version stays as it was; empty content raises
+  `ValueError`. A document stored without a content hash is replaced the same
+  way. A document an earlier version left with old and new chunks side by side
+  is cleaned up by its next changed ingest, or by `update(..., force=True)`.
+- **Fulltext search finds names and text containing punctuation**
+  ([#542](https://github.com/FalkorDB/GraphRAG-SDK/pull/542)). Queries such
+  as `AT&T`, `e-mail` or `Node.js` are split on punctuation the same way the
+  index splits text, instead of being escaped into a term the index never
+  holds. A query with nothing searchable left returns no results without a
+  server call.
+- **Distinct structured table keys stay distinct entities**
+  ([#420](https://github.com/FalkorDB/GraphRAG-SDK/issues/420)). Keys that
+  differ only in case or in a space versus an underscore (`AB-1` and `ab-1`,
+  `x y` and `x_y`) no longer collapse onto one node and overwrite each other's
+  properties. A key-derived id that normalisation would change now carries a
+  digest of the exact key, as does a key whose plain id another key's node
+  already holds. Existing nodes move to it on the next re-sync that
+  writes, which includes the first one after upgrading from 1.9.0 or earlier;
+  another table's row with exactly that key joins the old node. In a graph where two such keys already collapsed into
+  one node, also re-sync the tables linking to them with `force=True`, so their
+  links move to the exact key. A row identified only by a key with capitals or
+  spaces (`Acme Corp`, in a mapping without `name=`) no longer joins the entity
+  a document mentions under that name; set `name=` to the key column to keep
+  them joined.
+- **Deduplication keeps distinct numeric versions and dates apart**
+  ([#544](https://github.com/FalkorDB/GraphRAG-SDK/pull/544)). A dot between
+  two digits is no longer removed as an abbreviation mark, so `Model 1.5` and
+  `Model 15`, or `1.12.2020` and `11.2.2020`, no longer share a canonical name
+  and merge without the judge.
+- **A malformed `LLMExtractor` reply is a failed chunk, not an empty one**
+  ([#425](https://github.com/FalkorDB/GraphRAG-SDK/issues/425)). A step-1
+  NER reply that is not valid JSON, is cut off, is not an array, or is an
+  array with no named entity object (`["Alice"]`, `[{}]`) is listed in
+  `failed_chunks`, so
+  the document's content hash is withheld and the next `ingest()` retries it
+  instead of skipping it as unchanged. An empty reply, a sentence (a quote
+  inside it is just text), or a complete empty result with text around it
+  (`[]` then a sentence) still means the chunk has no entities, and the NER prompt now
+  asks for `[]` in that case. `LLMExtractor.extract_entities` raises
+  `ExtractionError` for an unusable reply. `update(cache_unchanged_chunks=True)`
+  no longer reuses the chunks of a document stored without a content hash, so
+  it retries the failed chunk instead of copying its empty extraction. An
+  ingest that writes changed text onto a stored document first removes the
+  document's previous content hash, so an incomplete run no longer keeps a
+  hash for chunks it did not write.
+- **Contextual chunking no longer rewrites literal prompt placeholders in
+  source text** ([#429](https://github.com/FalkorDB/GraphRAG-SDK/issues/429)).
+  A document or chunk containing `{chunk_text}` or `{full_document}` now
+  reaches the LLM unchanged.
+- **`CsvRecordLoader` refuses malformed quoting**
+  ([#430](https://github.com/FalkorDB/GraphRAG-SDK/issues/430)). An unclosed
+  quote no longer folds every later row into one cell while the load reports
+  success, and text after a closing quote is no longer glued onto the cell.
+  Both now raise `ValueError` naming the line the record starts on.
+- **A Markdown table row without a leading pipe keeps its header in mention evidence**
+  ([#550](https://github.com/FalkorDB/GraphRAG-SDK/pull/550)). The header is the
+  line above the row's nearest separator, so a caption with a pipe above a table,
+  a list item or heading after it, an indented or aligned separator, or a second
+  table right below the first no longer give a row the wrong header or none.
+- **The toolkit's `retrieve` keeps a fact whose evidence differs from a walked
+  relation** ([#551](https://github.com/FalkorDB/GraphRAG-SDK/pull/551),
+  [#458](https://github.com/FalkorDB/GraphRAG-SDK/issues/458)). A fact about the
+  same pair that says something else (for example "CEO since 2023" next to
+  "Engineer since 2020") is no longer dropped, identical facts are shown once,
+  and an edge with table values found by both the walk and vector search is
+  still shown once.
+- **A changed relationship fact is re-embedded**
+  ([#431](https://github.com/FalkorDB/GraphRAG-SDK/issues/431)).
+  `GraphStore.upsert_relationships()` clears a `RELATES` edge's embedding
+  when it changes the edge's `fact`, so the next `finalize()` embeds the
+  current fact instead of leaving the vector of the old one (raw Cypher
+  that sets `r.fact` does not clear it). `finalize()` embeds only eligible,
+  non-empty facts: empty facts and edges only relationship tables support
+  are skipped, so they no longer fill an embedding page and end the pass
+  early. A vector is stored only if the edge still holds the fact it was
+  computed from.
+- **Deleting or updating a document takes its text off a relationship another
+  document still supports**
+  ([#432](https://github.com/FalkorDB/GraphRAG-SDK/issues/432)). A `RELATES`
+  edge kept the `fact` and `description` of whichever document wrote it last,
+  so after that document was removed, retrieval still returned its text. Each
+  write is now recorded on the edge, cleanup restores the latest remaining
+  write's text (or the bare `(source, TYPE, target)` when only a table still
+  owns the edge), and the stale embedding is cleared so `finalize()` re-embeds
+  it. An edge written before this version keeps its text until it is written
+  again. Deleting that later document then restores the older text when one
+  chunk had said it, and otherwise leaves the bare form, since the older
+  version did not record whose text it was.
+- **Structured `update()` detects typed value changes**
+  ([#433](https://github.com/FalkorDB/GraphRAG-SDK/issues/433)). The record
+  content hash now includes each value's type and structure, so a value such
+  as the list `["red", "blue"]` changing to the text `"['red', 'blue']"` is no
+  longer reported as `no_op`. Because the hash encoding changed, the first
+  `update()` or re-ingest of each existing structured source after upgrading
+  rewrites it once.
+- **The agent toolkit's `expand_triples` shows `LIST` columns of relationship tables**
+  ([#555](https://github.com/FalkorDB/GraphRAG-SDK/pull/555)), with the items joined by commas.
+- **Evidence checking compares the sign of a figure and the order of a
+  date** ([#556](https://github.com/FalkorDB/GraphRAG-SDK/pull/556)), so `-5` no longer
+  matches `5`, and `2024-02-01` no longer matches `2024-01-02`. A sign the text leaves
+  open (`minus 5`, `+/-5`, `- 5`, `(5)`, an em dash) matches either sign.
 - **Extraction keeps large `INTEGER` attributes exact**
   ([#557](https://github.com/FalkorDB/GraphRAG-SDK/pull/557)). Integers and integer
   strings above 2^53 are no longer rounded, and those outside the signed 64-bit range are
   dropped. Decimal strings are still converted through `float` before the range check.
+- **Structural chunking groups elements by the fallback chunker's token cap**
+  ([#558](https://github.com/FalkorDB/GraphRAG-SDK/pull/558)) and encoding, when the
+  fallback has them, instead of always using 384 tokens.
+- **`GraphStore.upsert_relationships` counts only the relationships it wrote**
+  ([#560](https://github.com/FalkorDB/GraphRAG-SDK/pull/560)). One whose start or end node is
+  missing was counted, although nothing was written. A shortfall is logged; a
+  relationship-table ingest then skips its stale-relationship cleanup for that run.
+- **Markdown link reference definitions are kept**
+  ([#561](https://github.com/FalkorDB/GraphRAG-SDK/pull/561)). The URL in `[docs]: https://...`
+  was missing from the structural chunks.
+- `LiteLLM` and `OpenRouterLLM` no longer fail on models that answer HTTP 400
+  "`temperature` is deprecated for this model" (newer Claude models)
+  ([#564](https://github.com/FalkorDB/GraphRAG-SDK/pull/564)): the request is
+  sent again without a temperature, as for other rejected parameters.
+- **Mention evidence finds names whose case fold changes length**
+  ([#565](https://github.com/FalkorDB/GraphRAG-SDK/pull/565), fixes
+  [#440](https://github.com/FalkorDB/GraphRAG-SDK/issues/440)), so `Weißenburg` is
+  found where the text says `WEISSENBURG`.
+- **Embedding batches refused for their length are split again**
+  ([#566](https://github.com/FalkorDB/GraphRAG-SDK/pull/566)) instead of being
+  raised as an auth failure when the token count contains `401` or `403`. The
+  HTTP status the error carries is read first, so a real 401/403 still raises,
+  while a 400 that mentions "forbidden" content still splits.
+- **A per-call `max_completion_tokens` is the only cap sent**
+  ([#567](https://github.com/FalkorDB/GraphRAG-SDK/pull/567)). The instance's
+  default `max_tokens` was sent beside it, leaving the provider to choose.
+- **Renamed or dropped table attributes stay that way**
+  ([#434](https://github.com/FalkorDB/GraphRAG-SDK/issues/434)).
+  `rename_attribute()` and `drop_attribute()` now update the stored table
+  mapping, so a re-ingest or a new instance no longer restores the old name. A
+  rename is recorded in the new `TableMapping.stored_as` field. Both calls now
+  raise `ValueError` for a property that holds a table's row key or link key.
+  A table declared with `ontology=` keeps a stored rename; remove a dropped
+  property from the declaration too. `TableMapping` refuses a `stored_as` name
+  that would overwrite the key or another property, or uses another table's
+  prefix.
+- **`**/` in file globs and plan rules now also matches no folder**
+  ([#569](https://github.com/FalkorDB/GraphRAG-SDK/pull/569)): `docs/**/*.md`
+  matches `docs/a.md` as well as `docs/x/a.md` in `ingest(files=...)`,
+  `preview_files` and `RuleBasedIngestionPlanner` rules.
+- **A failed DBpedia lookup is no longer cached as "no types"**
+  ([#570](https://github.com/FalkorDB/GraphRAG-SDK/pull/570)). After a timeout or
+  an outage, the next `DBpediaCatalog.link_entity()` call for that name asks
+  again.
+- **Text and Markdown files that start with a byte-order mark load cleanly**
+  ([#571](https://github.com/FalkorDB/GraphRAG-SDK/pull/571)). `TextLoader`,
+  `MarkdownLoader` and the file tools now drop a leading UTF-8 BOM, so it no
+  longer ends up in the first chunk or hides a Markdown file's first heading.
+  Such files hash differently than before, so they are re-processed once on
+  their next `ingest()` or `update()`. `update()` to a file that is empty once
+  read (0 bytes, or only a BOM) now replaces the document with an empty one
+  instead of failing with `DatabaseError`.
+- **Phone numbers and codes stay text in tables without a mapping**
+  ([#572](https://github.com/FalkorDB/GraphRAG-SDK/pull/572)). Values such as
+  `+44 20 7946 0958`, `212 555 1234` or `2024_01` were stored as integers. Digits
+  grouped in thousands (`1 234 567`) are still read as numbers.
+- **`FixedSizeChunking` no longer ends with a chunk of only overlap**
+  ([#573](https://github.com/FalkorDB/GraphRAG-SDK/pull/573)). The last chunk could
+  repeat text the previous one already held.
+- **Names that differ only in a kana or vowel mark are no longer merged**
+  ([#574](https://github.com/FalkorDB/GraphRAG-SDK/pull/574)). The name rule
+  in `finalize()` keeps combining marks outside Latin, Greek, Cyrillic, Arabic
+  and Hebrew, so "パリ" (Paris) and "バリ" (Bali), or "कमल" and "कमला", get
+  different keys instead of one node deleting the other. A symbol glued after
+  such a mark still counts, so "ド#" and "ド" stay apart.
+- **Grounded discovery uses the Schema.org types DBpedia gives an entity**
+  ([#576](https://github.com/FalkorDB/GraphRAG-SDK/pull/576)), so classes the two
+  vocabularies spell differently, such as `Organization`, `Movie` and
+  `MusicAlbum`, are found.
+- **Concurrent startup config validation is coalesced**
+  ([#330](https://github.com/FalkorDB/GraphRAG-SDK/issues/330)).
+  `GraphRAG._validate_graph_config()` now shares a single loop-aware
+  in-flight validation task across concurrent callers on a fresh instance,
+  avoiding duplicate config queries and embedder probes. The shared probe
+  runs unbudgeted so a short-budget caller cannot cause waiters to skip
+  dimension validation, and the in-flight slot is cleared and cancelled if
+  the last waiter leaves.
 
 ## [1.9.0]
 
@@ -128,29 +485,6 @@ hardening (#522) adds new public options (PDF, Markdown and MCP limits and
   no attribute 'script'`) and ingestion with the default extractor failed. The
   SDK now requires `torch<2.16`. On 1.8.0 or earlier, install
   `"torch<2.16"` to work around it.
-- **The toolkit's and MCP server's `ingest` no longer report a document as
-  ingested when its model calls failed.** With a key the model provider
-  rejected, the local entity step still wrote entities, every LLM and
-  embedding call failed, and the pipeline withheld the content hash and logged
-  "left incomplete writes", yet `ingest` replied `"status": "ingested"` with
-  `"failed": 0`. A document stored with writes missing now has the status
-  `incomplete` (for text, and per file in `documents`) and an `incomplete`
-  field: the chunks whose entity extraction failed (`extraction_failed`),
-  whose relation extraction failed (`relations_failed`, excluding chunks
-  counted in `extraction_failed`), that were skipped by the extraction
-  latency budget (`chunks_skipped`), and that this run did not embed
-  (`not_embedded`), along with each reported shortfall (`reported`). The hint
-  distinguishes possible local extractor, provider, and database causes
-  without diagnosing them from the counts. Retrying reprocesses the input;
-  allow more time if extraction hit the latency budget. For a batch, the
-  hint names only the incomplete files to retry. The
-  call still succeeds rather than returning an error, since the document's
-  other writes were made. `GraphRAG.ingest()` still returns without raising;
-  its result gains `metadata["chunks_embedded"]`, the chunks this run
-  embedded, beside `chunks_indexed`, which counts the chunks written to the
-  graph. The key is absent when the document was skipped as unchanged, when
-  the chunker produced no chunks, or when there is no embedder; read it with
-  `.get()`.
 
 ### Security
 
