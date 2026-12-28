@@ -2065,10 +2065,12 @@ class GraphRAG:
                 )
                 filled += 1
             if new_nodes:
+                # The node goes in one query with its edge: without one,
+                # another client's orphan cleanup deletes it.
                 # The edge is the record a delete takes the text off by, so
                 # the node gets its description only once its edge is written;
                 # a chunk whose edge was not written is not marked done.
-                await self._graph_store.upsert_nodes(
+                left = await self._graph_store.upsert_nodes_with_mentions(
                     [
                         n.model_copy(
                             update={
@@ -2078,9 +2080,11 @@ class GraphRAG:
                             }
                         )
                         for n in new_nodes
-                    ]
+                    ],
+                    new_mentions,
                 )
-                written = await self._graph_store.upsert_relationships(new_mentions)
+                written = len(new_mentions) - len(left)
+                written += await self._graph_store.upsert_relationships(left)
                 if _reported_short(written, len(new_mentions)):
                     raise DatabaseError(
                         f"backfill wrote {written} of {len(new_mentions)} mention edges "

@@ -25,7 +25,7 @@ from graphrag_sdk.ingestion.extraction_strategies.cached_chunk_extraction import
 )
 from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
 from graphrag_sdk.ingestion.resolution_strategies.base import remap_relationships
-from graphrag_sdk.storage.graph_store import GraphStore
+from graphrag_sdk.storage.graph_store import GraphStore, ReferenceNode
 
 from .conftest import falkordb_test_server
 
@@ -888,3 +888,93 @@ class TestRelationshipCount:
         assert await store.upsert_relationships(rels) == 1
         result = await store.query_raw("MATCH ()-[r]->() RETURN count(r)")
         assert result.result_set[0][0] == 2
+
+
+def _mention(entity, chunk, **props):
+    return GraphRelationship(
+        start_node_id=entity, end_node_id=chunk, type="MENTIONED_IN", properties=props
+    )
+
+
+async def _chunks(graph, n):
+    ids = [f"c{i}" for i in range(n)]
+    await graph.upsert_nodes([GraphNode(id=c, label="Chunk", properties={}) for c in ids])
+    return ids
+
+
+@pytest.mark.parametrize("batch_fails", [False, True], ids=["batch", "one by one"])
+async def test_entities_written_with_their_mentions(graph, monkeypatch, batch_fails):
+    """Each entity gets its edges in the same query, one without mentions is
+    written too, and the mentions not written are returned."""
+
+    def person(i, label="Person"):
+        return GraphNode(id=i, label=label, properties={"name": i})
+
+    mention = _mention
+    await _chunks(graph, 2)
+    if batch_fails:
+        query = graph._conn.query
+
+        async def failing(cypher, *args, **kwargs):
+            if cypher.startswith("UNWIND $batch AS item MERGE (n:"):
+                raise RuntimeError("injected: batch failed")
+            return await query(cypher, *args, **kwargs)
+
+        monkeypatch.setattr(graph._conn, "query", failing)
+    elsewhere, missing = mention("not-in-this-call", "c0"), mention("a", "missing")
+    again = mention("a", "c0", description="z")
+    left = await graph.upsert_nodes_with_mentions(
+        [person("a"), person("b"), person("two"), person("two", "Organization")],
+        [
+            mention("a", "c0", description="x"),
+            mention("a", "c0", description="y"),
+            missing,
+            mention("two", "c1"),
+            elsewhere,
+        ],
+    )
+    assert left == [missing, elsewhere]
+    assert await graph.upsert_nodes_with_mentions([person("a")], [again]) == [again]
+    assert await graph.upsert_relationships([again]) == 1
+    result = await graph.query_raw(
+        "MATCH (e:__Entity__) OPTIONAL MATCH (e)-[m:MENTIONED_IN]->(c:Chunk) "
+        "RETURN e.id, c.id, m.description ORDER BY e.id"
+    )
+    assert result.result_set == [
+        ["a", "c0", "x | y | z"],
+        ["b", None, None],
+        ["two", "c1", None],
+        ["two", "c1", None],
+    ]
+
+
+@pytest.mark.parametrize("kind", ["entities", "references"])
+async def test_an_entity_write_is_batched_by_its_mentions(graph, monkeypatch, kind):
+    """Few entities can bring many mentions, so those count towards a batch;
+    one entity's stay together, however many."""
+    chunks = await _chunks(graph, 35)
+    monkeypatch.setattr(graph, "_BATCH_SIZE", 10)
+    per_entity = {"hub": 35, **{f"e{i}": 4 for i in range(5)}, "none": 0}
+    mentions = [_mention(e, c) for e, n in per_entity.items() for c in chunks[:n]]
+    query = graph._conn.query
+    sent: list[dict[str, int]] = []
+
+    async def watched(cypher, params=None, **kwargs):
+        if "SET n:__Entity__" in cypher:
+            sent.append({item["id"]: len(item["links"]) for item in params["batch"]})
+        return await query(cypher, params, **kwargs)
+
+    monkeypatch.setattr(graph._conn, "query", watched)
+    if kind == "entities":
+        nodes = [GraphNode(id=e, label="Person", properties={}) for e in per_entity]
+        left = await graph.upsert_nodes_with_mentions(nodes, mentions)
+    else:
+        references = [ReferenceNode(e, "Person", e) for e in per_entity]
+        left = await graph.upsert_reference_nodes_with_mentions(references, mentions)
+
+    assert left == []
+    assert sent == [{"hub": 35}, {"e0": 4, "e1": 4}, {"e2": 4, "e3": 4}, {"e4": 4, "none": 0}]
+    result = await graph.query_raw(
+        "MATCH (e:__Entity__) OPTIONAL MATCH (e)-[m:MENTIONED_IN]->() RETURN e.id, count(m)"
+    )
+    assert dict(result.result_set) == per_entity

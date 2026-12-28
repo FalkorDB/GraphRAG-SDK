@@ -302,7 +302,7 @@ These two steps run simultaneously since they're independent. Both finish before
 
 #### Step 8 — Write Mentions
 
-**What it does:** Creates `MENTIONED_IN` edges linking every entity to every chunk it was extracted from. These edges are critical for retrieval — they let the system find text passages for any entity.
+**What it does:** Creates `MENTIONED_IN` edges linking every entity to every chunk it was extracted from. New edges are written in step 7 already, in one query with their entity, so an orphan cleanup in another process never finds the entity without one; this step writes the rest. These edges are critical for retrieval — they let the system find text passages for any entity.
 
 **Details:** Uncapped — every entity-chunk pair of an entity that survived steps 4b and 5 gets an edge, holding the spans where that chunk names the entity and what it says about it (`description`, with `description_piece_count` when there are two or more pieces). Duplicates are deduplicated by `(entity_id, chunk_id)`. Mentions are rewritten through the resolver's merges first, so an entity merged in step 6 keeps its mentions on the survivor.
 
