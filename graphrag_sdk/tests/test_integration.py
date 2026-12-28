@@ -1521,8 +1521,6 @@ class TestIncrementalUpdateInvariants:
 
 
 def _works_at(description: str) -> str:
-    import json
-
     return json.dumps(
         {
             "entities": [
