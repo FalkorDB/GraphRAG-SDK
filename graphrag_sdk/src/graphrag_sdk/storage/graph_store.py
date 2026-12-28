@@ -37,6 +37,7 @@ from graphrag_sdk.core.models import (
     GraphNode,
     GraphRelationship,
 )
+from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import compute_entity_id
 from graphrag_sdk.storage.deduplicator import properties_to_carry
 from graphrag_sdk.storage.merge_query import (
     MAX_DESCRIPTION_MEMBERS,
@@ -307,6 +308,32 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
         "d": [r[2] for r in records],
         "n": [r[3] for r in records],
     }
+
+
+def left_in_place(label: str, key: str, node_id: str, held: Any, name: Any = None) -> bool:
+    """Whether reconciling ``key`` leaves its row's node at ``node_id`` in place.
+
+    True when the node, at an id ``key`` derives (plain or with its digest),
+    holds another spelling of it as ``entity_key``: a node two keys collapsed
+    onto before #420. See :meth:`GraphStore.reconcile_keyed_identity`.
+
+    Not when the node's ``name`` derives that id and is no key's spelling: two
+    rows naming ``Alice Smith`` share ``alice_smith__person`` by name, keyed
+    ``ALICE_SMITH`` and ``alice_smith`` or not, and the node follows a rename.
+    A placeholder's name is its key, so a node raised as one is still a key's.
+    """
+    key_id = compute_entity_id(key, label)
+    return (
+        isinstance(held, str)
+        and held != key
+        and compute_entity_id(held) == compute_entity_id(key)
+        and (node_id == key_id or node_id.startswith(f"{key_id}#"))
+        and not (
+            isinstance(name, str)
+            and name not in (key, held)
+            and compute_entity_id(name, label) == node_id
+        )
+    )
 
 
 class GraphStore:
@@ -710,6 +737,31 @@ class GraphStore:
             if row[1]
         }
 
+    async def keys_held_at(
+        self, label: str, ids: Sequence[str], signed_key: str | None = None
+    ) -> dict[str, tuple[Any, Any, bool, Any]]:
+        """``id -> (entity_key, signed key, is_stub, name)`` of each ``label`` node at ``ids``.
+
+        ``signed_key`` names one table's key property, read back as the second
+        value -- ``None`` when not asked for or not set. One query per batch.
+        """
+        if not ids:
+            return {}
+        await self._ensure_label_id_index(label)
+        safe_label = sanitize_cypher_label(label)
+        signed = f"n.`{sanitize_cypher_label(signed_key)}`" if signed_key else "null"
+        held: dict[str, tuple[Any, Any, bool, Any]] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), self._BATCH_SIZE):
+            found = await self.query_raw(
+                f"UNWIND $ids AS i MATCH (n:`{safe_label}` {{id: i}}) "
+                f"RETURN n.id, n.entity_key, {signed}, coalesce(n.is_stub, false), n.name",
+                {"ids": unique[start : start + self._BATCH_SIZE]},
+            )
+            for row in getattr(found, "result_set", None) or []:
+                held[row[0]] = (row[1], row[2], bool(row[3]), row[4])
+        return held
+
     async def entity_names(
         self, label: str, ids: Sequence[str]
     ) -> dict[str, tuple[str | None, str | None]]:
@@ -800,13 +852,29 @@ class GraphStore:
         safe_key = sanitize_cypher_label(signed_key)
         params = {"rows": [{"k": key, "new_id": new_id} for key, new_id in rows]}
         # Two patterns rather than one OR, so each can use its index.
-        owned = await self.query_raw(
+        signed = await self.query_raw(
             f"UNWIND $rows AS it "
             f"MATCH (n:`{safe_label}` {{`{safe_key}`: it.k}}) "
             f"WHERE n.id <> it.new_id "
-            f"RETURN it.new_id AS new_id, collect(DISTINCT n.id) AS old_ids",
+            f"RETURN it.new_id, it.k, n.id, n.entity_key, n.name",
             params,
         )
+        # Before #420 keys differing only in case or spacing derived one id, so
+        # two tables keying ``ab-1`` and ``AB-1`` wrote one node. Whichever key
+        # it now holds is that node's; moving it for the other would carry the
+        # first key along, and the first key's re-sync would move it back. It
+        # stays, and this table's row is written fresh at its own id: the
+        # re-sync then takes this table's columns off the node it left. Only
+        # at an id the key derives, plain or with its digest, and not its
+        # name's: a node two keys share because both rows name it still
+        # follows a rename.
+        owned: dict[str, list[str]] = {}
+        for new_id, key, old_id, held, name in getattr(signed, "result_set", None) or []:
+            if left_in_place(label, key, old_id, held, name):
+                continue
+            ids = owned.setdefault(new_id, [])
+            if old_id not in ids:
+                ids.append(old_id)
         placeholders = await self.query_raw(
             f"UNWIND $rows AS it "
             f"MATCH (n:`{safe_label}` {{entity_key: it.k}}) "
@@ -829,19 +897,18 @@ class GraphStore:
             params,
         )
         contested_ids = {row[0] for row in getattr(contested, "result_set", None) or []}
-        to_move: dict[str, list[str]] = {}
-        for result, skip in ((owned, frozenset()), (placeholders, contested_ids)):
-            for new_id, old_ids in getattr(result, "result_set", None) or []:
-                if new_id in skip:
-                    logger.warning(
-                        "%s: placeholder for a key another table's row also carries left "
-                        "in place rather than claimed for %s",
-                        label,
-                        new_id,
-                    )
-                    continue
-                seen = to_move.setdefault(new_id, [])
-                seen.extend(old_id for old_id in old_ids if old_id not in seen)
+        to_move: dict[str, list[str]] = {new_id: list(ids) for new_id, ids in owned.items()}
+        for new_id, old_ids in getattr(placeholders, "result_set", None) or []:
+            if new_id in contested_ids:
+                logger.warning(
+                    "%s: placeholder for a key another table's row also carries left "
+                    "in place rather than claimed for %s",
+                    label,
+                    new_id,
+                )
+                continue
+            seen = to_move.setdefault(new_id, [])
+            seen.extend(old_id for old_id in old_ids if old_id not in seen)
         moved: dict[str, str] = {}
         renamed = merged = 0
         # Two rows that swapped names: each one's new id is the other's current
@@ -2584,6 +2651,19 @@ class GraphStore:
             "MATCH (d:Document {id: $id}) "
             "REMOVE d.cleanup_candidates, d.cleanup_old_chunk_ids, "
             "d.cleanup_said_ids, d.cleanup_said",
+            {"id": document_id},
+        )
+
+    async def clear_document_content_hash(self, document_id: str) -> None:
+        """Remove ``content_hash`` from a Document, if it has one.
+
+        A run that writes new chunks onto a stored Document calls this first:
+        the hash certified the chunks of an earlier complete run, and kept
+        through a run that turns out incomplete, it would certify chunks
+        whose extraction failed.
+        """
+        await self._conn.query(
+            "MATCH (d:Document {id: $id}) REMOVE d.content_hash",
             {"id": document_id},
         )
 

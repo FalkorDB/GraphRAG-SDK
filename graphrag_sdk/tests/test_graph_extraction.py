@@ -11,6 +11,7 @@ from graphrag_sdk.core.models import (
     RESERVED_NODE_LABELS,
     Entity,
     ExtractedEntity,
+    LLMResponse,
     Ontology,
     Relation,
     TextChunk,
@@ -1546,12 +1547,14 @@ class TestFailedChunkReporting:
 
     async def test_successful_extraction_reports_no_failures(self, ctx):
         """Guard the happy path: normal ingests must stay clean."""
-        strategy = GraphExtraction(
-            llm=_mock_hybrid_llm(), entity_extractor=LLMExtractor(_mock_hybrid_llm())
-        )
+        # One mock for both steps: its first reply is step 1's list, its
+        # second step 2's object. Two mocks would hand step 2 the list.
+        llm = _mock_hybrid_llm()
+        strategy = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
         chunks = _make_chunks("Alice is a software engineer at Acme Corp.")
         result = await strategy.extract(chunks, Ontology(), ctx)
         assert len(result.nodes) > 0
+        assert len(result.relationships) == 1
         assert result.chunks_attempted == 1
         assert result.chunks_skipped == 0
         assert result.failed_chunks == []
@@ -1630,6 +1633,118 @@ class TestLLMExtractorStep1FailureIsRecorded:
         assert result.extraction_failed is True
 
 
+class _ScriptedBatchLLM(MockLLM):
+    """MockLLM whose ``abatch_invoke`` answers chosen prompt indices with a
+    given reply and every other prompt with ``default``."""
+
+    def __init__(self, default: str, replies: dict[int, str] | None = None):
+        super().__init__(responses=[default])
+        self._default = default
+        self._replies = replies or {}
+
+    async def abatch_invoke(self, prompts, **kwargs):
+        from graphrag_sdk.core.models import LLMResponse
+        from graphrag_sdk.core.providers.base import LLMBatchItem
+
+        return [
+            LLMBatchItem(index=i, response=LLMResponse(content=self._replies.get(i, self._default)))
+            for i in range(len(prompts))
+        ]
+
+
+_UNUSABLE_STEP1_REPLIES = {
+    "malformed": "not json at all {",
+    "cut_off": '[{"name": "Alice", "type": "Per',
+    "string": '"Alice"',
+    "number": "42",
+    "null": "null",
+    "object_without_entities": '{"names": ["Alice"]}',
+    "entities_not_array": '{"entities": "Alice"}',
+    "entities_null": '{"entities": null}',
+    "array_of_strings": '["Alice", "Acme Corp"]',
+    "prose_with_json": 'Entities: [{"name": "Alice"',
+    "cut_off_string": '"Alice',
+    "cut_off_null": "nul",
+    "empty_object": "[{}]",
+    "objects_without_name": '[{"error": "rate limited"}]',
+    "fence_only": "```json\n",
+    "two_nulls": "null null",
+    "two_numbers": "1 2",
+}
+
+
+class TestUnusableStep1ReplyIsAFailedChunk:
+    """Issue #425: a step-1 NER reply that did not parse was read as "this
+    chunk has no entities", so the chunk was not reported, the document got
+    its ``content_hash`` and a re-ingest skipped it for good."""
+
+    @pytest.mark.parametrize(
+        "reply", list(_UNUSABLE_STEP1_REPLIES.values()), ids=list(_UNUSABLE_STEP1_REPLIES)
+    )
+    async def test_unusable_reply_lands_in_failed_chunks(self, ctx, reply):
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_JSON]),
+            entity_extractor=LLMExtractor(_ScriptedBatchLLM(_STEP1_JSON, {1: reply})),
+        )
+        result = await strategy.extract(_make_chunks("a.", "b.", "c."), Ontology(), ctx)
+        assert result.failed_chunks == ["chunk-1"]
+        assert result.relation_failed_chunks == []
+        assert result.extraction_failed is False
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "[]",
+            '{"entities": []}',
+            "```json\n[]\n```",
+            '[{"name": "he", "type": "Person"}]',
+            "",
+            "There are no entities in this text.",
+        ],
+        ids=["array", "object", "fenced", "only_invalid_names", "empty", "prose"],
+    )
+    async def test_valid_reply_without_entities_is_not_a_failure(self, ctx, reply):
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_EMPTY_JSON]),
+            entity_extractor=LLMExtractor(_ScriptedBatchLLM(reply)),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.failed_chunks == []
+        assert result.relation_failed_chunks == []
+
+    async def test_wrapped_entities_are_still_read(self, ctx):
+        wrapped = json.dumps({"entities": json.loads(_STEP1_JSON)})
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_EMPTY_JSON]),
+            entity_extractor=LLMExtractor(_ScriptedBatchLLM(wrapped)),
+        )
+        result = await strategy.extract(_make_chunks("Alice."), Ontology(), ctx)
+        assert result.failed_chunks == []
+        assert [n.properties["name"] for n in result.nodes] == ["Alice"]
+
+    async def test_warning_names_the_chunk_and_reason(self, ctx, caplog):
+        import logging
+
+        strategy = GraphExtraction(
+            llm=MockLLM(responses=[_STEP2_JSON]),
+            entity_extractor=LLMExtractor(_ScriptedBatchLLM("not json at all {")),
+        )
+        with caplog.at_level(logging.WARNING):
+            await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "Step 1 NER failed for chunk 0" in text
+        assert "invalid JSON" in text
+
+    async def test_issue_425_every_reply_malformed_is_total_failure(self, ctx):
+        """The reported case: one LLM, both steps answered with garbage."""
+        llm = _ScriptedBatchLLM("not json at all {")
+        strategy = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        result = await strategy.extract(_make_chunks("Alice works at Acme Corp."), Ontology(), ctx)
+        assert result.nodes == []
+        assert result.failed_chunks == ["chunk-0"]
+        assert result.extraction_failed is True
+
+
 class TestRelationFailureIsSeparateFromExtractionFailure:
     """Review finding: a step-2 failure used to land in ``failed_chunks``, so
     ``extraction_failed`` was True for a run that wrote a complete node set."""
@@ -1705,6 +1820,137 @@ class TestRelationFailureIsSeparateFromExtractionFailure:
         text = " ".join(r.getMessage() for r in caplog.records)
         assert "contributed nothing" not in text
         assert "relationship" in text
+
+
+class _ReplyByChunkLLM(MockLLM):
+    """Answers each step-2 prompt by what it holds. A key of ``replies`` is
+    text found in exactly one prompt (that chunk's step-1 entity name), so a
+    reply reaches the chunk it was written for whatever the order or index
+    of the prompts in the batch."""
+
+    def __init__(self, replies: dict[str, str], default: str) -> None:
+        super().__init__(responses=[default])
+        self._replies = replies
+        self._default = default
+
+    async def abatch_invoke(self, prompts, **kwargs):
+        from graphrag_sdk.core.providers.base import LLMBatchItem
+
+        for marker in self._replies:
+            hits = sum(marker in prompt for prompt in prompts)
+            assert hits == 1, f"{marker!r} is in {hits} step-2 prompts, expected 1"
+
+        def reply(prompt: str) -> str:
+            return next((r for m, r in self._replies.items() if m in prompt), self._default)
+
+        return [
+            LLMBatchItem(index=i, response=LLMResponse(content=reply(prompt)))
+            for i, prompt in enumerate(prompts)
+        ]
+
+
+class TestUnusableStep2ReplyIsARelationFailure:
+    """Review finding: a step-2 reply that did not parse (malformed, or cut off
+    at the output limit) was read as "this chunk has no relations" and the
+    chunk was not reported, so the lost relations went unnoticed."""
+
+    _Entities = TestRelationFailureIsSeparateFromExtractionFailure._Entities
+
+    _WITH_REL = json.dumps(
+        {
+            "entities": [
+                {"name": "Echunk-1", "type": "Person", "description": "d"},
+                {"name": "Bob", "type": "Person", "description": "d"},
+            ],
+            "relationships": [
+                {"source": "Echunk-1", "target": "Bob", "type": "KNOWS", "description": "d"}
+            ],
+        }
+    )
+
+    async def test_cut_off_reply_is_reported_and_keeps_entities(self, ctx):
+        cut_off = self._WITH_REL[: len(self._WITH_REL) // 2]
+        strategy = GraphExtraction(
+            llm=_ReplyByChunkLLM({"Echunk-0": cut_off}, default=self._WITH_REL),
+            entity_extractor=self._Entities(),
+        )
+        result = await strategy.extract(_make_chunks("a.", "b."), Ontology(), ctx)
+        assert result.relation_failed_chunks == ["chunk-0"]
+        assert result.failed_chunks == []
+        assert result.extraction_failed is False
+        # chunk-0 keeps its step-1 entity; chunk-1's reply still counts.
+        names = {n.properties.get("name") for n in result.nodes}
+        assert "Echunk-0" in names
+        assert len(result.relationships) == 1
+
+    async def test_non_object_reply_is_reported(self, ctx):
+        strategy = GraphExtraction(
+            llm=_ReplyByChunkLLM({}, default=json.dumps([{"name": "x"}])),
+            entity_extractor=self._Entities(),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == ["chunk-0"]
+        assert len(result.nodes) == 1
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"entities": [], "relationships": None},
+            {"entities": None, "relationships": []},
+            {"entities": [], "relationships": "none"},
+            {"entities": {"name": "x"}, "relationships": []},
+        ],
+    )
+    async def test_object_with_a_non_array_field_is_reported(self, ctx, caplog, reply):
+        # Review finding: {"relationships": null} passed the object check,
+        # then the parser iterated None and raised TypeError out of extract().
+        import logging
+
+        strategy = GraphExtraction(
+            llm=_ReplyByChunkLLM({}, default=json.dumps(reply)),
+            entity_extractor=self._Entities(),
+        )
+        with caplog.at_level(logging.WARNING):
+            result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == ["chunk-0"]
+        assert len(result.nodes) == 1  # step 1's entity is kept
+        bad = next(k for k, v in reply.items() if not isinstance(v, list))
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert f'"{bad}" is a JSON' in text and "not an array" in text
+
+    async def test_a_missing_field_is_not_a_failure(self, ctx):
+        strategy = GraphExtraction(
+            llm=_ReplyByChunkLLM({}, default=json.dumps({"entities": []})),
+            entity_extractor=self._Entities(),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == []
+
+    def test_parse_step2_response_reads_a_null_field_as_nothing(self):
+        out = GraphExtraction._parse_step2_response(
+            json.dumps({"entities": [], "relationships": None}), ["Person"], "chunk-0"
+        )
+        assert out == ([], [])
+
+    async def test_valid_empty_reply_is_not_a_failure(self, ctx):
+        strategy = GraphExtraction(
+            llm=_ReplyByChunkLLM({}, default=_STEP2_EMPTY_JSON),
+            entity_extractor=self._Entities(),
+        )
+        result = await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        assert result.relation_failed_chunks == []
+
+    async def test_failure_log_names_the_reason(self, ctx, caplog):
+        import logging
+
+        strategy = GraphExtraction(
+            llm=_ReplyByChunkLLM({}, default='{"entities": ['),
+            entity_extractor=self._Entities(),
+        )
+        with caplog.at_level(logging.WARNING):
+            await strategy.extract(_make_chunks("a."), Ontology(), ctx)
+        text = " ".join(r.getMessage() for r in caplog.records)
+        assert "unusable reply, invalid JSON" in text
 
 
 class TestMalformedFieldIsReportedNotEmpty:

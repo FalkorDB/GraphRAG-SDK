@@ -314,6 +314,150 @@ def _json_text(item: dict[str, Any], key: str) -> str:
     return "" if value is None else str(value).strip()
 
 
+_JSON_NUMBER_PREFIX = re.compile(r"[-+0-9.eE]+")
+_JSON_SEPARATORS = re.compile(r"[\s,:]+")
+
+
+def _is_json_scalar_token(token: str) -> bool:
+    """Whether ``token`` is a JSON literal or number, whole or cut off."""
+    if any(lit.startswith(token) for lit in ("null", "true", "false")):
+        return True
+    return _JSON_NUMBER_PREFIX.fullmatch(token) is not None
+
+
+_JSON_OPENER = re.compile(r"[\[{]")
+_EMPTY_RESULTS: tuple[Any, ...] = ([], {}, {"entities": []})
+
+
+def _starts_line(text: str, line_start: int, pos: int) -> bool:
+    """Whether only whitespace precedes ``pos`` on its line, the line also
+    starting at ``line_start``."""
+    i = pos - 1
+    while i >= line_start and text[i] != "\n" and text[i].isspace():
+        i -= 1
+    return i < line_start or text[i] == "\n"
+
+
+def _parses_as_json(token: str) -> bool:
+    try:
+        json.loads(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_json_shaped(text: str, start: int, end: int) -> bool:
+    """Whether the closed bracket or brace from ``start`` to ``end`` is
+    malformed JSON rather than a bracketed word: a brace, or a bracket whose
+    content starts with a bracket, a brace or a string (``[{name: Alice}]``),
+    holds a comma (``[Alice, Acme]``, ``[null,]``) or only JSON literals and
+    numbers (``[null null]``); not ``[Person]``."""
+    if text[start] == "{":
+        return True
+    content = text[start + 1 : end]
+    if content.lstrip()[:1] in ("[", "{", '"') or "," in content:
+        return True
+    return all(_parses_as_json(token) for token in content.split())
+
+
+def _closing_index(text: str, start: int) -> int:
+    """Where the bracket or brace at ``start`` is closed, skipping JSON
+    strings, or -1 if it never is: cut-off JSON never closes."""
+    depth = 0
+    in_string = escaped = False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _is_malformed_piece(text: str) -> bool:
+    """Whether text without brackets to check is malformed JSON: it starts
+    a string, is made up only of JSON literals and numbers, or has a line
+    starting with a closing bracket or brace."""
+    text = text.strip()
+    if not text:
+        return False
+    if text.startswith('"'):
+        return True
+    if all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token):
+        return True
+    return any(line.lstrip()[:1] in ("]", "}") for line in text.splitlines())
+
+
+def _is_prose(text: str) -> bool:
+    """Whether a reply that is not JSON as a whole still means "no entities".
+
+    Empty text and free text are; so is a complete empty result (``[]``,
+    ``{}``, ``{"entities": []}``) with prose around it. Not prose, as cut-off
+    or malformed JSON: a reply that starts a string, is made up only of JSON
+    literals and numbers (``nul``, ``null null``, ``1, 2``, ``null,``), has
+    a line starting with a closing bracket or brace, or holds a bracket or
+    brace that opens JSON which does not parse: at the start of a line, never
+    closed (``Entities: [{"name": "Al``), or shaped as JSON
+    (``Here you go: [{name: Alice}]``, ``Entities: [Alice, Acme]``). Complete
+    JSON other than an empty result is not prose either: entities wrapped in
+    text would be lost. A quote or a closed bracketed word inside a sentence
+    is just text.
+    """
+    if _is_malformed_piece(text):
+        return False
+    decoder = json.JSONDecoder()
+    # The text between empty results must be prose in its own right:
+    # ``[]]``, ``[] null`` or ``[] "Alice`` are malformed JSON. One forward
+    # pass reads each piece once, so a long run of empty results stays linear.
+    piece_start = pos = 0
+    # The furthest end of a bracketed word in the current piece: one that
+    # runs past the next empty result (``No [Person [] here]``) is unclosed.
+    word_end = -1
+    while (match := _JSON_OPENER.search(text, pos)) is not None:
+        start = match.start()
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            if _starts_line(text, piece_start, start):
+                return False
+            close = _closing_index(text, start)
+            if close < 0 or _is_json_shaped(text, start, close):
+                return False
+            word_end = max(word_end, close)
+            pos = start + 1
+            continue
+        if (
+            not any(value == empty for empty in _EMPTY_RESULTS)
+            or word_end >= start
+            or _is_malformed_piece(text[piece_start:start])
+        ):
+            return False
+        piece_start = pos = end
+    return not _is_malformed_piece(text[piece_start:])
+
+
+def _json_type_name(value: Any) -> str:
+    """The JSON name of a parsed value's type, for a log line."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    return {str: "string", list: "array", dict: "object"}.get(type(value), type(value).__name__)
+
+
 def _parse_confidence(item: dict[str, Any]) -> float | None:
     """Extract confidence from a prediction dict.
 
@@ -433,6 +577,7 @@ NER_PROMPT = (
     "  - confidence: a float 0-1 indicating how confident you are\n"
     "  - start: the character offset where the entity starts in the text\n"
     "  - end: the character offset where the entity ends in the text\n\n"
+    "If the text contains no such entities, return an empty array: []\n\n"
     "Return ONLY a JSON array of objects:\n"
     '[{{"name": "<entity_name>", "type": "<entity_type>", '
     '"description": "<brief description>", "confidence": 0.95, '
@@ -970,22 +1115,65 @@ class LLMExtractor(EntityExtractor):
         entity_types: list[str],
         source_chunk_id: str,
     ) -> list[ExtractedEntity]:
+        """Raises ``ExtractionError`` when the reply is unusable (see
+        :meth:`_load_response_json`): a lost reply, not a chunk without
+        entities."""
         prompt = NER_PROMPT.format(
             entity_types=", ".join(entity_types),
             text=text,
         )
         response = await self._llm.ainvoke(prompt)
-        entities, malformed = self._parse_ner(
-            response.content, entity_types, source_chunk_id, self._threshold
-        )
-        if malformed:
+        try:
+            data = self._load_response_json(response.content)
+        except ValueError as exc:
             # Raised, not returned empty: GraphExtraction counts a raising
             # extractor as a failed chunk, and an empty list would read as
             # "found nothing".
             raise ExtractionError(
-                f"LLM NER returned a malformed entities field for chunk {source_chunk_id}"
-            )
-        return entities
+                f"LLM NER returned a malformed entities reply ({exc}) for chunk {source_chunk_id}"
+            ) from exc
+        return self._parse_entities_data(data, entity_types, source_chunk_id, self._threshold)
+
+    @staticmethod
+    def _load_response_json(content: str) -> list[Any]:
+        """The NER reply as its list of entity records.
+
+        The prompt asks for a JSON array; an object holding it under
+        ``entities`` is accepted too. An empty reply, an empty object, or
+        prose with no JSON in it ("There are no entities in this text."), is
+        read as no entities, as is a complete empty result with text around
+        it (``[]`` then a sentence): a chunk without entities answers that way
+        on every retry.
+        Raises ``ValueError`` for anything else: malformed, cut off at the
+        output limit (a cut-off array, string or literal does not parse, nor
+        does a code fence with nothing or part of a ``json`` tag after it),
+        another JSON type, a non-empty object without an ``entities`` array
+        (including an ``entities`` field that is ``null``, a number or a
+        string, #422), or a non-empty array with no named entity object
+        (``["Alice"]``, ``[{}]``). Such a reply is lost; it does not
+        mean the chunk has no entities.
+        """
+        text = _strip_markdown_fences(content)
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            # A fence with nothing in it, or only part of its ``json`` tag
+            # (```` ```js ````), was cut off before its payload.
+            fenced = content.strip().startswith("```")
+            if _is_prose(text) and not (fenced and "json".startswith(text.lower())):
+                return []
+            raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
+        if isinstance(data, dict):
+            if not data:
+                return []
+            data = data.get("entities")
+            if not isinstance(data, list):
+                raise ValueError('a JSON object without an "entities" array')
+        elif not isinstance(data, list):
+            raise ValueError(f"a JSON {_json_type_name(data)}, not an array")
+        if data and not any(isinstance(item, dict) and _json_text(item, "name") for item in data):
+            raise ValueError("an array without named entity objects")
+        return data
 
     @staticmethod
     def _parse_response(
@@ -994,7 +1182,12 @@ class LLMExtractor(EntityExtractor):
         source_chunk_id: str,
         threshold: float = 0.75,
     ) -> list[ExtractedEntity]:
-        """Parse JSON array of entities from LLM response."""
+        """Parse JSON array of entities from LLM response.
+
+        An unusable reply gives ``[]``. ``extract_entities`` and
+        ``GraphExtraction`` do not use this: they tell such a reply apart
+        (:meth:`_parse_ner`) and report the chunk as failed.
+        """
         return LLMExtractor._parse_ner(content, entity_types, source_chunk_id, threshold)[0]
 
     @staticmethod
@@ -1006,28 +1199,30 @@ class LLMExtractor(EntityExtractor):
     ) -> tuple[list[ExtractedEntity], bool]:
         """Parse the NER response into ``(entities, malformed)``.
 
-        ``malformed`` is True when the response is an object whose ``entities``
-        field is present but not a JSON array (``null``, a number, a string):
-        that is a broken field, not a valid empty result (#422). A missing key
-        or an empty array is not malformed.
+        ``malformed`` is True when the reply is unusable
+        (:meth:`_load_response_json` rejects it), for example an object whose
+        ``entities`` field is ``null``, a number or a string: that is a broken
+        reply, not a valid empty result (#422, #425). An empty array, an empty
+        object or prose without JSON is not malformed.
         """
-        text = _strip_markdown_fences(content)
-
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning("LLM NER returned invalid JSON, skipping chunk %s", source_chunk_id)
-            return [], False
+            data = LLMExtractor._load_response_json(content)
+        except ValueError as exc:
+            logger.warning("LLM NER returned %s, skipping chunk %s", exc, source_chunk_id)
+            return [], True
+        return (
+            LLMExtractor._parse_entities_data(data, entity_types, source_chunk_id, threshold),
+            False,
+        )
 
-        malformed = False
-        if not isinstance(data, list):
-            raw = data.get("entities") if isinstance(data, dict) else None
-            if isinstance(raw, list):
-                data = raw
-            else:
-                malformed = isinstance(data, dict) and "entities" in data
-                data = []
-
+    @staticmethod
+    def _parse_entities_data(
+        data: list[Any],
+        entity_types: list[str],
+        source_chunk_id: str,
+        threshold: float = 0.75,
+    ) -> list[ExtractedEntity]:
+        """Read the entities out of a loaded NER reply."""
         entities: list[ExtractedEntity] = []
         for item in data:
             if not isinstance(item, dict):
@@ -1060,7 +1255,7 @@ class LLMExtractor(EntityExtractor):
                     **extra,
                 )
             )
-        return entities, malformed
+        return entities
 
 
 # ── spaCy Extractor ──────────────────────────────────────────────

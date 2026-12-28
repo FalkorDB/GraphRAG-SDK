@@ -65,12 +65,185 @@ class TestLLMExtractor:
         for ent in entities:
             assert "chunk-42" in ent.source_chunk_ids
 
-    async def test_invalid_json_returns_empty(self):
-        extractor = LLMExtractor(MockLLM(responses=["this is not json"]))
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "Entities: [Alice, Acme",
+            '[{"name": "Alice", "type": "Per',
+            "null",
+            '{"entities": "Alice"}',
+            '["Alice", "Acme Corp"]',
+            '"Alice',
+            "nul",
+            "-1e",
+            "[{}]",
+            '[{"error": "rate limited"}]',
+            "```json",
+            "```json\n",
+            "```",
+            "```j",
+            "```js",
+            "```jso\n",
+            "null null",
+            "1 2",
+            "null,",
+            "true, false",
+            "1, 2",
+            "]",
+            "}",
+            '[{"name": "Al',
+            '{"entities": [',
+            "Here you go:\n[{name: Alice}]",
+            'Found: [{"name": "Alice", "type": "Person"}] in the text.',
+            'Entities: [{"name": "Alice",}]',
+            "Here you go: [{name: Alice}]",
+            "[]]",
+            '{"entities": []}}',
+            "[] null",
+            '[] "Alice',
+            "null []",
+            "Entities: [Alice, Acme]",
+            "Result: [null,]",
+            "Result: [null null]",
+        ],
+        ids=[
+            "malformed",
+            "cut_off",
+            "null",
+            "entities_not_array",
+            "array_of_strings",
+            "cut_off_string",
+            "cut_off_null",
+            "cut_off_number",
+            "empty_object",
+            "objects_without_name",
+            "fence_only",
+            "fence_only_newline",
+            "bare_fence_only",
+            "fence_cut_in_tag_j",
+            "fence_cut_in_tag_js",
+            "fence_cut_in_tag_jso",
+            "two_nulls",
+            "two_numbers",
+            "null_comma",
+            "literals_with_comma",
+            "numbers_with_comma",
+            "closing_bracket",
+            "closing_brace",
+            "cut_off_name",
+            "cut_off_object",
+            "malformed_json_on_own_line",
+            "entities_inside_prose",
+            "malformed_json_inside_prose",
+            "unquoted_json_inside_prose",
+            "stray_bracket_after_empty_array",
+            "stray_brace_after_empty_object",
+            "literal_after_empty_array",
+            "string_after_empty_array",
+            "literal_before_empty_array",
+            "unquoted_array_inside_prose",
+            "trailing_comma_array_inside_prose",
+            "literals_array_inside_prose",
+        ],
+    )
+    async def test_unusable_reply_raises(self, reply):
+        """Issue #425: an unusable reply is a failed call, not a chunk with no
+        entities, so callers can report the chunk and retry it."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        extractor = LLMExtractor(MockLLM(responses=[reply]))
+        with pytest.raises(ExtractionError, match="chunk-0"):
+            await extractor.extract_entities(
+                text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
+            )
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "[]",
+            "",
+            "  \n",
+            "There are no entities in this text.",
+            "No entities found.",
+            "There are no entities.",
+            "1 entity found.",
+            "0 entities",
+            "Note: none, sorry.",
+            'No entities of type "Person" were found.',
+            "No [Person] entities here.",
+            "[]\nThere are no entities in this text.",
+            'Here is the result: {"entities": []} (nothing found)',
+            "```json\n[]\n```\nNo entities found.",
+        ],
+        ids=[
+            "array",
+            "empty",
+            "whitespace",
+            "prose",
+            "prose_starting_with_n",
+            "short_prose",
+            "prose_starting_with_number",
+            "prose_number_then_word",
+            "prose_with_punctuation",
+            "prose_with_quote",
+            "prose_with_brackets",
+            "array_then_prose",
+            "object_inside_prose",
+            "fenced_array_then_prose",
+        ],
+    )
+    async def test_reply_without_entities_returns_empty(self, reply):
+        """A chunk without entities may be answered with nothing or a sentence,
+        the same on every retry: that is no entities, not a failed call."""
+        extractor = LLMExtractor(MockLLM(responses=[reply]))
         entities = await extractor.extract_entities(
             text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
         )
         assert entities == []
+
+    @pytest.mark.parametrize("tail", ["", "null"], ids=["prose", "malformed"])
+    async def test_long_run_of_empty_results_gets_the_short_verdict(self, tail):
+        """Each empty result splits off the rest of the reply; a long run of
+        them must not exhaust the stack and abort the whole document."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        verdicts = []
+        for repeats in (3, 1200):
+            extractor = LLMExtractor(MockLLM(responses=["[]\n" * repeats + tail]))
+            try:
+                verdicts.append(
+                    await extractor.extract_entities(
+                        text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
+                    )
+                )
+            except ExtractionError:
+                verdicts.append("failed")
+        assert verdicts == ([[], []] if not tail else ["failed", "failed"])
+
+    def test_long_run_of_empty_results_is_read_in_linear_time(self, monkeypatch):
+        """The text between empty results is read once, not rescanned with the
+        rest of the reply each time: parsing runs inside async extraction."""
+        from graphrag_sdk.ingestion.extraction_strategies import entity_extractors
+
+        scanned = []
+        separators = entity_extractors._JSON_SEPARATORS
+
+        class CountingSeparators:
+            def split(self, text):
+                scanned.append(len(text))
+                return separators.split(text)
+
+        monkeypatch.setattr(entity_extractors, "_JSON_SEPARATORS", CountingSeparators())
+        work = []
+        for repeats in (2000, 4000):
+            scanned.clear()
+            assert entity_extractors._is_prose("[]\n" * repeats + "None found.")
+            work.append(sum(scanned))
+        assert work[1] <= 2.5 * work[0]
+
+    def test_parse_response_still_returns_empty_on_invalid_json(self):
+        """The static parser keeps its lenient contract for existing callers."""
+        assert LLMExtractor._parse_response("this is not json", ["Person"], "chunk-0") == []
 
     async def test_filters_invalid_names(self):
         llm = MockLLM(

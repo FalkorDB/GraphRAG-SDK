@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 
 import pytest
 
-from graphrag_sdk.core.exceptions import DatabaseError
+from graphrag_sdk.core.models import LLMResponse
 from graphrag_sdk.core.providers import Embedder
+from graphrag_sdk.ingestion.pipeline import content_hash
 
-from .conftest import falkordb_test_server
+from .conftest import MockLLM, falkordb_test_server
 from .dedup_sim import SameSpellingJudge
 
 
@@ -279,6 +282,105 @@ async def _entity_count(rag, name: str) -> int:
     return result.result_set[0][0]
 
 
+class _SwitchableLLM(MockLLM):
+    """Answers step-1 NER and step-2 prompts with ``step1`` / ``step2``,
+    which a test can change between ingests, and counts the calls."""
+
+    def __init__(self, step1: str, step2: str) -> None:
+        super().__init__(responses=[step2])
+        self.step1 = step1
+        self.step2 = step2
+        self.calls = 0
+
+    def invoke(self, prompt: str, **kwargs):
+        from graphrag_sdk.core.models import LLMResponse
+
+        self.calls += 1
+        is_step2 = '"relationships"' in prompt
+        return LLMResponse(content=self.step2 if is_step2 else self.step1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+class TestMalformedExtractionReplyStaysRetryable:
+    """Issue #425: an ingest whose LLM answered with malformed JSON was stored
+    as a successful, empty extraction, and the next ingest of the same text
+    skipped extraction even once the LLM worked again."""
+
+    async def test_reingest_after_malformed_reply_extracts(self, real_falkordb_rag_factory):
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
+            GraphExtraction,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        llm = _SwitchableLLM("not json at all {", "not json at all {")
+        rag = real_falkordb_rag_factory(llm=llm, resolver=ExactMatchResolution())
+        extractor = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        text = "Alice works at Acme Corp."
+
+        first = await rag.ingest(text=text, document_id="doc-A", extractor=extractor)
+        assert first.metadata["extraction"]["failed_chunks"]
+        assert first.metadata.get("incomplete_writes")
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and not record.content_hash
+
+        llm.step1 = json.dumps(
+            [
+                {"name": "Alice", "type": "Person", "description": "An engineer"},
+                {"name": "Acme Corp", "type": "Organization", "description": "A company"},
+            ]
+        )
+        llm.step2 = json.dumps({"entities": [], "relationships": []})
+        calls_before = llm.calls
+        second = await rag.ingest(text=text, document_id="doc-A", extractor=extractor)
+
+        assert "skipped_unchanged" not in second.metadata
+        assert llm.calls > calls_before
+        assert second.metadata["extraction"]["failed_chunks"] == []
+        assert await _entity_count(rag, "Alice") == 1
+        assert await _entity_count(rag, "Acme Corp") == 1
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and record.content_hash
+
+    @pytest.mark.parametrize(
+        "reply",
+        ['No entities of type "Person" were found.', "[]\nThere are no entities in this text."],
+        ids=["prose_with_quote", "array_then_prose"],
+    )
+    async def test_update_with_no_entities_reply_certifies_document(
+        self, real_falkordb_rag_factory, reply
+    ):
+        """A chunk answered with "no entities" in words around a quote or an
+        empty array is a chunk without entities: update() records the hash
+        and a second update of the same text is a no-op, not an error."""
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
+            GraphExtraction,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        llm = _SwitchableLLM(reply, json.dumps({"entities": [], "relationships": []}))
+        rag = real_falkordb_rag_factory(llm=llm, resolver=ExactMatchResolution())
+        extractor = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        await rag.ingest(text="The weather is mild.", document_id="doc-A", extractor=extractor)
+
+        result = await rag.update(
+            text="The weather is cold today.", document_id="doc-A", extractor=extractor
+        )
+        assert result.metadata["extraction"]["failed_chunks"] == []
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and record.content_hash
+        again = await rag.update(
+            text="The weather is cold today.", document_id="doc-A", extractor=extractor
+        )
+        assert again.no_op
+
+
 @pytest.mark.asyncio
 @pytest.mark.integration
 class TestIncrementalUpdateInvariants:
@@ -443,7 +545,7 @@ class TestIncrementalUpdateInvariants:
 
         path.write_text("Carol has left.", encoding="utf-8")
         drop_all = CallableChunking(lambda text: [])
-        with pytest.raises(DatabaseError, match="mark_pending_committed"):
+        with pytest.raises(ValueError, match="produced no chunks"):
             await rag.update(str(path), document_id="doc-A", chunker=drop_all, resolver=resolver)
 
         assert await _entity_count(rag, "Carol") == 1
@@ -1441,6 +1543,39 @@ def _works_at(description: str) -> str:
     )
 
 
+class _WorksAtLLM(MockLLM):
+    """Finds Alice Smith WORKS_AT Acme Corp in every chunk, answering each
+    extraction step by its prompt, until ``failure`` says how to break."""
+
+    failure: str | None = None
+
+    def invoke(self, prompt, **kwargs):
+        if self.failure == "outage":
+            raise RuntimeError("503 model unavailable")
+        entities = [
+            {"name": "Alice Smith", "type": "Person", "description": "", "confidence": 0.99},
+            {"name": "Acme Corp", "type": "Organization", "description": "", "confidence": 0.99},
+        ]
+        step = "step2" if "relationships" in prompt else "step1"
+        works_at = {"source": "Alice Smith", "target": "Acme Corp", "type": "WORKS_AT"}
+        reply = json.dumps(
+            entities
+            if step == "step1"
+            else {"entities": entities, "relationships": [{**works_at, "description": "works"}]}
+        )
+        if self.failure == f"{step}_cut_off":
+            reply = reply[: len(reply) // 2]
+        return LLMResponse(content=reply)
+
+
+async def _document_chunk_texts(rag, document_id: str) -> list[str]:
+    result = await rag._graph_store.query_raw(
+        "MATCH (:Document {id: $id})-[]-(c:Chunk) RETURN c.text ORDER BY c.text",
+        {"id": document_id},
+    )
+    return [row[0] for row in result.result_set]
+
+
 @pytest.mark.asyncio
 @pytest.mark.integration
 class TestRemovedDocumentTextLeavesSharedRelationship:
@@ -1541,6 +1676,693 @@ class TestRemovedDocumentTextLeavesSharedRelationship:
             )
         ).result_set
         assert rows[0][0] == 0
+
+
+class TestIngestOfChangedDocument:
+    """``ingest()`` of changed content under an existing id replaces it (#370).
+
+    Before the fix the new chunks were written beside the old ones, so the
+    Document held both versions and the old version's entities stayed.
+    """
+
+    async def test_changed_text_replaces_old_chunks_and_entities(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        from graphrag_sdk.core.models import UpdateResult
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Old Auditor", "Person", "v1 only")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp reported revenue of 5 million dollars in 2024."
+        v2 = "Acme Corp reported revenue of 6 million dollars in 2024."
+
+        await rag.ingest(text=v1, document_id="report")
+        assert await _document_chunk_texts(rag, "report") == [v1]
+
+        result = await rag.ingest(text=v2, document_id="report")
+
+        assert await _document_chunk_texts(rag, "report") == [v2]
+        assert await _entity_count(rag, "Old Auditor") == 0
+        assert await _entity_count(rag, "Acme Corp") == 1
+        assert isinstance(result, UpdateResult)
+        assert result.replaced_existing and not result.no_op
+        assert result.chunks_deleted == 1
+        record = await rag._graph_store.get_document_record("report")
+        assert record.content_hash == content_hash(v2)
+
+        # Unchanged content is still the ingest no-op, not an update.
+        again = await rag.ingest(text=v2, document_id="report")
+        assert again.metadata.get("skipped_unchanged") is True
+        assert await _document_chunk_texts(rag, "report") == [v2]
+
+    async def test_changed_file_replaces_old_chunks(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.loaders.text_loader import TextLoader
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        path = tmp_path / "report.txt"
+        path.write_text("Acme Corp opened an office in Paris.")
+        await rag.ingest(str(path))
+
+        loads: list[str] = []
+        original_load = TextLoader.load
+
+        async def counting_load(self_loader, source, ctx):
+            loads.append(source)
+            return await original_load(self_loader, source, ctx)
+
+        monkeypatch.setattr(TextLoader, "load", counting_load)
+        path.write_text("Acme Corp opened an office in Berlin.")
+        result = await rag.ingest(str(path))
+
+        assert len(loads) == 1, "the edited file must be loaded once, not again by update()"
+
+        doc_id = result.document_info.uid
+        assert await _document_chunk_texts(rag, doc_id) == ["Acme Corp opened an office in Berlin."]
+        record = await rag._graph_store.get_document_record(doc_id)
+        assert os.path.normpath(record.path) == os.path.normpath(str(path))
+
+    async def test_changed_text_with_auto_plan_replaces_old_chunks(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        from graphrag_sdk.ingestion.ingestion_planner import HeuristicIngestionPlanner
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        planner = HeuristicIngestionPlanner()
+        await rag.ingest(
+            text="Acme Corp hired Alice.", document_id="memo", auto=True, planner=planner
+        )
+
+        result = await rag.ingest(
+            text="Acme Corp hired Bob.", document_id="memo", auto=True, planner=planner
+        )
+
+        assert await _document_chunk_texts(rag, "memo") == ["Acme Corp hired Bob."]
+        assert result.metadata["plan"]["plan"] is not None
+
+    async def test_batch_ingest_of_changed_file_replaces_old_chunks(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path
+    ):
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        path = tmp_path / "notes.txt"
+        path.write_text("Acme Corp sells widgets.")
+        await rag.ingest([str(path)])
+
+        path.write_text("Acme Corp sells gadgets.")
+        [result] = await rag.ingest([str(path)])
+
+        assert not isinstance(result, Exception), result
+        assert await _document_chunk_texts(rag, result.document_info.uid) == [
+            "Acme Corp sells gadgets."
+        ]
+
+    async def test_batch_runs_replacements_after_its_other_ingests(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch
+    ):
+        # The edited file drops Dave and the new one adds him. Run beside the
+        # new file's ingest, the replacement's orphan cleanup could delete Dave
+        # after that ingest wrote him but before it linked him to its chunk.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        edited = tmp_path / "edited.txt"
+        fresh = tmp_path / "fresh.txt"
+        edited.write_text("Acme Corp was audited by Dave.")
+        await rag.ingest([str(edited)])
+        edited.write_text("Acme Corp was audited.")
+        fresh.write_text("Dave audits companies.")
+
+        running = 0
+        seen_by_updates: list[int] = []
+        original_run = IngestionPipeline.run
+        original_update = rag._update
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            if "__pending__" in kwargs["document_info"].uid:
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            running += 1
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_update(*args, **kwargs):
+            seen_by_updates.append(running)
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_update", watched_update)
+
+        results = await rag.ingest([str(edited), str(fresh)])
+
+        assert not [r for r in results if isinstance(r, Exception)], results
+        assert seen_by_updates == [0], "the replacement must start after the other ingests"
+        assert await _document_chunk_texts(rag, results[0].document_info.uid) == [
+            "Acme Corp was audited."
+        ]
+        assert await _entity_count(rag, "Dave") == 1
+
+    @pytest.mark.parametrize("replace_with", ["ingest", "update"])
+    async def test_replacement_waits_for_a_separate_running_ingest(
+        self, real_falkordb_rag_factory, scripted_llm, replace_with, monkeypatch
+    ):
+        # As in the batch case, but the two writes are separate calls on the
+        # same GraphRAG: the replacement starts while the other ingest is
+        # mid-write, and must wait for it before its orphan cleanup.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp was audited by Dave.", document_id="edited")
+
+        running = 0
+        writing = asyncio.Event()
+        seen_by_updates: list[int] = []
+        original_run = IngestionPipeline.run
+        original_update = rag._update
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            if kwargs["document_info"].uid != "fresh":
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            running += 1
+            writing.set()
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_update(*args, **kwargs):
+            seen_by_updates.append(running)
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_update", watched_update)
+
+        async def replace():
+            await writing.wait()
+            await getattr(rag, replace_with)(text="Acme Corp was audited.", document_id="edited")
+
+        await asyncio.gather(
+            rag.ingest(text="Dave audits companies.", document_id="fresh"), replace()
+        )
+
+        assert seen_by_updates == [0], "the replacement must wait for the running ingest"
+        assert await _document_chunk_texts(rag, "edited") == ["Acme Corp was audited."]
+        assert await _entity_count(rag, "Dave") == 1
+
+    async def test_recovery_cleanup_waits_for_a_separate_running_ingest(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        # A replacement of "edited" crashed after its cutover, so the retry's
+        # Phase 0 deletes the orphans it left, Dave among them. That cleanup
+        # must not run while another ingest has written Dave but not linked him.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1"), ("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp was audited by Dave.", document_id="edited")
+        store = rag._graph_store
+        candidates = await store.get_document_entity_candidates("edited")
+        old_chunks = await store.get_document_chunk_ids("edited")
+        await store.delete_document_chunks("edited")
+        await store.set_pending_cleanup_state("edited", candidates, old_chunks)
+
+        running = 0
+        writing = asyncio.Event()
+        seen_by_cleanups: list[int] = []
+        original_run = IngestionPipeline.run
+        original_cleanup = rag._run_post_cutover_cleanup
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            if kwargs["document_info"].uid != "fresh":
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            running += 1
+            writing.set()
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_cleanup(document_id, ctx):
+            if document_id == "edited":
+                seen_by_cleanups.append(running)
+            return await original_cleanup(document_id, ctx)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_run_post_cutover_cleanup", watched_cleanup)
+
+        async def retry():
+            await writing.wait()
+            await rag.ingest(text="Acme Corp was audited.", document_id="edited")
+
+        await asyncio.gather(
+            rag.ingest(text="Dave audits companies.", document_id="fresh"), retry()
+        )
+
+        assert seen_by_cleanups and max(seen_by_cleanups) == 0, seen_by_cleanups
+        assert await _document_chunk_texts(rag, "edited") == ["Acme Corp was audited."]
+        assert await _entity_count(rag, "Dave") == 1
+
+    async def test_delete_waits_for_a_separate_running_ingest(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        # Deleting "old" orphans Dave, whom the running ingest of "fresh" has
+        # written but not yet linked: the delete's cleanup must wait for it.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Dave", "Person", "auditor")],
+            [("Dave", "Person", "auditor")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp was audited by Dave.", document_id="old")
+
+        running = 0
+        writing = asyncio.Event()
+        seen_by_cleanups: list[int] = []
+        original_run = IngestionPipeline.run
+        original_cleanup = rag._run_post_cutover_cleanup
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            nonlocal running
+            running += 1
+            writing.set()
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, source, ctx, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_cleanup(document_id, ctx):
+            if document_id == "old":
+                seen_by_cleanups.append(running)
+            return await original_cleanup(document_id, ctx)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_run_post_cutover_cleanup", watched_cleanup)
+
+        async def delete():
+            await writing.wait()
+            await rag.delete_document("old")
+
+        await asyncio.gather(
+            rag.ingest(text="Dave audits companies.", document_id="fresh"), delete()
+        )
+
+        assert seen_by_cleanups and max(seen_by_cleanups) == 0, seen_by_cleanups
+        assert await _entity_count(rag, "Dave") == 1
+
+    async def test_ingest_that_waited_for_an_update_redecides(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        # The ingest finds no document and waits while an update writes one.
+        # Run as a first write after that, it would append beside the update.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v1")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            if kwargs.get("text") == v2:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(text=v1, document_id="doc")
+
+        await asyncio.gather(
+            rag.update(text=v2, document_id="doc", if_missing="ingest"), late_ingest()
+        )
+
+        assert await _document_chunk_texts(rag, "doc") == [v1]
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.content_hash == content_hash(v1)
+
+    async def test_ingest_that_waited_for_a_failed_update_recovers_it_first(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        # The ingest finds nothing to recover, then waits while an update
+        # commits v2 and fails in its cutover. Skipped as unchanged beside the
+        # committed pending, its v1 would be replaced by v2 at the next
+        # recovery.
+        from graphrag_sdk.core.exceptions import DatabaseError
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v1")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        await rag.ingest(text=v1, document_id="doc")
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+        original_cutover = rag._graph_store.rollforward_cutover
+        failed: list[str] = []
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            if kwargs.get("text") == v2:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        async def failing_cutover(**kwargs):
+            if not failed:
+                failed.append(kwargs["pending_id"])
+                raise DatabaseError("connection lost")
+            return await original_cutover(**kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag._graph_store, "rollforward_cutover", failing_cutover)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(text=v1, document_id="doc")
+
+        outcomes = await asyncio.gather(
+            rag.update(text=v2, document_id="doc"), late_ingest(), return_exceptions=True
+        )
+
+        assert isinstance(outcomes[0], DatabaseError) and failed
+        assert not isinstance(outcomes[1], BaseException), outcomes[1]
+        assert await rag._graph_store.find_pending("doc") is None
+        assert await _document_chunk_texts(rag, "doc") == [v1]
+
+    async def test_auto_ingest_that_waited_for_an_update_keeps_its_plan(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.ingestion_planner import HeuristicIngestionPlanner
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v1")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            if kwargs.get("text") == v2:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(
+                text=v1, document_id="doc", auto=True, planner=HeuristicIngestionPlanner()
+            )
+
+        _, result = await asyncio.gather(
+            rag.update(text=v2, document_id="doc", if_missing="ingest"), late_ingest()
+        )
+
+        assert await _document_chunk_texts(rag, "doc") == [v1]
+        assert result.metadata["plan"]["plan"] is not None
+
+    @pytest.mark.parametrize("failure", ["outage", "step1_cut_off", "step2_cut_off"])
+    async def test_changed_text_whose_extraction_fails_keeps_the_stored_version(
+        self, real_falkordb_rag_factory, failure
+    ):
+        # Replacing deletes the old chunks and the facts only they supported,
+        # so a chunk the model did not answer for must not replace anything.
+        from graphrag_sdk.core.exceptions import ExtractionError
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
+
+        llm = _WorksAtLLM()
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        extractor = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        v1 = "Alice Smith works at Acme Corp."
+        v2 = "Alice Smith works at Acme Corp since 2020."
+
+        async def facts():
+            result = await rag._graph_store.query_raw(
+                "MATCH (a)-[r:RELATES]->(b) RETURN a.name, r.rel_type, b.name"
+            )
+            return result.result_set
+
+        await rag.ingest(text=v1, document_id="memo", extractor=extractor)
+        assert await facts() == [["Alice Smith", "WORKS_AT", "Acme Corp"]]
+
+        llm.failure = failure
+        with pytest.raises(ExtractionError):
+            await rag.ingest(text=v2, document_id="memo", extractor=extractor)
+
+        assert await _document_chunk_texts(rag, "memo") == [v1]
+        assert await facts() == [["Alice Smith", "WORKS_AT", "Acme Corp"]]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v1)
+
+        llm.failure = None
+        result = await rag.ingest(text=v2, document_id="memo", extractor=extractor)
+
+        assert result.replaced_existing is True
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        assert await facts() == [["Alice Smith", "WORKS_AT", "Acme Corp"]]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v2)
+
+    async def test_changed_text_deleted_while_waiting_is_written(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v2 = "Acme Corp moved to Berlin."
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        original_update = rag._update
+
+        async def deleted_first(*args, **kwargs):
+            await rag.delete_document("memo")
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(rag, "_update", deleted_first)
+
+        await rag.ingest(text=v2, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v2)
+
+    async def test_structural_replacement_deleted_while_waiting_keeps_its_elements(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+        from graphrag_sdk.ingestion.ingestion_planner import IngestionPlan
+
+        class Structural:
+            async def plan(self, text, *, source=None, ctx=None):
+                return IngestionPlan(chunker="structural")
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        original_update = rag._update
+        elements: list[object] = []
+        original_chunk = StructuralChunking.chunk_document
+
+        async def deleted_first(*args, **kwargs):
+            await rag.delete_document("memo")
+            return await original_update(*args, **kwargs)
+
+        async def spy(self_chunker, document, ctx):
+            elements.append(document.elements)
+            return await original_chunk(self_chunker, document, ctx)
+
+        monkeypatch.setattr(rag, "_update", deleted_first)
+        monkeypatch.setattr(StructuralChunking, "chunk_document", spy)
+
+        result = await rag.ingest(
+            text="# Move\n\nAcme Corp moved to Berlin.\n\n# Later\n\n- one\n- two\n- three\n",
+            document_id="memo",
+            planner=Structural(),
+        )
+
+        assert result.metadata["plan"]["plan"]["chunker"] == "structural"
+        assert elements and elements[0], "the structural chunker lost the parsed elements"
+
+    async def test_changed_file_rebound_while_waiting_is_not_rebound_back(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch, tmp_path
+    ):
+        # The ingest passes the path guard while the id is bound to a.txt,
+        # then waits while an update rebinds the id to b.txt.
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "a1")],
+            [("Acme Corp", "Organization", "b")],
+            [("Acme Corp", "Organization", "a2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        a, b = tmp_path / "a.txt", tmp_path / "b.txt"
+        a.write_text("Acme Corp sells widgets.")
+        b_text = "Acme Corp sells bolts."
+        b.write_text(b_text)
+        await rag.ingest(str(a), document_id="doc")
+        a.write_text("Acme Corp sells gadgets.")
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            loaded = kwargs.get("loaded_document")
+            if loaded is not None and loaded.text == b_text:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            await rag.ingest(str(a), document_id="doc")
+
+        _, late = await asyncio.gather(
+            rag.update(str(b), document_id="doc"), late_ingest(), return_exceptions=True
+        )
+
+        assert isinstance(late, ValueError) and "refusing to rebind" in str(late), late
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.path == str(b)
+        assert await _document_chunk_texts(rag, "doc") == [b_text]
+
+    async def test_concurrent_first_ingests_of_one_id_do_not_mix(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "one")],
+            [("Acme Corp", "Organization", "two")],
+            [("Acme Corp", "Organization", "three")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        original_run = IngestionPipeline.run
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+
+        await asyncio.gather(
+            rag.ingest(text=v1, document_id="doc"), rag.ingest(text=v2, document_id="doc")
+        )
+
+        chunks = await _document_chunk_texts(rag, "doc")
+        assert chunks in ([v1], [v2]), chunks
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.content_hash == content_hash(chunks[0])
+
+    async def test_document_without_a_hash_is_replaced_not_appended(
+        self, real_falkordb_rag_factory, scripted_llm
+    ):
+        # A replacement whose writes came up short is promoted without a hash,
+        # with chunks keyed on the update's pending id. Re-ingesting the same
+        # text must not write a second, canonically keyed chunk set beside it.
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v2 again")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v2 = "Acme Corp moved to Berlin."
+        await rag.ingest(text="Acme Corp moved to Paris.", document_id="memo")
+        await rag.ingest(text=v2, document_id="memo")
+        await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'memo'}) SET d.content_hash = NULL", {}
+        )
+
+        await rag.ingest(text=v2, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v2]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v2)
+
+    @pytest.mark.parametrize("empty", ["", "   \n"])
+    async def test_empty_replacement_is_refused_and_keeps_the_document(
+        self, real_falkordb_rag_factory, scripted_llm, empty
+    ):
+        llm = scripted_llm([("Acme Corp", "Organization", "v1")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp opened in Paris."
+        await rag.ingest(text=v1, document_id="memo")
+
+        with pytest.raises(ValueError, match="produced no chunks"):
+            await rag.ingest(text=empty, document_id="memo")
+
+        assert await _document_chunk_texts(rag, "memo") == [v1]
+        record = await rag._graph_store.get_document_record("memo")
+        assert record.content_hash == content_hash(v1)
+
+        # An explicit update() to empty text is a deliberate replacement.
+        result = await rag.update(text=empty, document_id="memo")
+        assert result.chunks_indexed == 0
+        assert await _document_chunk_texts(rag, "memo") == []
 
 
 @pytest.mark.asyncio
