@@ -195,6 +195,25 @@ class TestLLMExtractor:
         )
         assert entities == []
 
+    @pytest.mark.parametrize("tail", ["", "null"], ids=["prose", "malformed"])
+    async def test_long_run_of_empty_results_gets_the_short_verdict(self, tail):
+        """Each empty result splits off the rest of the reply; a long run of
+        them must not exhaust the stack and abort the whole document."""
+        from graphrag_sdk.core.exceptions import ExtractionError
+
+        verdicts = []
+        for repeats in (3, 1200):
+            extractor = LLMExtractor(MockLLM(responses=["[]\n" * repeats + tail]))
+            try:
+                verdicts.append(
+                    await extractor.extract_entities(
+                        text="Some text", entity_types=["Person"], source_chunk_id="chunk-0"
+                    )
+                )
+            except ExtractionError:
+                verdicts.append("failed")
+        assert verdicts == ([[], []] if not tail else ["failed", "failed"])
+
     def test_parse_response_still_returns_empty_on_invalid_json(self):
         """The static parser keeps its lenient contract for existing callers."""
         assert LLMExtractor._parse_response("this is not json", ["Person"], "chunk-0") == []

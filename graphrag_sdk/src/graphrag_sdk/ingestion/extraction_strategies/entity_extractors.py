@@ -381,30 +381,40 @@ def _is_prose(text: str) -> bool:
     result is not prose either: entities wrapped in text would be lost. A
     quote or a closed bracketed word inside a sentence is just text.
     """
-    if not text:
-        return True
-    if text.startswith('"'):
-        return False
-    if all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token):
-        return False
-    if any(line.lstrip()[:1] in ("]", "}") for line in text.splitlines()):
-        return False
     decoder = json.JSONDecoder()
-    pos = 0
-    while (match := _JSON_OPENER.search(text, pos)) is not None:
-        start = match.start()
-        try:
-            value, pos = decoder.raw_decode(text, start)
-        except json.JSONDecodeError:
-            if _starts_line(text, start) or _opens_json(text, start) or not _closes(text, start):
-                return False
-            pos = start + 1
+    # The text around an empty result must be prose in its own right:
+    # ``[]]``, ``[] null`` or ``[] "Alice`` are malformed JSON. Such pieces
+    # are checked from a work list, not by recursion, so a long run of empty
+    # results cannot exhaust the stack.
+    pieces = [text]
+    while pieces:
+        text = pieces.pop()
+        if not text:
             continue
-        if not any(value == empty for empty in _EMPTY_RESULTS):
+        if text.startswith('"'):
             return False
-        # The text around an empty result must be prose in its own right:
-        # ``[]]``, ``[] null`` or ``[] "Alice`` are malformed JSON.
-        return _is_prose(text[:start].strip()) and _is_prose(text[pos:].strip())
+        if all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token):
+            return False
+        if any(line.lstrip()[:1] in ("]", "}") for line in text.splitlines()):
+            return False
+        pos = 0
+        while (match := _JSON_OPENER.search(text, pos)) is not None:
+            start = match.start()
+            try:
+                value, pos = decoder.raw_decode(text, start)
+            except json.JSONDecodeError:
+                if (
+                    _starts_line(text, start)
+                    or _opens_json(text, start)
+                    or not _closes(text, start)
+                ):
+                    return False
+                pos = start + 1
+                continue
+            if not any(value == empty for empty in _EMPTY_RESULTS):
+                return False
+            pieces += [text[pos:].strip(), text[:start].strip()]
+            break
     return True
 
 
