@@ -215,8 +215,9 @@ def _relates_said(said: str) -> tuple[str, str]:
     ``_said_records`` map sent with the row; a row without one records
     nothing.
 
-    A write without a fact records the one its chunk's earlier entry said,
-    or none (``false``, which no fact is: ``''`` is a write that emptied it):
+    A write without a fact records, for each of its chunk's earlier entries
+    (a dedup merge can leave a chunk several), the fact that entry said, or
+    none (``false``, which no fact is: ``''`` is a write that emptied it):
     the fact the edge kept may be another document's, which a
     description-only write does not support. Likewise a write without a
     description.
@@ -246,25 +247,31 @@ def _relates_said(said: str) -> tuple[str, str]:
         for k, part in zip(RELATES_SAID_KEYS, "cfdn", strict=True)
     )
     kept = f"[i IN range(0, size(old_{c}) - 1) WHERE NOT old_{c}[i] IN new_{c}]"
-    each = f"i IN range(0, size(new_{c}) - 1)"
+    # Each new entry ``i`` as ``[i, j]`` for each earlier entry ``j`` of its
+    # chunk when it lacks a fact or a description, so every one of them keeps
+    # what it said there; else, or with none, as ``[i, -1]``.
+    pairs = (
+        f"reduce(acc = [], m IN [i IN range(0, size(new_{c}) - 1) | [[i, -1]] + "
+        f"[j IN range(0, size(old_{c}) - 1) WHERE (new_{f}[i] IS NULL OR new_{d}[i] IS NULL) "
+        f"AND old_{c}[j] = new_{c}[i] | [i, j]]] | "
+        "acc + [p IN m WHERE size(m) = 1 OR p[1] >= 0])"
+    )
 
     def earlier(k: str) -> str:
-        return (
-            f"head([j IN range(0, size(old_{c}) - 1) WHERE old_{c}[j] = new_{c}[i] | old_{k}[j]])"
-        )
+        return f"CASE WHEN p[1] >= 0 THEN old_{k}[p[1]] END"
 
     new = {
-        c: f"new_{c}",
-        f: f"[{each} | coalesce(new_{f}[i], {earlier(f)}, false)]",
-        d: f"[{each} | coalesce(new_{d}[i], {earlier(d)}, false)]",
+        c: f"new_{c}[p[0]]",
+        f: f"coalesce(new_{f}[p[0]], {earlier(f)}, false)",
+        d: f"coalesce(new_{d}[p[0]], {earlier(d)}, false)",
         n: (
-            f"[{each} | CASE WHEN new_{d}[i] IS NOT NULL THEN new_{n}[i] "
-            f"ELSE coalesce({earlier(n)}, 0) END]"
+            f"CASE WHEN new_{d}[p[0]] IS NOT NULL THEN new_{n}[p[0]] "
+            f"ELSE coalesce({earlier(n)}, 0) END"
         ),
     }
     write = "".join(
         f", r.{k} = CASE WHEN size(new_{c}) > 0 "
-        f"THEN [i IN {kept} | old_{k}[i]] + {new[k]} ELSE r.{k} END"
+        f"THEN [i IN {kept} | old_{k}[i]] + [p IN {pairs} | {new[k]}] ELSE r.{k} END"
         for k in RELATES_SAID_KEYS
     )
     return read, write
@@ -278,7 +285,8 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
     vouched for that text.
 
     A later write from the same chunk replaces an earlier one, keeping its
-    fact and description when it has none of its own; so does each of a
+    fact and description when it has none of its own (each of the chunk's
+    earlier entries' when it has several); so does each of a
     chunk's ``SAID_ENTRY_KEY`` entries (several writes folded into one) after
     the one before it, which goes when it said nothing the later one does
     not. A write without a fact records null under ``f``, for
@@ -317,12 +325,16 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
             continue
         for cid in props.get("source_chunk_ids") or []:
             earlier = by_chunk.pop(cid, None)
-            f, d, n = fact, description, count
-            if f is None and earlier:
-                f = earlier[-1][0]
-            if d is None and earlier:
-                d, n = earlier[-1][1], earlier[-1][2]
-            by_chunk[cid] = [(f, d, n)]
+            said = []
+            for ef, ed, en in earlier or [(None, None, 0)]:
+                entry = (
+                    ef if fact is None else fact,
+                    ed if description is None else description,
+                    en if description is None else count,
+                )
+                if entry not in said:
+                    said.append(entry)
+            by_chunk[cid] = said
     records = [(cid, *entry) for cid, said in by_chunk.items() for entry in said]
     return {
         "c": [r[0] for r in records],

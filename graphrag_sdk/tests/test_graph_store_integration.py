@@ -427,6 +427,35 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
 
         assert row.said == [["f1", "d1", 0], ["f2", "d2", 0]]
 
+    @pytest.mark.parametrize("same_call", [False, True])
+    async def test_a_partial_write_keeps_each_of_its_chunks_entries(self, people, same_call):
+        # A dedup merge left c1 two descriptions; a fact-only write from c1
+        # keeps both, so deleting c1 takes both off the edge.
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        joined = _works_at("c1", "engineer", "d1 | d2")
+        joined.properties["description_piece_count"] = 2
+        rewrite = _works_at("c1", "manager", "unused")
+        del rewrite.properties["description"]
+        if same_call:
+            joined.properties["said_entry"] = [
+                ["c1", "engineer", "d1", 0],
+                ["c1", "engineer", "d2", 0],
+            ]
+            await people.upsert_relationships([joined, rewrite])
+        else:
+            await people.upsert_relationships([joined])
+            await people._conn.query(
+                "MATCH ()-[r:RELATES]->() SET r.said_chunk_ids = ['c2', 'c1', 'c1'], "
+                "r.said_facts = ['CEO', 'engineer', 'engineer'], "
+                "r.said_descriptions = ['d-CEO', 'd1', 'd2'], "
+                "r.said_description_piece_counts = [0, 0, 0]"
+            )
+            await people.upsert_relationships([rewrite])
+
+        await people.delete_stale_relationships(["alice"], ["c1"])
+
+        assert await self._edge(people) == [["CEO", "d-CEO", ["c2"], True]]
+
     async def test_an_empty_description_the_removed_writer_said_goes(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         await people.upsert_relationships([_works_at("c2", "CEO", "")])
