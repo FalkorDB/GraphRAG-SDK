@@ -795,22 +795,23 @@ class GraphExtraction(ExtractionStrategy):
                     failed_chunk_uids.add(chunk.uid)
                     chunk_entities.append([])
                 else:
-                    parsed, ner_malformed = LLMExtractor._parse_ner(
-                        item.response.content,
-                        entity_types,
-                        chunk.uid,
-                        self.entity_extractor._threshold,
-                    )
-                    if ner_malformed:
-                        # A broken ``entities`` field is not "no entities": report
-                        # the chunk so a caller does not certify the document.
+                    try:
+                        data = LLMExtractor._load_response_json(item.response.content)
+                    except ValueError as exc:
+                        # Malformed or cut off: as lost as a failed call, not
+                        # a chunk with no entities.
                         ctx.log(
-                            f"Step 1 NER returned a malformed entities field for "
-                            f"chunk {chunk.index}",
+                            f"Step 1 NER failed for chunk {chunk.index}: unusable reply, {exc}",
                             logging.WARNING,
                         )
                         failed_chunk_uids.add(chunk.uid)
-                    chunk_entities.append(parsed)
+                        chunk_entities.append([])
+                        continue
+                    chunk_entities.append(
+                        LLMExtractor._parse_entities_data(
+                            data, entity_types, chunk.uid, self.entity_extractor._threshold
+                        )
+                    )
         else:
             # Local extractors (GLiNER, custom): use asyncio.gather
             sem = asyncio.Semaphore(self._max_concurrency or 12)
