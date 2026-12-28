@@ -142,7 +142,7 @@ jobs:
         # A failure here runs the whole suite (`run-all` below), never fewer tests.
         continue-on-error: true
         with:
-          auryn-version: 1.3.0
+          auryn-version: 1.13.0
           comment: "false"   # on by default since v1.6.0; this job can't write to pull requests
           telemetry: dashboard     # opt-in (beta): the selection's numbers, never source or names
           telemetry-public: "true" # listed on https://tia-telemetry.falkordb.com
@@ -211,7 +211,7 @@ jobs:
       # tests it affects; the nightly run re-records every test.
       - uses: FalkorDB/auryn-test-impact@73802441b60f94bba402fc6da5930df55cd0af6a # v1.14.1
         with:
-          auryn-version: 1.3.0
+          auryn-version: 1.13.0
 
   integration:
     # Named by engine only: a name with the version in it changes with every
