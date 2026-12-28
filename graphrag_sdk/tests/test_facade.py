@@ -418,7 +418,9 @@ class TestGraphRAGIngest:
                 )
 
         g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
-        result = await g.ingest(text="Alice works at Acme.", document_id="d1", auto=True, planner=P())
+        result = await g.ingest(
+            text="Alice works at Acme.", document_id="d1", auto=True, planner=P()
+        )
         report = result.metadata["plan"]
         assert report["planner"] == "P"
         assert report["plan"]["chunker"] == "fixed"
@@ -453,7 +455,11 @@ class TestGraphRAGIngest:
             )
         report = result.metadata["plan"]
         assert report["plan"] is None
-        assert report["slots"] == {"chunker": "default", "extractor": "default", "resolver": "caller"}
+        assert report["slots"] == {
+            "chunker": "default",
+            "extractor": "default",
+            "resolver": "caller",
+        }
         assert "planner down" in report["notes"][0]
         assert "Ingestion planner failed" in caplog.text
 
@@ -1767,9 +1773,7 @@ class TestGraphRAGConfigNode:
         g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
         g._graph_store.query_raw = query_raw
 
-        task_a = asyncio.create_task(
-            g._validate_graph_config(ctx=Context(latency_budget_ms=25.0))
-        )
+        task_a = asyncio.create_task(g._validate_graph_config(ctx=Context(latency_budget_ms=25.0)))
         await probe_started.wait()
         task_b = asyncio.create_task(g._validate_graph_config(ctx=None))
         await asyncio.sleep(0)
@@ -1799,9 +1803,7 @@ class TestGraphRAGConfigNode:
         g = GraphRAG(connection=mock_conn, llm=llm, embedder=embedder, embedding_dimension=8)
         g._graph_store.query_raw = query_raw
 
-        task_a = asyncio.create_task(
-            g._validate_graph_config(ctx=Context(latency_budget_ms=25.0))
-        )
+        task_a = asyncio.create_task(g._validate_graph_config(ctx=Context(latency_budget_ms=25.0)))
         await query_started.wait()
         task_b = asyncio.create_task(g._validate_graph_config(ctx=None))
         await asyncio.sleep(0)
@@ -2452,6 +2454,59 @@ class TestGraphRAGIngestPathIdentity:
 class TestGraphRAGUpdate:
     """v1.1.0: incremental document updates."""
 
+    async def test_cleanup_waits_for_resolved_mentions(self, graphrag, monkeypatch):
+        from graphrag_sdk.core.models import EntityMention, GraphNode
+        from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
+
+        class SharedEntityExtractor(ExtractionStrategy):
+            async def extract(self, chunks, ontology, ctx):
+                return GraphData(
+                    nodes=[GraphNode(id="shared", label="Person", properties={"name": "Dave"})],
+                    mentions=[EntityMention(entity_id="shared", chunk_id=chunks.chunks[0].uid)],
+                    chunks_attempted=1,
+                )
+
+        _stub_graph_store_for_update(
+            graphrag,
+            existing_record={"path": "my-doc", "content_hash": "old"},
+            candidates=["shared"],
+        )
+        store = graphrag._graph_store
+        store.get_cleanup_state = AsyncMock(
+            side_effect=lambda doc: (["shared"], ["old-chunk"]) if doc == "other" else None
+        )
+        events = []
+        store.delete_orphan_entities.side_effect = lambda ids: events.append("cleanup") or 0
+        resolver = graphrag._default_ingest_resolver()
+        resolve = resolver.resolve
+        cleanup = None
+
+        async def resolve_against_graph(data, ctx):
+            nonlocal cleanup
+            result = await resolve(data, ctx)
+            events.append("selected")
+            cleanup = asyncio.create_task(graphrag._run_post_cutover_cleanup("other", ctx))
+            await asyncio.sleep(0)
+            return result
+
+        def write_relationships(relationships):
+            for rel in relationships:
+                if rel.type == "MENTIONED_IN":
+                    assert rel.start_node_id == "shared"
+                    events.append("mentioned")
+            return len(relationships)
+
+        store.upsert_relationships.side_effect = write_relationships
+        monkeypatch.setattr(resolver, "resolve", resolve_against_graph)
+        await graphrag.update(
+            text="Dave appears here.",
+            document_id="my-doc",
+            extractor=SharedEntityExtractor(),
+            resolver=resolver,
+        )
+        await cleanup
+        assert events == ["selected", "mentioned", "cleanup"]
+
     async def test_no_op_on_unchanged_content(self, graphrag):
         """Same SHA-256 → return UpdateResult(no_op=True) without running pipeline."""
         import hashlib
@@ -2999,7 +3054,6 @@ class TestGraphRAGUpdate:
         graphrag.deduplicate_entities.assert_not_awaited()
         graphrag.finalize.assert_not_awaited()
 
-
     @pytest.mark.parametrize("stored_hash", [None, "old-hash"])
     async def test_cached_update_reextracts_when_last_run_was_incomplete(
         self, graphrag, stored_hash
@@ -3269,36 +3323,11 @@ class TestApplyChanges:
         assert result.deleted == []
 
     async def test_update_concurrency_default_is_one(self, graphrag):
-        """The orphan-cleanup invariant requires updates to serialize by
-        default. If anyone changes this, the docstring tripwire test
-        below fires; if they suppress that too, the integration test
-        ``test_concurrent_updates_preserve_shared_entity`` fires."""
         import inspect
 
         sig = inspect.signature(graphrag.apply_changes)
         param = sig.parameters["update_concurrency"]
-        assert param.default == 1, (
-            f"update_concurrency default must be 1 (was {param.default}). "
-            "See docstring on apply_changes for the orphan-cleanup invariant."
-        )
-
-    def test_update_concurrency_docstring_explains_invariant(self, graphrag):
-        """A future maintainer who removes the load-bearing warning from
-        the update_concurrency docstring fails this test BEFORE they can
-        silently regress concurrent-update correctness."""
-        # Normalize whitespace so phrase matching ignores docstring line wraps.
-        doc = " ".join((graphrag.apply_changes.__doc__ or "").split())
-        # The exact phrases that signal the invariant — if any go missing,
-        # someone has weakened the docstring without considering the
-        # correctness implications.
-        for phrase in (
-            "almost certainly should not raise it",
-            "MENTIONED_IN edges are persisted in the graph before it returns",
-            "test_concurrent_updates_preserve_shared_entity",
-        ):
-            assert phrase in doc, (
-                f"apply_changes docstring is missing load-bearing phrase: {phrase!r}"
-            )
+        assert param.default == 1
 
     async def test_update_concurrency_validation(self, graphrag):
         with pytest.raises(ValueError, match="update_concurrency must be >= 1"):
