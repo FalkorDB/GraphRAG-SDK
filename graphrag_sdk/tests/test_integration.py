@@ -1795,6 +1795,58 @@ class TestIngestOfChangedDocument:
         record = await rag._graph_store.get_document_record("doc")
         assert record.content_hash == content_hash(v1)
 
+    async def test_ingest_that_waited_for_a_failed_update_recovers_it_first(
+        self, real_falkordb_rag_factory, scripted_llm, monkeypatch
+    ):
+        # The ingest finds nothing to recover, then waits while an update
+        # commits v2 and fails in its cutover. Skipped as unchanged beside the
+        # committed pending, its v1 would be replaced by v2 at the next
+        # recovery.
+        from graphrag_sdk.core.exceptions import DatabaseError
+        from graphrag_sdk.ingestion.pipeline import IngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Acme Corp", "Organization", "v2")],
+            [("Acme Corp", "Organization", "v1")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None)
+        v1 = "Acme Corp sells widgets."
+        v2 = "Acme Corp sells gadgets."
+        await rag.ingest(text=v1, document_id="doc")
+        writing = asyncio.Event()
+        original_run = IngestionPipeline.run
+        original_cutover = rag._graph_store.rollforward_cutover
+        failed: list[str] = []
+
+        async def slow_run(self_pipeline, source, ctx, **kwargs):
+            if kwargs.get("text") == v2:
+                writing.set()
+                await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, source, ctx, **kwargs)
+
+        async def failing_cutover(**kwargs):
+            if not failed:
+                failed.append(kwargs["pending_id"])
+                raise DatabaseError("connection lost")
+            return await original_cutover(**kwargs)
+
+        monkeypatch.setattr(IngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag._graph_store, "rollforward_cutover", failing_cutover)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(text=v1, document_id="doc")
+
+        outcomes = await asyncio.gather(
+            rag.update(text=v2, document_id="doc"), late_ingest(), return_exceptions=True
+        )
+
+        assert isinstance(outcomes[0], DatabaseError) and failed
+        assert not isinstance(outcomes[1], BaseException), outcomes[1]
+        assert await rag._graph_store.find_pending("doc") is None
+        assert await _document_chunk_texts(rag, "doc") == [v1]
+
     async def test_auto_ingest_that_waited_for_an_update_keeps_its_plan(
         self, real_falkordb_rag_factory, scripted_llm, monkeypatch
     ):

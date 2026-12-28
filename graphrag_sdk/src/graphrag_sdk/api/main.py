@@ -3965,9 +3965,11 @@ class GraphRAG:
         # caller's text, so identity and content hash are unchanged.
         async with self._write_lock().shared():
             # An update may have written this id while the ingest waited for the
-            # lock; the new-or-unchanged decision above is then stale.
+            # lock, or failed and left work for Phase 0; the new-or-unchanged
+            # decision above is then stale.
             now = await self._graph_store.get_document_record(resolved_id)
             stale = _record_identity(now) != _record_identity(existing)
+            stale = stale or await self._has_recovery_state(resolved_id)
             if not stale:
                 if preloaded_document is not None:
                     result = await pipeline.run(
@@ -4685,17 +4687,23 @@ class GraphRAG:
 
         Recovery can delete orphaned entities, so like an update it waits for
         the running ingests. The lock is only taken when there is something to
-        recover; Phase 0 checks again once it holds it.
+        recover; Phase 0 checks again once it holds it. The check is not atomic
+        with the ingest's own write, so the ingest checks again under its shared
+        lock (:meth:`_has_recovery_state`) and starts over if state appeared.
         """
-        store = self._graph_store
-        if (
-            not await store.has_pending_delete(resolved_id)
-            and await store.find_pending(resolved_id) is None
-            and await store.get_cleanup_state(resolved_id) is None
-        ):
+        if not await self._has_recovery_state(resolved_id):
             return
         async with self._write_lock().exclusive():
             await self._phase0_recover_prior_operations(resolved_id, ctx)
+
+    async def _has_recovery_state(self, resolved_id: str) -> bool:
+        """Whether a failed update/delete left work for Phase 0 on this id."""
+        store = self._graph_store
+        return (
+            await store.has_pending_delete(resolved_id)
+            or await store.find_pending(resolved_id) is not None
+            or await store.get_cleanup_state(resolved_id) is not None
+        )
 
     async def update(
         self,
