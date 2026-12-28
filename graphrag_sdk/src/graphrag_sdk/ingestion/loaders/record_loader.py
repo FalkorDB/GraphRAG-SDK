@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import io
 import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
@@ -64,6 +65,34 @@ def cell_text(record: dict[str, Any], column: str | None) -> str:
         return ""
     value = record.get(column)
     return "" if value is None else str(value).strip()
+
+
+_DELIMITERS = ",;\t|"
+
+
+def _header_width(sample: str, delimiter: str) -> int:
+    """How many fields the first record of ``sample`` has, read quote-aware."""
+    try:
+        reader = csv.reader(io.StringIO(sample, newline=""), delimiter=delimiter)
+        return len(next(reader, []))
+    except csv.Error:
+        return 0
+
+
+def _fallback_delimiter(sample: str) -> str:
+    """Pick tab or comma when ``csv.Sniffer`` gives up.
+
+    The sniffer wants every sampled row to agree, so one short row defeats it.
+    Tab is chosen only when the header, read quote-aware, splits into several
+    fields on tab and not on comma. Every other file gets comma, as before: a
+    header that splits on comma is read as CSV, and ``;`` and ``|`` turn up
+    inside ordinary header text ("size (S|M|L)", "notes;2024"), so a header
+    that splits on them is not evidence enough. Only the header is looked at,
+    so where the sample happens to end cannot change the choice.
+    """
+    if _header_width(sample, "\t") > 1 and _header_width(sample, ",") == 1:
+        return "\t"
+    return ","
 
 
 class RecordLoaderStrategy(ABC):
@@ -137,9 +166,9 @@ class CsvRecordLoader(RecordLoaderStrategy):
         if not sample:
             return ","
         try:
-            return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+            return csv.Sniffer().sniff(sample, delimiters=_DELIMITERS).delimiter
         except csv.Error:
-            return ","
+            return _fallback_delimiter(sample)
 
     def _scan(self, source: str) -> tuple[str, list[str], int]:
         """Check the file and count its records; blocking, so run in a thread."""
@@ -250,11 +279,12 @@ def _next_row(reader: Any, source: str) -> list[str] | None:
     except csv.Error as exc:
         message = f"{source} could not be parsed in the record starting on line {start}: {exc}"
         if "field limit" in str(exc):
-            # A well-formed cell longer than csv.field_size_limit(); quoting
-            # advice would send the user looking for a problem that is not there.
+            # In a large file an unclosed quote hits the limit before the end
+            # of the file, so this is not only a long well-formed cell.
             raise ValueError(
-                f"{message}. Raise the limit with csv.field_size_limit() if the "
-                "cell is meant to be that long"
+                f"{message}. Check the record for an unclosed quote that runs on "
+                "into later rows; if the cell is meant to be that long, raise "
+                "the limit with csv.field_size_limit()"
             ) from exc
         raise ValueError(
             f"{message}. A quoted cell must end with a closing quote followed by "

@@ -4,7 +4,7 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-green.svg)](https://github.com/FalkorDB/GraphRAG-SDK/blob/main/LICENSE)
-[![Version: 1.8.1](https://img.shields.io/badge/version-1.8.1-blue.svg)](https://github.com/FalkorDB/GraphRAG-SDK/blob/main/graphrag_sdk/pyproject.toml)
+[![Version: 1.9.0](https://img.shields.io/badge/version-1.9.0-blue.svg)](https://github.com/FalkorDB/GraphRAG-SDK/blob/main/graphrag_sdk/pyproject.toml)
 [![Tests: 3000+](https://img.shields.io/badge/tests-3000%2B-brightgreen.svg)](https://github.com/FalkorDB/GraphRAG-SDK/tree/main/graphrag_sdk/tests/)
 
 GraphRAG SDK builds knowledge graphs from documents and answers questions over them using retrieval-augmented generation. Every algorithmic concern (chunking, extraction, resolution, retrieval, reranking) is a swappable strategy behind an abstract interface. The default pipeline scores **~85% accuracy** on a 100-question benchmark using GPT-4.1.
@@ -35,18 +35,21 @@ asyncio.run(main())
 
 ## Installation
 
-```bash
-pip install graphrag-sdk[litellm]       # OpenAI, Azure, Anthropic, 100+ models
-pip install graphrag-sdk[openrouter]    # OpenRouter models
-pip install graphrag-sdk[pdf]           # PDF ingestion
-pip install graphrag-sdk[all]           # Common providers, PDF and the MCP server
-```
-
 ### Prerequisites
 
 - **Python** >= 3.10
+- **C++11 or newer compiler** to build `hnswlib` when pip cannot find a wheel. Install it in the Python build environment (for example, `g++` on Debian).
 - **FalkorDB server 4.20 or later**: `docker run -p 6379:6379 falkordb/falkordb:v4.22.2` (an older server is refused with `FalkorDBVersionError`)
 - An **LLM API key** (OpenAI, Azure OpenAI, OpenRouter, etc.)
+
+### Choose your extras
+
+```bash
+pip install "graphrag-sdk[litellm]"       # OpenAI, Azure, Anthropic, 100+ models
+pip install "graphrag-sdk[openrouter]"    # OpenRouter models
+pip install "graphrag-sdk[pdf]"           # PDF ingestion
+pip install "graphrag-sdk[all]"           # Common providers, PDF and the MCP server
+```
 
 ## Usage
 
