@@ -25,6 +25,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 ENTITY_WRITE = "SET n:__Entity__"
 FACT_WRITE = "MERGE (a)-[r:`RELATES`"
 REFERENCE_WRITE = "n.is_stub = coalesce(n.is_stub, true)"
+CHUNK_DELETE = "DETACH DELETE c RETURN count(c)"
 SAME = "An auditor."
 
 
@@ -282,25 +283,27 @@ async def test_no_entity_is_ever_there_without_a_mention_and_facts_come_last(
         writing, looking = _dave_backfill(real_falkordb_rag_factory)
     else:
         writing, looking = _two_clients(real_falkordb_rag_factory)
-    if call in ("update", "backfill"):
+    if call == "backfill":
         await writing.ingest(text="Before.", document_id="doc", extractor=_Nothing())
+    elif call == "update":
+        await _ingest(writing, "doc", "Globex")
 
     query = writing._conn.query
     writes: list[str] = []
     unlinked: list[tuple[str, list]] = []
+    cleaning_up = False
 
     async def watched(cypher, *args, **kwargs):
+        nonlocal cleaning_up
         result = await query(cypher, *args, **kwargs)
-        # An update's own cleanup, after its facts, deletes chunks first.
-        if "fact" not in writes:
-            for kind, marker in (
-                ("entity", ENTITY_WRITE),
-                ("entity", REFERENCE_WRITE),
-                ("fact", FACT_WRITE),
-            ):
-                if marker in cypher:
-                    writes.append(kind)
-                    break
+        if ENTITY_WRITE in cypher:
+            writes.append("entity")
+        elif FACT_WRITE in cypher:
+            writes.append("fact")
+        # An update's own cleanup deletes the old chunks before the entities
+        # only they mention. Only this check stops there, not the record above.
+        cleaning_up = cleaning_up or (call == "update" and CHUNK_DELETE in cypher)
+        if not cleaning_up:
             alone = "MATCH (e:__Entity__) WHERE NOT (e)-[:MENTIONED_IN]->(:Chunk) RETURN e.id"
             unlinked.extend((cypher, row) for row in await _rows(looking, alone))
         return result
@@ -319,7 +322,10 @@ async def test_no_entity_is_ever_there_without_a_mention_and_facts_come_last(
 
     assert unlinked == []
     assert "entity" in writes
-    assert writes.index("fact") == len(writes) - 1 if call != "backfill" else "fact" not in writes
+    if call == "backfill":
+        assert "fact" not in writes
+    else:
+        assert "entity" not in writes[writes.index("fact") :]
 
 
 class _Only(ExtractionStrategy):
