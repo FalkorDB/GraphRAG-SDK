@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import inspect
 import logging
+from contextlib import nullcontext
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -180,8 +181,8 @@ class IngestionPipeline(LexicalGraphWriter):
     5. **Prune** — filter against ontology (built-in, not a strategy)
     6. **Resolve** — deduplicate entities via ``ResolutionStrategy``
     7. **Write** — upsert to graph store (batched)
-    8. **Mentions** — write MENTIONED_IN edges (parallel with step 9)
-    9. **Index Chunks** — embed and index chunks in vector store (parallel with step 8)
+    8. **Mentions** — write MENTIONED_IN edges
+    9. **Index Chunks** — embed and index chunks in vector store
 
     The pipeline is intentionally *not* a generic DAG — the fixed sequence
     is debuggable, loggable, and understandable.
@@ -221,6 +222,7 @@ class IngestionPipeline(LexicalGraphWriter):
         *,
         schema: Ontology | None = None,  # DEPRECATED: use ``ontology=`` instead
         require_complete_extraction: bool = False,
+        entity_lock: asyncio.Lock | None = None,
     ) -> None:
         # Back-compat: legacy ``schema=`` kwarg forwards to ``ontology=``.
         if schema is not None:
@@ -244,6 +246,7 @@ class IngestionPipeline(LexicalGraphWriter):
         self.chunker = chunker
         self.extractor = extractor
         self.resolver = resolver
+        self._entity_lock = entity_lock
         self.graph_store = graph_store
         self.vector_store = vector_store
         self.ontology = ontology or Ontology()
@@ -437,77 +440,45 @@ class IngestionPipeline(LexicalGraphWriter):
                 update={"mentions": [m for m in graph_data.mentions if m.entity_id in kept]}
             )
 
-            # Step 6: Resolve duplicate entities
-            ctx.log("Step 6/9: Resolving duplicates")
-            resolved = await self.resolver.resolve(graph_data, ctx)
+            async with self._entity_lock or nullcontext():
+                # Step 6: Resolve duplicate entities
+                ctx.log("Step 6/9: Resolving duplicates")
+                resolved = await self.resolver.resolve(graph_data, ctx)
 
-            # Step 6b: Rewrite mentions through the resolver's remap.
-            # Without this, MENTIONED_IN edges that reference an entity
-            # which was merged away during resolution would silently fail
-            # to write — graph_store.upsert_relationships does MATCH (a)
-            # MATCH (b) MERGE, and the MATCH on the merged-away id finds
-            # nothing. That would silently break update()/delete_document()
-            # orphan-cleanup correctness for any resolver that merges
-            # entities (ExactMatch when same-id duplicates exist;
-            # LLMVerifiedResolution always). The
-            # ``if resolved.remap`` guard makes this a no-op when the
-            # resolver returned an empty remap.
-            if resolved.remap and graph_data.mentions:
-                graph_data = self._remap_mentions(graph_data, resolved.remap)
+                # Step 6b: Rewrite mentions through the resolver's remap.
+                # Without this, MENTIONED_IN edges that reference an entity
+                # which was merged away during resolution would silently fail
+                # to write — graph_store.upsert_relationships does MATCH (a)
+                # MATCH (b) MERGE, and the MATCH on the merged-away id finds
+                # nothing. That would silently break update()/delete_document()
+                # orphan-cleanup correctness for any resolver that merges
+                # entities (ExactMatch when same-id duplicates exist;
+                # LLMVerifiedResolution always). The
+                # ``if resolved.remap`` guard makes this a no-op when the
+                # resolver returned an empty remap.
+                if resolved.remap and graph_data.mentions:
+                    graph_data = self._remap_mentions(graph_data, resolved.remap)
 
-            # Step 7: Write to graph (batched)
-            ctx.log("Step 7/9: Writing to graph store")
-            # ``upsert_nodes`` is deliberately not gated on its count: it
-            # raises ``DatabaseError`` on a real write failure, and the only
-            # nodes it drops silently are those whose id sanitises to empty.
-            # A re-run would drop those identically, so counting them would
-            # withhold ``content_hash`` for this document forever rather than
-            # flag something the next ingest can repair.
-            await self.graph_store.upsert_nodes(resolved.nodes)
-            rels_written = await self.graph_store.upsert_relationships(resolved.relationships)
-            if _reported_short(rels_written, len(resolved.relationships)):
-                incomplete_writes.append(
-                    f"relationships {rels_written}/{len(resolved.relationships)}"
-                )
+                # Step 7: Write to graph (batched)
+                ctx.log("Step 7/9: Writing to graph store")
+                # ``upsert_nodes`` is deliberately not gated on its count: it
+                # raises ``DatabaseError`` on a real write failure, and the only
+                # nodes it drops silently are those whose id sanitises to empty.
+                # A re-run would drop those identically, so counting them would
+                # withhold ``content_hash`` for this document forever rather than
+                # flag something the next ingest can repair.
+                await self.graph_store.upsert_nodes(resolved.nodes)
+                rels_written = await self.graph_store.upsert_relationships(resolved.relationships)
+                if _reported_short(rels_written, len(resolved.relationships)):
+                    incomplete_writes.append(
+                        f"relationships {rels_written}/{len(resolved.relationships)}"
+                    )
 
-            # ╔══════════════════════════════════════════════════════════╗
-            # ║  LOAD-BEARING — DO NOT MAKE STEP 8 ASYNCHRONOUS WITH     ║
-            # ║  RESPECT TO run() RETURNING. READ BEFORE EDITING.        ║
-            # ╚══════════════════════════════════════════════════════════╝
-            #
-            # Steps 8-9 run in parallel with each other (they are
-            # independent), but the gather() MUST complete before run()
-            # returns. v1.1.0's update()/delete_document() orphan-cleanup
-            # is race-free under concurrent updates only because the new
-            # MENTIONED_IN edges produced in step 8 are persisted to the
-            # graph before pipeline.run() returns — and therefore before
-            # the caller's cutover begins. Concurrent updates A and B
-            # sharing an entity ``e1`` will then always observe ``e1`` to
-            # have at least one incident MENTIONED_IN edge from B's old
-            # chunks (pre-cutover) or B's new chunks (post-pipeline.run()),
-            # so A's orphan-cleanup never wrongly deletes it.
-            #
-            # If you defer step 8 to a background task, batch it across
-            # pipelines, or skip it under a flag, you must also serialize
-            # updates inside apply_changes — the current default
-            # update_concurrency=1 is what keeps concurrent updates
-            # correct otherwise.
-            #
-            # Tripwire: tests/test_integration.py::
-            #     TestIncrementalUpdateInvariants::
-            #     test_concurrent_updates_preserve_shared_entity
-            async def _step_mentions() -> tuple[int, str | None]:
                 ctx.log("Step 8/9: Writing mentions (uncapped)")
-                return await self._write_mentions(graph_data, ctx)
+                mentions_written, mentions_shortfall = await self._write_mentions(graph_data, ctx)
 
-            async def _step_index_chunks() -> Any:
-                ctx.log("Step 9/9: Embedding & indexing chunks")
-                return await self.vector_store.index_chunks(chunks)
-
-            (mentions_written, mentions_shortfall), indexed = await asyncio.gather(
-                _step_mentions(),
-                _step_index_chunks(),
-            )
+            ctx.log("Step 9/9: Embedding & indexing chunks")
+            indexed = await self.vector_store.index_chunks(chunks)
             if mentions_shortfall:
                 incomplete_writes.append(mentions_shortfall)
             if _reported_short(indexed, len(chunks.chunks)):

@@ -458,6 +458,8 @@ class GraphRAG:
         self._mapping_changes: set[str] = set()
         # Natural mappings built for tables nobody declared, by basename.
         self._natural_mappings: dict[str, TableMapping] = {}
+        self._entity_write_lock: asyncio.Lock | None = None
+        self._entity_write_loop: asyncio.AbstractEventLoop | None = None
         # Serialises the ontology writers; see _ontology_lock().
         self._ontology_write_lock: asyncio.Lock | None = None
         self._ontology_write_loop: asyncio.AbstractEventLoop | None = None
@@ -601,6 +603,14 @@ class GraphRAG:
                 await self._initialize_ontology()
             finally:
                 self._ontology_init_task = None
+
+    def _entity_lock(self) -> asyncio.Lock:
+        """Protect resolution targets until their mentions exist (see _ontology_lock)."""
+        loop = asyncio.get_running_loop()
+        if self._entity_write_lock is None or self._entity_write_loop is not loop:
+            self._entity_write_lock = asyncio.Lock()
+            self._entity_write_loop = loop
+        return self._entity_write_lock
 
     def _ontology_lock(self) -> asyncio.Lock:
         """The lock every writer of the ontology graph takes.
@@ -3762,6 +3772,7 @@ class GraphRAG:
             chunker=chunker or SentenceTokenCapChunking(),
             extractor=extractor or self._default_extractor(),
             resolver=resolver or self._default_ingest_resolver(),
+            entity_lock=self._entity_lock(),
             graph_store=self._graph_store,
             vector_store=self._vector_store,
             ontology=self._global_ontology,
@@ -4272,11 +4283,12 @@ class GraphRAG:
         if state is None:
             return (0, 0)
         candidate_ids, old_chunk_ids = state
-        stale_deleted = await self._graph_store.delete_stale_relationships(
-            candidate_ids, old_chunk_ids
-        )
-        trimmed = await self._graph_store.strip_stale_provenance(candidate_ids, old_chunk_ids)
-        orphans_deleted = await self._graph_store.delete_orphan_entities(candidate_ids)
+        async with self._entity_lock():
+            stale_deleted = await self._graph_store.delete_stale_relationships(
+                candidate_ids, old_chunk_ids
+            )
+            trimmed = await self._graph_store.strip_stale_provenance(candidate_ids, old_chunk_ids)
+            orphans_deleted = await self._graph_store.delete_orphan_entities(candidate_ids)
         retracted = 0
         # A new process deleting a table knows nothing about it until the
         # persisted ontology is read; without this the step below found no
@@ -4858,13 +4870,14 @@ class GraphRAG:
                 # from the effective document id, so pointing them at the
                 # canonical id would MERGE them onto the very chunks the
                 # cutover is about to delete.
-                structured_result = await structured_pipeline.run(
-                    source,  # type: ignore[arg-type]  # non-None with a mapping
-                    record_mapping_for(mapping),
-                    ctx,
-                    document_id=pending_id,
-                    strict=strict_mapping,
-                )
+                async with self._entity_lock():
+                    structured_result = await structured_pipeline.run(
+                        source,  # type: ignore[arg-type]  # non-None with a mapping
+                        record_mapping_for(mapping),
+                        ctx,
+                        document_id=pending_id,
+                        strict=strict_mapping,
+                    )
             except Exception:
                 try:
                     await self._graph_store.cleanup_pending_documents(resolved_id)
@@ -4920,6 +4933,7 @@ class GraphRAG:
             chunker=chunker or SentenceTokenCapChunking(),
             extractor=active_extractor,
             resolver=resolver or self._default_ingest_resolver(),
+            entity_lock=self._entity_lock(),
             graph_store=self._graph_store,
             vector_store=self._vector_store,
             ontology=self._global_ontology,
@@ -5314,26 +5328,13 @@ class GraphRAG:
                 ``added`` list. Matches ``ingest()``'s own knob and the
                 ``add`` step is pure ingestion with no orphan-cleanup
                 race surface; safe to raise.
-            update_concurrency: Per-update concurrency for the ``modified``
-                list. **Default is 1, and you almost certainly should not
-                raise it.** v1.1.0's orphan cleanup is correct under
-                concurrent updates only because ``pipeline.run()``
-                guarantees MENTIONED_IN edges are persisted in the graph
-                before it returns — and therefore before any cutover
-                begins. This means concurrent updates A and B sharing
-                an entity ``e1`` will always observe ``e1`` to have at
-                least one incident MENTIONED_IN edge from B's old
-                chunks (pre-cutover) or B's new chunks
-                (post-``pipeline.run()``), so A's orphan-cleanup will
-                never wrongly delete it.
-
-                Raising this default is safe **only** if you have
-                separately verified that no two updates running in
-                parallel can ever share an entity in their candidate
-                snapshots. The integration test
-                ``test_concurrent_updates_preserve_shared_entity`` is
-                the tripwire that protects this default — break it
-                before bumping the value.
+            update_concurrency: Maximum concurrent updates (default 1).
+                Values above 1 are safe for distinct documents on this
+                GraphRAG instance in one event loop, including documents
+                sharing entities. Extraction and indexing can overlap.
+                Resolution and entity writes through MENTIONED_IN share
+                a lock with orphan cleanup. Coordinate separate instances
+                and concurrent updates to the same document externally.
             ctx: Execution context.
 
         Returns:
@@ -5400,10 +5401,6 @@ class GraphRAG:
                 delete_results.append(BatchEntry.fail(exc))
 
         # ── 2. Updates (parallel, bounded by update_concurrency).
-        # Default 1 is forced by the orphan-cleanup invariant — see the
-        # docstring on update_concurrency above. The semaphore is
-        # *separate* from the one used for adds so callers can keep
-        # adds parallel while updates serialize.
         update_sem = asyncio.Semaphore(update_concurrency)
 
         async def _update_one(path: str) -> BatchEntry[UpdateResult]:
@@ -5468,8 +5465,7 @@ class GraphRAG:
         # BatchEntry. Tables cannot go with it: ingest(list) refuses them, since a
         # structured source is written on its own. Each is ingested by itself, and
         # under the update semaphore, because a table the graph already holds is
-        # re-synced through update() and so shares the orphan-cleanup invariant
-        # that serializes the modified list.
+        # re-synced through update().
         async def _add_table(path: str) -> BatchEntry[IngestionResult]:
             async with update_sem:
                 try:

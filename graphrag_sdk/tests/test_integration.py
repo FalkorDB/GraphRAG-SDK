@@ -457,75 +457,39 @@ class TestIncrementalUpdateInvariants:
     async def test_concurrent_updates_preserve_shared_entity(
         self, real_falkordb_rag_factory, scripted_llm, resolver
     ):
-        """Tripwire for the pipeline-ordering invariant.
-
-        doc-A and doc-B both mention Dave. Both are updated via
-        ``asyncio.gather`` with new text that *also* mentions Dave.
-        Dave must survive both updates — orphan cleanup on each side
-        observes Dave's MENTIONED_IN from the other side's old chunks
-        (pre-cutover) or new chunks (post-pipeline.run()).
-
-        Note on "concurrent": this test exercises **asyncio-coroutine
-        interleaving**, not necessarily DB-level parallelism — both
-        updates share the same FalkorDB connection and the driver may
-        serialize Cypher per-connection. The orphan-cleanup invariant
-        the test protects is correct under either model, so the test
-        is still meaningful, but a future driver change that exposes
-        true parallelism could surface additional races this test
-        wouldn't catch.
-
-        If ``apply_changes(update_concurrency=…)`` is silently raised
-        without re-verifying this invariant, OR if a future refactor
-        defers MENTIONED_IN writes past pipeline.run() return, this
-        test fails.
-        """
+        """Repeatedly refresh shared mentions while other documents drop Dave."""
         import asyncio
 
-        llm = scripted_llm(
-            [
-                ("Dave", "Person", "Shared by both docs"),
-                ("Xena", "Person", "doc-A only"),
-            ],  # initial doc-A
-            [
-                ("Dave", "Person", "Shared by both docs"),
-                ("Yara", "Person", "doc-B only"),
-            ],  # initial doc-B
-            [
-                ("Dave", "Person", "Still in updated A"),
-                ("Xena", "Person", "Still in A"),
-            ],  # updated doc-A
-            [
-                ("Dave", "Person", "Still in updated B"),
-                ("Yara", "Person", "Still in B"),
-            ],  # updated doc-B
-        )
-        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        shared = [("Dave", "Person", "Shared by all docs")]
+        other = [("Xena", "Person", "Another person")]
+        width = 8
+        rounds = 4
+        # Start with all documents retaining Dave, then alternate the
+        # extraction results so each later batch also removes mentions.
+        responses = [shared] * (2 * width) + [other, shared] * (width * (rounds - 1) // 2)
+        rag = real_falkordb_rag_factory(llm=scripted_llm(*responses), resolver=resolver)
+        for i in range(width):
+            await rag.ingest(
+                text=f"Dave appears in document {i}.", document_id=f"doc-{i}", resolver=resolver
+            )
 
-        await rag.ingest(text="Dave knows Xena.", document_id="doc-A", resolver=resolver)
-        await rag.ingest(text="Dave likes Yara.", document_id="doc-B", resolver=resolver)
-        assert await _entity_count(rag, "Dave") == 1
-
-        # Now interleave two updates, both still mentioning Dave.
-        await asyncio.gather(
-            rag.update(
-                text="Dave still knows Xena, but more.",
-                document_id="doc-A",
-                resolver=resolver,
-            ),
-            rag.update(
-                text="Dave still likes Yara, in a new way.",
-                document_id="doc-B",
-                resolver=resolver,
-            ),
-        )
-
-        assert await _entity_count(rag, "Dave") == 1, (
-            "Coroutine-interleaved updates that both still mention a shared "
-            "entity must NOT orphan-delete it. If this fails, either the "
-            "pipeline step-8 ordering invariant has been broken or "
-            "apply_changes update_concurrency was raised above 1 "
-            "without re-verifying this property."
-        )
+        for turn in range(rounds):
+            await asyncio.gather(
+                *(
+                    rag.update(
+                        text=f"Revision {turn} of document {i}.",
+                        document_id=f"doc-{i}",
+                        resolver=resolver,
+                    )
+                    for i in range(width)
+                )
+            )
+            assert await _entity_count(rag, "Dave") == 1
+            result = await rag._graph_store.query_raw(
+                "MATCH (e:__Entity__ {name: 'Dave'})-[:MENTIONED_IN]->(c) RETURN count(DISTINCT c)",
+                {},
+            )
+            assert result.result_set[0][0] == (width if turn == 0 else width // 2)
 
     # ── D8: ontology-mode coverage ──────────────────────────────────
     # The four invariant tests above all run with ontology=None (open
