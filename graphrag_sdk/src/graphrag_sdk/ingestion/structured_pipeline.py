@@ -377,6 +377,14 @@ def _fact_name(node_id: str, label: str, name: str | None, key: str) -> str:
     return name
 
 
+def _clashing(texts: dict[str, str]) -> list[str]:
+    """The node ids whose text another node id also reads as."""
+    readers: dict[str, list[str]] = {}
+    for node_id, text in texts.items():
+        readers.setdefault(text, []).append(node_id)
+    return [node_id for ids in readers.values() if len(ids) > 1 for node_id in ids]
+
+
 def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, str, str]]) -> None:
     """Write each table edge's ``fact`` from the entities it ends up joining.
 
@@ -391,7 +399,8 @@ def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, 
     called ``John Smith (E-1)`` beside the ambiguous John Smith keyed E-1 — is
     qualified by its own key. Qualifying can still land one endpoint on
     another's text, so the final texts are checked: each clash is qualified by
-    key, then by node id, and node ids stand in if a clash outlasts that.
+    key, then by node id, and node ids stand in for the endpoints of any clash
+    that outlasts that, so an endpoint that never clashed keeps its name.
     """
     relates = [edge for edge in edges if edge.type == "RELATES"]
     ends = {
@@ -411,21 +420,19 @@ def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, 
             text = f"{text} ({key})"
         texts[node_id] = f"{text} ({label})" if len(labels[name]) > 1 else text
     used: dict[str, int] = {}
-    for _ in range(3):
-        readers: dict[str, list[str]] = {}
-        for node_id, text in texts.items():
-            readers.setdefault(text, []).append(node_id)
-        clashes = [node_id for ids in readers.values() if len(ids) > 1 for node_id in ids]
-        if not clashes:
-            break
+    rounds = 0
+    while clashes := _clashing(texts):
+        # Node ids are unique, so a clash that outlasts qualifying swaps only
+        # its own texts for ids; one that lands on a kept text swaps that too.
         for node_id in clashes:
+            if rounds >= 3:
+                texts[node_id] = node_id
+                continue
             key = ends[node_id][2]
             tag = key if key and not used.get(node_id) else node_id
             used[node_id] = used.get(node_id, 0) + 1
             texts[node_id] = f"{texts[node_id]} ({tag})"
-    else:
-        if len(set(texts.values())) < len(texts):
-            texts = {node_id: node_id for node_id in texts}
+        rounds += 1
     for edge in relates:
         edge.properties["fact"] = (
             f"({texts[edge.start_node_id]}, {edge.properties['rel_type']}, "

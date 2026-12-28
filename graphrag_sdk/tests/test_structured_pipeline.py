@@ -578,6 +578,35 @@ class TestStructuredIngest:
         facts = [edge.properties["fact"] for edge in edges]
         assert len(set(facts)) == len(facts), facts
 
+    def test_only_endpoints_still_clashing_fall_back_to_their_ids(self):
+        """A chain that outlasts qualifying swaps only its own texts for ids;
+        an endpoint whose name never clashed keeps it."""
+        names = {
+            "a": ("X", "Person", ""),
+            "b": ("X", "Person", ""),
+            "c": ("X (a)", "Person", ""),
+            "d": ("X (a) (a)", "Person", ""),
+            "e": ("X (a) (a) (a)", "Person", ""),
+            # Reads as the id "a" falls back to.
+            "z": ("a", "Person", ""),
+            "alice": ("Alice", "Person", ""),
+        }
+        edges = [
+            GraphRelationship(
+                start_node_id="alice",
+                end_node_id=node_id,
+                type="RELATES",
+                properties={"rel_type": "KNOWS"},
+            )
+            for node_id in names
+            if node_id != "alice"
+        ]
+        _set_edge_facts(edges, names)
+        facts = [edge.properties["fact"] for edge in edges]
+        assert len(set(facts)) == len(facts), facts
+        assert all(fact.startswith("(Alice, KNOWS, ") for fact in facts), facts
+        assert "(Alice, KNOWS, a)" in facts and "(Alice, KNOWS, z)" in facts
+
     async def test_a_reference_fact_names_a_graph_node_kept_under_its_key(
         self, employees_csv, ctx: Context
     ):
