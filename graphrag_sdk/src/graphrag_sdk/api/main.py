@@ -3293,10 +3293,12 @@ class GraphRAG:
         document_id: str | None = None,
         **kwargs: Any,
     ) -> StructuredIngestionResult:
-        """:meth:`_ingest_table`, one ingest of a table at a time.
+        """:meth:`_ingest_table`, one ingest of a document id at a time.
 
         As :meth:`_ingest_single` does for prose: two first ingests of one
         table would both find no document and write their rows side by side.
+        A table loaded under an id of its own is a separate Document, whether
+        or not the calls overlap, so those do not wait for each other.
         """
         async with self._document_locks().hold(document_id or self._table_document_id(mapping)):
             return await self._ingest_table(source, mapping, document_id=document_id, **kwargs)
