@@ -72,14 +72,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        # The cache keeps only the wheels uv built from source (hnswlib), a
-        # few MB. Unpruned it would hold torch and CUDA, ~2.8 GB per Python
-        # version, slower to restore than to download, and enough to evict
+        # No dependency cache: it would hold torch and its CUDA wheels, ~2.8 GB
+        # per Python version even pruned (measured on #591), so slower to
+        # restore than uv is to download them, and three of them would evict
         # Auryn's graph from the repository's 10 GB of Actions cache.
         with:
-          enable-cache: true
-          prune-cache: true
-          cache-dependency-glob: graphrag_sdk/pyproject.toml
+          enable-cache: false
       - run: uv pip install --system -e ".[dev]"
       - name: Download Auryn's selection
         if: env.RUN_ALL == 'false'
@@ -236,14 +234,12 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        # The cache keeps only the wheels uv built from source (hnswlib), a
-        # few MB. Unpruned it would hold torch and CUDA, ~2.8 GB per Python
-        # version, slower to restore than to download, and enough to evict
+        # No dependency cache: it would hold torch and its CUDA wheels, ~2.8 GB
+        # per Python version even pruned (measured on #591), so slower to
+        # restore than uv is to download them, and three of them would evict
         # Auryn's graph from the repository's 10 GB of Actions cache.
         with:
-          enable-cache: true
-          prune-cache: true
-          cache-dependency-glob: graphrag_sdk/pyproject.toml
+          enable-cache: false
       - run: uv pip install --system -e ".[dev]"
         working-directory: graphrag_sdk
       # Runs the suite (found from graphrag_sdk/pyproject.toml) with this
@@ -302,14 +298,12 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        # The cache keeps only the wheels uv built from source (hnswlib), a
-        # few MB. Unpruned it would hold torch and CUDA, ~2.8 GB per Python
-        # version, slower to restore than to download, and enough to evict
+        # No dependency cache: it would hold torch and its CUDA wheels, ~2.8 GB
+        # per Python version even pruned (measured on #591), so slower to
+        # restore than uv is to download them, and three of them would evict
         # Auryn's graph from the repository's 10 GB of Actions cache.
         with:
-          enable-cache: true
-          prune-cache: true
-          cache-dependency-glob: graphrag_sdk/pyproject.toml
+          enable-cache: false
       - run: uv pip install --system -e ".[dev]"
       - name: Download Auryn's selection
         if: env.RUN_ALL == 'false'
