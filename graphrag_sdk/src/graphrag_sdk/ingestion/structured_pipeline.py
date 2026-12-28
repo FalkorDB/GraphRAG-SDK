@@ -63,7 +63,16 @@ def record_chunk_uid(document_uid: str, record_key: str, occurrence: int = 0) ->
     graph do not move.
     """
     suffix = "" if occurrence == 0 else f"::{occurrence}"
-    digest = hashlib.sha256(f"{document_uid}::{record_key}{suffix}".encode()).hexdigest()
+    # The key and the occurrence suffix are joined with "::", so a key that
+    # itself contains "::" could spell another key's suffixed form: key "A"
+    # with occurrence 1 and key "A::1" with occurrence 0 both hashed as
+    # "A::1", and the two rows shared one chunk (#423). Escape the separator,
+    # and the escape character with it, in keys that hold either; a key with
+    # neither keeps the id it always had, so chunks already in a graph stay put.
+    key_part = record_key
+    if "::" in key_part or "%" in key_part:
+        key_part = key_part.replace("%", "%25").replace("::", "%3A%3A")
+    digest = hashlib.sha256(f"{document_uid}::{key_part}{suffix}".encode()).hexdigest()
     return f"rec_{digest[:24]}"
 
 
