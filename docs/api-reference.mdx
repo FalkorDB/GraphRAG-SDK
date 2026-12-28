@@ -354,6 +354,8 @@ Take a table out of the graph:
 
 The label stays in the ontology; `drop_entity()` removes a label nothing uses. `source` is matched by its exact stored path first, then by basename. It is also how you refuse a mapping the SDK proposed. A relationship table's name removes its edges, the properties it signed on them, and its mapping.
 
+Like `delete_document()`, it waits for the ingests running on the same `GraphRAG`, and later ingests wait for it (see [Concurrency](/incremental-updates#concurrency-and-the-update_concurrency-trap)).
+
 **Raises:** `ValueError` when no table of that name is in the ontology, or when a relationship table resolves an endpoint by a key this table signed (drop that relationship table first).
 
 ### suggest_schema_extensions()

@@ -1671,25 +1671,189 @@ class TestWritersLock:
         await asyncio.gather(running, delete, later)
         assert order == ["a in", "delete", "b in"]
 
-    async def test_a_table_removed_inside_an_ingest_does_not_wait_for_it(self, graphrag):
+    @staticmethod
+    def _store_a_proposal(graphrag):
+        """Have the ontology store hold a node table proposed for ``t.csv``.
+        Returns an ontology declaring that file as edges, which removes it."""
+        from graphrag_sdk import (
+            Attribute,
+            EndpointMapping,
+            Entity,
+            Ontology,
+            RelationshipMapping,
+            TableMapping,
+        )
+
+        person = Entity(label="Person", properties=[Attribute(name="badge", type="STRING")])
+        proposal = TableMapping(source="t.csv", label="Person", key="id", derived=True)
+        graphrag._ontology_store.load = AsyncMock(
+            return_value=Ontology(entities=[person], tables=[proposal])
+        )
+        badge = {side: EndpointMapping("Person", "badge", side) for side in ("a", "b")}
+        edges = RelationshipMapping(source="t.csv", start=badge["a"], end=badge["b"], type="KNOWS")
+        return Ontology(entities=[person], relationship_tables=[edges])
+
+    @staticmethod
+    async def _share_until(graphrag, release, then=None):
+        """An ingest: shares the lock until ``release`` is set, then awaits ``then``."""
+        async with graphrag._hold_writers(alone=False):
+            await release.wait()
+            if then is not None:
+                await then()
+
+    async def test_a_table_removed_inside_an_ingest_makes_it_start_over_alone(self, graphrag):
         """Registering the ontology can remove a superseded table, and an
-        ingest holding the writers' lock can trigger that registration."""
+        ingest sharing the writers' lock can trigger that. It cannot wait for
+        its own hold, so it gives it back and runs again holding it alone."""
         import asyncio
 
-        from graphrag_sdk.core.models import DeleteDocumentResult
+        declared = self._store_a_proposal(graphrag)
+        writers = graphrag._writers_lock()
+        seen: list[tuple[str, bool, int]] = []
 
-        mapping = MagicMock(signature="sig", source="t.csv")
-        graphrag._graph_store.documents_of_table = AsyncMock(return_value=["t"])
-        graphrag._graph_store.delete_document_chunks = AsyncMock(return_value=0)
-        graphrag._delete_document_unlocked = AsyncMock(
-            return_value=DeleteDocumentResult(document_uid="t")
+        async def locked(*a, **kw):
+            seen.append(("start", writers._updating, writers._ingests))
+            async with graphrag._registering(declared):
+                seen.append(("remove", writers._updating, writers._ingests))
+
+        graphrag._ensure_ontology_initialized = AsyncMock()
+        graphrag._ingest_single_locked = locked
+        await asyncio.wait_for(
+            graphrag._ingest_single("a", text="t", document_id="a"), timeout=1
         )
-        graphrag._retract_table = AsyncMock(return_value=(0, 0))
-        graphrag._signed_properties_of = MagicMock(return_value=[])
-        graphrag._ontology_store.drop_table_mapping = AsyncMock()
-        async with graphrag._writers_lock().shared():
-            await asyncio.wait_for(graphrag._remove_node_table(mapping, "t.csv"), timeout=1)
-        assert graphrag._delete_document_unlocked.await_count >= 1
+        assert seen == [("start", False, 1), ("start", True, 0), ("remove", True, 0)]
+        assert not writers._updating and writers._ingests == 0
+
+    async def test_an_ingest_sets_the_ontology_up_before_it_shares_the_lock(self, graphrag):
+        """Removing a table during that setup needs the lock alone. Asked for
+        while sharing it, the whole document would be written holding it alone."""
+        writers = graphrag._writers_lock()
+        seen: list[tuple[str, int]] = []
+
+        async def set_up():
+            seen.append(("set up", writers._ingests))
+
+        async def locked(*a, **kw):
+            seen.append(("write", writers._ingests))
+
+        graphrag._ensure_ontology_initialized = set_up
+        graphrag._ingest_single_locked = locked
+        await graphrag._ingest_single("a", text="t", document_id="a")
+        assert seen == [("set up", 0), ("write", 1)]
+
+    async def test_set_ontology_waits_for_ingests_only_to_remove_a_table(self, graphrag):
+        import asyncio
+
+        from graphrag_sdk import Entity, Ontology
+
+        declared = self._store_a_proposal(graphrag)
+        graphrag._initialize_ontology = AsyncMock()
+        release = asyncio.Event()
+        ingest = asyncio.create_task(self._share_until(graphrag, release))
+        await asyncio.sleep(0.01)
+
+        plain = Ontology(entities=[Entity(label="Gene")])
+        await asyncio.wait_for(graphrag.set_ontology(plain), timeout=1)
+
+        replacing = asyncio.create_task(graphrag.set_ontology(declared))
+        await asyncio.sleep(0.01)
+        assert graphrag._initialize_ontology.await_count == 1
+        assert graphrag.ontology is plain  # not swapped while it waits
+        release.set()
+        await asyncio.wait_for(asyncio.gather(ingest, replacing), timeout=1)
+        assert graphrag._initialize_ontology.await_count == 2
+        assert graphrag.ontology is declared
+
+    async def test_a_running_ingest_can_register_while_a_removal_waits_for_it(self, graphrag):
+        """The writers' lock comes before the ontology lock. A removal waiting
+        for an ingest must not hold the ontology lock that ingest still needs."""
+        import asyncio
+
+        from graphrag_sdk import Ontology
+
+        declared = self._store_a_proposal(graphrag)
+        graphrag._initialize_ontology = AsyncMock()
+        graphrag._register_structured_ontology_locked = AsyncMock()
+        release = asyncio.Event()
+
+        async def register():
+            await graphrag._register_structured_ontology(Ontology())
+
+        ingest = asyncio.create_task(self._share_until(graphrag, release, register))
+        await asyncio.sleep(0.01)
+        removal = asyncio.create_task(graphrag.set_ontology(declared))
+        await asyncio.sleep(0.01)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(ingest, removal), timeout=1)
+        graphrag._register_structured_ontology_locked.assert_awaited_once()
+
+    async def test_drop_table_holds_it_alone_and_looks_the_table_up_after_waiting(self, graphrag):
+        """The ingest it waits for registers the table it is asked to drop. A
+        delete_all() meanwhile resets the ontology, which the removal asks for
+        again while it holds the ontology lock."""
+        import asyncio
+
+        from graphrag_sdk import Entity, Ontology, TableMapping
+
+        writers = graphrag._writers_lock()
+        graphrag._ontology_initialized = True
+        graphrag._refresh_global_ontology = AsyncMock()
+        release = asyncio.Event()
+        removed: list[tuple[str, bool, int]] = []
+
+        async def register():
+            table = TableMapping(source="t.csv", label="Person", key="id")
+            graphrag._global_ontology = Ontology(
+                entities=[Entity(label="Person")], tables=[table]
+            )
+
+        async def remove(mapping, source):
+            graphrag._ontology_initialized = False
+            await graphrag._ensure_ontology_initialized()
+            removed.append((mapping.source, writers._updating, writers._ingests))
+            return 0, 0, 0, 0
+
+        graphrag._remove_node_table = remove
+        ingest = asyncio.create_task(self._share_until(graphrag, release, register))
+        await asyncio.sleep(0.01)
+        drop = asyncio.create_task(graphrag.drop_table("t.csv"))
+        await asyncio.sleep(0.01)
+        assert removed == []
+        release.set()
+        await asyncio.wait_for(asyncio.gather(ingest, drop), timeout=1)
+        assert removed == [("t.csv", True, 0)]
+
+    async def test_holding_it_again_does_not_wait(self, graphrag):
+        """An operation that holds the lock alone, and the tasks it starts, get
+        it again either way; one that shares it is refused it alone. Another
+        operation still waits."""
+        import asyncio
+
+        from graphrag_sdk.api.main import _DeferredHandoff
+
+        async def hold(alone: bool) -> bool:
+            async with graphrag._hold_writers(alone=alone):
+                return True
+
+        go = asyncio.Event()
+
+        async def other() -> bool:
+            await go.wait()
+            return await hold(False)
+
+        waiting = asyncio.create_task(other())  # started outside the hold
+        async with graphrag._hold_writers(alone=True):
+            go.set()
+            nested = await asyncio.wait_for(asyncio.gather(hold(True), hold(False)), timeout=1)
+            assert nested == [True, True]
+            await asyncio.sleep(0.01)
+            assert not waiting.done()
+        assert await asyncio.wait_for(waiting, timeout=1)
+        async with graphrag._hold_writers(alone=False):
+            assert await asyncio.wait_for(hold(False), timeout=1)
+            with pytest.raises(_DeferredHandoff):
+                await asyncio.wait_for(hold(True), timeout=1)
+        assert await asyncio.wait_for(hold(True), timeout=1)  # nothing is left held
 
     @pytest.mark.parametrize(
         ("stored", "recovery", "alone"),

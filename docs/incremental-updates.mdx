@@ -316,7 +316,9 @@ So an update doing orphan cleanup will always see at least one incident edge. Ra
 
 On one `GraphRAG`, `ingest()` and `update()` calls for the same `document_id` run one after another. Across processes or `GraphRAG` instances they are not coordinated: serialize them yourself.
 
-`delete_document()`, and an `ingest()` that replaces an incomplete document, wait for the ingests running on the same `GraphRAG`, and later ingests wait for them, so their orphan cleanup cannot remove an entity an ingest has written but not yet linked. An `update()` you call yourself does not wait: don't run one beside ingests whose documents may share its entities.
+`delete_document()`, `drop_table()`, and an `ingest()` that replaces an incomplete document or re-syncs a table, wait for the ingests running on the same `GraphRAG`, and later ingests wait for them, so their orphan cleanup cannot remove an entity an ingest has written but not yet linked. So does declaring a file as a `RelationshipMapping` after the SDK [proposed a node table](/structured-ingestion) for it, because that removes the node table: `set_ontology()` with such a declaration waits the same way, and on a new `GraphRAG` built with it the first calls wait until the node table is gone. Any other `set_ontology()` does not wait for running ingests, and a table's first ingest runs beside them. None of this reaches another `GraphRAG` instance or process writing to the same graph.
+
+An `update()` you call yourself does not wait: don't run one beside ingests whose documents may share its entities.
 
 ---
 

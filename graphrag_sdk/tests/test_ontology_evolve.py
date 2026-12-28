@@ -569,4 +569,4 @@ class TestSetOntologyRestoresOnFailure:
         assert isinstance(bad, ValueError)
         assert registered == [{"Drug"}]
         assert rag.ontology is drug and rag._ontology_initialized is True
-        assert rag._ontology_init_task is None
+        assert rag._ontology_lock_holder is None

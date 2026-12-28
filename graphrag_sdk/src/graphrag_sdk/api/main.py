@@ -17,6 +17,7 @@ import os
 import re
 import warnings
 from collections.abc import AsyncIterator, Mapping, Sequence
+from types import MappingProxyType
 from typing import Any, Literal, NoReturn, cast, overload
 from uuid import uuid4
 
@@ -319,11 +320,20 @@ _DOCUMENTS_HELD: contextvars.ContextVar[frozenset[tuple[int, str]]] = contextvar
     "graphrag_documents_held", default=frozenset()
 )
 
+# GraphRAG id -> whether this task holds that GraphRAG's writers' lock alone
+# (True) or shares it (False); absent when it does not hold it. Inherited by the
+# tasks it starts, like _DOCUMENTS_HELD. See _hold_writers.
+_WRITERS_HELD: contextvars.ContextVar[Mapping[int, bool]] = contextvars.ContextVar(
+    "graphrag_writers_held", default=MappingProxyType({})
+)
+
 
 class _DeferredHandoff(Exception):
-    """Raised, before any write, by an ingest that would run orphan cleanup
-    (see :meth:`GraphRAG._ingest_preflight`) while it may not hold the
-    writers' lock alone."""
+    """Raised, before any write, by an ingest that shares the writers' lock
+    and turns out to need it alone: it would run orphan cleanup (see
+    :meth:`GraphRAG._ingest_preflight`), or its ontology setup would remove a
+    table (see :meth:`GraphRAG._registering`). A shared hold cannot become an
+    exclusive one, so the ingest gives it back and starts over."""
 
 
 class GraphRAG:
@@ -484,8 +494,8 @@ class GraphRAG:
         # One lock per document id being ingested; see _document_lock().
         self._document_locks: dict[str, list[Any]] = {}
         self._document_locks_loop: asyncio.AbstractEventLoop | None = None
-        # The task running _initialize_ontology(); see _ensure_ontology_initialized().
-        self._ontology_init_task: asyncio.Task[Any] | None = None
+        # The task holding the ontology lock; see _ensure_ontology_initialized().
+        self._ontology_lock_holder: asyncio.Task[Any] | None = None
 
     @property
     def _global_ontology(self) -> Ontology:
@@ -606,27 +616,29 @@ class GraphRAG:
         mapping. The second arrival now waits for the first and finds the flag
         set.
 
-        The initializing task itself passes straight through: removing a
-        proposal a declared relationship table replaces deletes its Document,
-        and that path asks for the ontology again. It would otherwise wait on
-        the lock it holds.
+        The task holding the ontology lock passes straight through: removing a
+        table, as ``drop_table()`` or as a proposal a declared relationship
+        table replaces, deletes its Document, and that path asks for the
+        ontology again. It would otherwise wait on the lock it holds.
+
+        An ingest calls this before it shares the writers' lock, because the
+        setup can need that lock alone (see :meth:`_registering`).
         """
         if self._ontology_initialized:
             return
         current = asyncio.current_task()
-        if current is not None and self._ontology_init_task is current:
+        if current is not None and self._ontology_lock_holder is current:
             return
-        async with self._ontology_lock():
-            if self._ontology_initialized:
-                return
-            self._ontology_init_task = current
-            try:
+        async with self._registering():
+            if not self._ontology_initialized:
                 await self._initialize_ontology()
-            finally:
-                self._ontology_init_task = None
 
-    def _ontology_lock(self) -> asyncio.Lock:
-        """The lock every writer of the ontology graph takes.
+    @contextlib.asynccontextmanager
+    async def _ontology_lock(self) -> AsyncIterator[None]:
+        """Hold the lock that registering a mapping and removing a table take.
+
+        The last of the three locks (see :meth:`_writers_lock`): nothing takes
+        a document lock or the writers' lock while holding it.
 
         Bound to the running loop, and remade when that changes: the ``*_sync``
         wrappers run each call under a fresh ``asyncio.run()``, and a lock that
@@ -636,25 +648,92 @@ class GraphRAG:
         if self._ontology_write_lock is None or self._ontology_write_loop is not loop:
             self._ontology_write_lock = asyncio.Lock()
             self._ontology_write_loop = loop
-        return self._ontology_write_lock
+        async with self._ontology_write_lock:
+            self._ontology_lock_holder = asyncio.current_task()
+            try:
+                yield
+            finally:
+                self._ontology_lock_holder = None
+
+    @contextlib.asynccontextmanager
+    async def _registering(self, incoming: Ontology | None = None) -> AsyncIterator[None]:
+        """Hold the ontology lock to register ``incoming`` (``self.ontology``
+        by default), and the writers' lock alone if that removes a table.
+
+        Declaring a relationship table removes the node table proposed for the
+        same file, whose orphan cleanup must not meet a running ingest. Only
+        then does a registration wait for the running ingests. The writers'
+        lock comes before the ontology lock, which a table ingest takes while
+        sharing it, so the ontology lock is given back before the wait.
+
+        Raises :class:`_DeferredHandoff` when the running operation shares the
+        writers' lock and a table has to go.
+        """
+        async with self._ontology_lock():
+            declared = self.ontology if incoming is None else incoming
+            # Strict: a store that could not be read must not pass for one
+            # with no proposals in it.
+            if not declared.relationship_tables or not self._superseded_proposals(
+                declared, await self._ontology_store.load(strict=True)
+            ):
+                yield
+                return
+        async with self._hold_writers(alone=True), self._ontology_lock():
+            yield
 
     def _writers_lock(self) -> SharedExclusiveLock:
-        """Every ``ingest()`` and ``delete_document()`` on this GraphRAG holds it.
+        """The lock that keeps orphan cleanup away from running ingests; taken
+        through :meth:`_hold_writers`.
 
-        Ingests share it. Orphan cleanup deletes entities no Document
-        mentions, as another ingest's are until it links them, so these hold
-        it alone: ``delete_document()``, a table re-sync, and an ingest that
-        replaces its Document through ``update()`` or finishes a crashed
-        update's or delete's cleanup (see :meth:`_ingest_preflight`). An
-        ``update()`` called directly does not hold it, so its cleanup can
+        Orphan cleanup deletes entities no Document mentions, as an ingest's
+        are until it links them. So every ``ingest()`` on this GraphRAG shares
+        the lock, and what runs a cleanup holds it alone:
+
+        - ``delete_document()`` and ``drop_table()``;
+        - a table re-sync, and an ingest that replaces its Document through
+          ``update()`` or finishes a crashed update's or delete's cleanup (see
+          :meth:`_ingest_preflight`);
+        - ``set_ontology()``, first use, or a relationship table's ingest, when
+          it replaces a proposed node table (see :meth:`_registering`). When it
+          does not, ``set_ontology()`` and first use do not take the lock.
+
+        An ``update()`` called directly does not hold it, so its cleanup can
         still meet a running ingest (see the incremental-updates docs).
-        Bound to the running loop, like :meth:`_ontology_lock`.
+
+        Three locks, always taken in this order: a document's
+        (:meth:`_document_lock`), this one, the ontology's
+        (:meth:`_ontology_lock`). Bound to the running loop, like the others.
         """
         loop = asyncio.get_running_loop()
         if self._writers is None or self._writers_loop is not loop:
             self._writers = SharedExclusiveLock()
             self._writers_loop = loop
         return self._writers
+
+    @contextlib.asynccontextmanager
+    async def _hold_writers(self, *, alone: bool) -> AsyncIterator[None]:
+        """Hold the writers' lock, ``alone`` or shared, unless the running
+        operation already does.
+
+        An operation that holds it alone may ask for it again, either way, and
+        does not wait for itself. One that shares it cannot get it alone,
+        because it would wait for its own hold: that raises
+        :class:`_DeferredHandoff`, for its ingest to start over holding it alone.
+        """
+        holds = _WRITERS_HELD.get()
+        held_alone = holds.get(id(self))  # None when it is not held
+        if held_alone or held_alone == alone:
+            yield
+            return
+        if held_alone is not None:
+            raise _DeferredHandoff
+        lock = self._writers_lock()
+        async with lock.exclusive() if alone else lock.shared():
+            token = _WRITERS_HELD.set({**holds, id(self): alone})
+            try:
+                yield
+            finally:
+                _WRITERS_HELD.reset(token)
 
     @contextlib.asynccontextmanager
     async def _document_lock(self, document_id: str) -> AsyncIterator[None]:
@@ -849,13 +928,16 @@ class GraphRAG:
         ``set_ontology`` again with the same ontology finishes it. The swap,
         the registration and that rollback run under the ontology lock, so a
         concurrent call waits and then registers its own ontology.
+
+        Declaring a relationship table for a file the SDK had proposed a node
+        table for removes that node table. The call then waits for the ingests
+        running on this ``GraphRAG``, and later ones wait for it, so that the
+        removal cannot delete an entity one of them has yet to link.
         """
-        current = asyncio.current_task()
-        async with self._ontology_lock():
+        async with self._registering(ontology):
             previous, previous_working = self.ontology, self._global_ontology
             self.ontology = ontology
             self._ontology_initialized = False
-            self._ontology_init_task = current
             try:
                 await self._initialize_ontology()
             except BaseException:
@@ -863,8 +945,6 @@ class GraphRAG:
                 self._global_ontology = previous_working
                 self._ontology_initialized = False
                 raise
-            finally:
-                self._ontology_init_task = None
         return self._global_ontology
 
     async def _warn_about_a_parallel_label(self, incoming: Ontology, existing: Ontology) -> None:
@@ -1366,12 +1446,23 @@ class GraphRAG:
         path first, then by basename when no exact match exists. Unlike this
         deletion lookup, ``ingest()`` selects declared mappings by basename.
 
+        Waits for the ingests running on this ``GraphRAG``, and later ones wait
+        for it, as ``delete_document()`` does: step 1 would otherwise delete an
+        entity one of them has written but not yet linked to its document.
+
         Raises:
             ValueError: No table with that name is in the ontology, or a
                 relationship table resolves an endpoint by a key this node
                 table signed; drop that relationship table first.
         """
         await self._ensure_ontology_initialized()
+        async with self._hold_writers(alone=True), self._ontology_lock():
+            return await self._drop_table_locked(source)
+
+    async def _drop_table_locked(self, source: str) -> Ontology:
+        """:meth:`drop_table`'s body, holding the writers' lock alone and the
+        ontology lock. The table is looked up here, not before the wait: an
+        ingest it waited for may have registered or replaced the mapping."""
         wanted = os.path.basename(os.path.normpath(source))
         exact = os.path.normpath(source)
         exact_relationship = next(
@@ -1445,6 +1536,7 @@ class GraphRAG:
     ) -> tuple[int, int, int, int]:
         """The removal :meth:`drop_table` does for a node table, without its checks.
 
+        The caller holds the writers' lock alone, for the orphan cleanup.
         ``source`` is the name the caller gave, one more id a Document written
         before the table stamp could have. The cached ontology is not refreshed.
         Returns ``(chunks deleted, orphaned entities deleted, nodes a property
@@ -1461,8 +1553,6 @@ class GraphRAG:
         )
         chunks_deleted = entities_deleted = 0
         for doc_id in doc_ids:
-            # Unlocked: this runs while the ontology is registered, which an
-            # ingest holding the writers' lock can trigger.
             deleted = await self._delete_document_unlocked(doc_id, if_missing="ignore")
             chunks_deleted += deleted.chunks_deleted
             entities_deleted += deleted.entities_deleted
@@ -2532,14 +2622,21 @@ class GraphRAG:
                         "edges, not a Document. Pass the table's source as document_id, "
                         "or none."
                     )
-                async with self._writers_lock().shared():
-                    return await self._write_relationship_source(
-                        source,
-                        mapping,
-                        record_loader=record_loader,
-                        strict=strict_mapping,
-                        ctx=ctx,
-                    )
+                write_edges = functools.partial(
+                    self._write_relationship_source,
+                    source,
+                    mapping,
+                    record_loader=record_loader,
+                    strict=strict_mapping,
+                    ctx=ctx,
+                )
+                with contextlib.suppress(_DeferredHandoff):
+                    async with self._hold_writers(alone=False):
+                        return await write_edges()
+                # The mapping replaces a proposal that another GraphRAG on this
+                # graph stored after the ontology was set up here.
+                async with self._hold_writers(alone=True):
+                    return await write_edges()
             return await self._ingest_structured(
                 source,
                 mapping,
@@ -2703,8 +2800,10 @@ class GraphRAG:
 
         Registration reads the stored ontology, decides against it and writes;
         two of them interleaved decide against a state the other is changing.
+        One that replaces a proposal needs the writers' lock too (see
+        :meth:`_registering`).
         """
-        async with self._ontology_lock():
+        async with self._registering(incoming):
             return await self._register_structured_ontology_locked(incoming)
 
     async def _register_structured_ontology_locked(self, incoming: Ontology) -> Ontology:
@@ -3105,6 +3204,17 @@ class GraphRAG:
                 referenced_by=[n.signed(n.key_property) for n in peers if n.reference],
             )
 
+    @staticmethod
+    def _superseded_proposals(incoming: Ontology, existing: Ontology) -> list[TableMapping]:
+        """The proposed node tables in ``existing`` that ``incoming`` declares
+        as relationship tables, which registering it removes."""
+        proposals = {mapping.signature: mapping for mapping in existing.tables if mapping.derived}
+        return [
+            proposals[mapping.signature]
+            for mapping in incoming.relationship_tables
+            if mapping.signature in proposals
+        ]
+
     async def _retire_superseded_proposals(
         self, incoming: Ontology, existing: Ontology
     ) -> Ontology:
@@ -3131,14 +3241,10 @@ class GraphRAG:
         as :meth:`drop_table` takes it -- its Document and record chunks, what it
         signed, its mapping -- before the relationship mapping is stored. A
         *declared* node table is never replaced this way; the store refuses the
-        relationship declaration for that source.
+        relationship declaration for that source. The removal deletes orphaned
+        entities, so :meth:`_registering` took the writers' lock alone for it.
         """
-        proposals = {mapping.signature: mapping for mapping in existing.tables if mapping.derived}
-        superseded = [
-            proposals[mapping.signature]
-            for mapping in incoming.relationship_tables
-            if mapping.signature in proposals
-        ]
+        superseded = self._superseded_proposals(incoming, existing)
         # The incoming relationship tables count too: one that replaces a
         # proposal may resolve its own endpoints by that proposal's key.
         depending = self._relationship_tables_after(incoming, existing)
@@ -3198,7 +3304,8 @@ class GraphRAG:
         A table already in the graph is re-synced through ``update()``, and
         Phase 0 may have a crashed operation to finish: either runs orphan
         cleanup, so holds the lock alone (see :meth:`_writers_lock`). A first
-        write shares it with other ingests.
+        write shares it with other ingests, unless the ontology has to be set
+        up again and that removes a table.
         """
         table_id = document_id or self._table_document_id(mapping)
         run = functools.partial(
@@ -3210,13 +3317,13 @@ class GraphRAG:
             strict=strict,
             ctx=ctx,
         )
-        writers = self._writers_lock()
         async with self._document_lock(table_id):
-            async with writers.shared():
-                record, alone = await self._ingest_preflight(table_id)
-                if record is None and not alone:
-                    return await run(_first_write=True)
-            async with writers.exclusive():
+            with contextlib.suppress(_DeferredHandoff):
+                async with self._hold_writers(alone=False):
+                    record, alone = await self._ingest_preflight(table_id)
+                    if record is None and not alone:
+                        return await run(_first_write=True)
+            async with self._hold_writers(alone=True):
                 return await run()
 
     async def _ingest_structured_locked(
@@ -3677,16 +3784,18 @@ class GraphRAG:
             ctx=ctx,
             _skip_post=_skip_post,
         )
-        writers = self._writers_lock()
         async with self._document_lock(resolved_id):
+            # Before the shared hold: this can remove a table, which needs the
+            # lock alone, and then only for as long as the setup takes.
+            await self._ensure_ontology_initialized()
             try:
-                async with writers.shared():
+                async with self._hold_writers(alone=False):
                     return await run(_defer_handoff=True)
             except _DeferredHandoff:
                 if _defer_handoff:
                     raise
             # Its orphan cleanup must not run beside another ingest.
-            async with writers.exclusive():
+            async with self._hold_writers(alone=True):
                 return await run(_defer_handoff=False)
 
     async def _ingest_single_locked(
@@ -3794,9 +3903,9 @@ class GraphRAG:
 
         doc_info = DocumentInfo(uid=resolved_id, path=path_for_node)
 
-        # Load the persisted ontology and register self.ontology before the
-        # pipeline runs — contradictions surface early, before any expensive
-        # extraction work is done.
+        # _ingest_single set the ontology up already; this is for one reset
+        # since, by delete_all() or a set_ontology() that failed. Before the
+        # pipeline, so a contradiction surfaces before any extraction.
         await self._ensure_ontology_initialized()
 
         # Agentic strategy selection: when auto=True, ask a planner to pick the
@@ -5347,7 +5456,7 @@ class GraphRAG:
         # and its orphan cleanup waits for every running ingest (see
         # _writers_lock), which waits for it in turn.
         async with self._document_lock(document_id):
-            async with self._writers_lock().exclusive():
+            async with self._hold_writers(alone=True):
                 return await self._delete_document_unlocked(document_id, if_missing=if_missing)
 
     async def _delete_document_unlocked(
@@ -5356,9 +5465,9 @@ class GraphRAG:
         *,
         if_missing: Literal["error", "ignore"] = "error",
     ) -> DeleteDocumentResult:
-        """:meth:`delete_document` without its locks, for a caller that may
-        already hold the writers' lock (a table removed while the ontology is
-        registered, which can happen inside an ingest)."""
+        """:meth:`delete_document` without its locks, for a caller that holds
+        the writers' lock alone: a table's removal also holds the ontology
+        lock, after which no document lock may be taken."""
         # Phase 0: handle leftovers from any prior crashed op on this id.
         # Mirrors update()'s Phase 0 — without it, a fresh delete on a
         # doc that was mid-update or mid-delete would race the recovery.

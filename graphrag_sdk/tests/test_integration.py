@@ -317,7 +317,10 @@ def _hold_after_writing(rag, name: str, release, held=None) -> None:
 
     async def upsert_nodes(nodes):
         written = await real_upsert(nodes)
-        if first[0] and any(n.properties.get("name") == name for n in nodes):
+        # A table's record chunk carries the row's columns, ``name`` among them.
+        if first[0] and any(
+            n.label != "Chunk" and n.properties.get("name") == name for n in nodes
+        ):
             first[0] = False
             if held is not None:
                 held.set()
@@ -349,6 +352,73 @@ async def _entity_count(rag, name: str) -> int:
     if not result.result_set:
         return 0
     return result.result_set[0][0]
+
+
+def _person_tables_ontology(*, people: str | None):
+    """Person, the table ``guests.csv``, and ``people.csv`` declared as a table
+    of rows, as edges, or (``None``) not at all."""
+    from graphrag_sdk import (
+        Attribute,
+        EndpointMapping,
+        Entity,
+        Ontology,
+        RelationshipMapping,
+        TableMapping,
+    )
+
+    tables = [TableMapping(source="guests.csv", label="Person", key="guest_id", name="name")]
+    if people == "rows":
+        tables.append(
+            TableMapping(source="people.csv", label="Person", key="person_id", name="name")
+        )
+    edges = RelationshipMapping(
+        source="people.csv",
+        start=EndpointMapping("Person", "badge", "person_id"),
+        end=EndpointMapping("Person", "badge", "name"),
+        type="KNOWS",
+        missing_endpoint="skip",  # no Person has a badge
+    )
+    return Ontology(
+        entities=[Entity(label="Person", properties=[Attribute(name="badge", type="STRING")])],
+        tables=tables,
+        relationship_tables=[edges] if people == "edges" else [],
+    )
+
+
+def _propose_people_as_rows(rag) -> None:
+    """Have ``rag`` propose ``people.csv`` as a table of rows, as if it had
+    asked the model. Declaring the file as edges then replaces the proposal."""
+    import dataclasses
+
+    declared = _person_tables_ontology(people="rows").tables[1]
+    rag._natural_mappings["people.csv"] = dataclasses.replace(declared, derived=True)
+
+
+async def _with_a_people_table(factory, tmp_path, *, proposed: bool):
+    """:func:`_names_rag` with ``people.csv`` ingested as rows: Zedrick and
+    Quillon, on the nodes a document naming them writes to as well. Its mapping
+    is declared, or one the SDK ``proposed``. Returns (rag, extraction
+    strategies, the file's path)."""
+    rag, extractor, resolver = _names_rag(factory)
+    await rag.set_ontology(_person_tables_ontology(people=None if proposed else "rows"))
+    if proposed:
+        _propose_people_as_rows(rag)
+    path = tmp_path / "people.csv"
+    path.write_text("person_id,name\n1,Zedrick\n2,Quillon\n")
+    await rag.ingest(str(path))
+    assert await _people_mappings(rag) == (["proposed" if proposed else "declared"], [])
+    assert await _entity_count(rag, "Zedrick") == await _entity_count(rag, "Quillon") == 1
+    return rag, {"extractor": extractor, "resolver": resolver}, path
+
+
+async def _people_mappings(rag) -> tuple[list[str], list[str]]:
+    """The stored mappings of ``people.csv``: as rows, and as edges."""
+    stored = await rag._ontology_store.load()
+    rows = [m for m in stored.tables if m.source == "people.csv"]
+    return (
+        ["proposed" if m.derived else "declared" for m in rows],
+        [m.source for m in stored.relationship_tables],
+    )
 
 
 @pytest.mark.asyncio
@@ -681,6 +751,138 @@ class TestIncrementalUpdateInvariants:
 
         assert await _entity_count(rag, "Zedrick") == 1, "the delete removed b's entity"
         assert await _entity_count(rag, "Quillon") == 0
+
+    @pytest.mark.parametrize("removal", ["drop_table", "declared as edges"])
+    async def test_removing_a_table_waits_for_an_ingest_sharing_its_entity(
+        self, real_falkordb_rag_factory, tmp_path, removal
+    ):
+        """A table goes while b is being ingested; both hold Zedrick. Dropping
+        it, or declaring as edges a file it was proposed for, deletes its
+        Document, whose orphan cleanup must not run while b has written
+        Zedrick but not yet linked him."""
+        import asyncio
+
+        proposed = removal != "drop_table"
+        rag, strategies, _ = await _with_a_people_table(
+            real_falkordb_rag_factory, tmp_path, proposed=proposed
+        )
+        held, removed = asyncio.Event(), asyncio.Event()
+        _hold_after_writing(rag, "Zedrick", removed, held)
+
+        b = asyncio.create_task(
+            rag.ingest(text="Zedrick met Marlowe.", document_id="b", **strategies)
+        )
+        await asyncio.wait_for(held.wait(), timeout=10)
+        try:
+            if proposed:
+                remove = rag.set_ontology(_person_tables_ontology(people="edges"))
+            else:
+                remove = rag.drop_table("people.csv")
+            await asyncio.wait_for(remove, timeout=30)
+        finally:
+            removed.set()
+        await b
+
+        assert await _entity_count(rag, "Zedrick") == 1, "the removal deleted b's entity"
+        assert await _entity_count(rag, "Quillon") == 0, "the table's own row stayed"
+        assert await rag._graph_store.get_document_record("people.csv") is None
+        assert await _people_mappings(rag) == ([], ["people.csv"] if proposed else [])
+
+    async def test_set_ontology_beside_a_table_ingest_does_not_deadlock(
+        self, real_falkordb_rag_factory, tmp_path
+    ):
+        """set_ontology() replaces a proposal while guests.csv is written, and
+        another ingest arrives while it waits. The table's ingest registers its
+        mapping, so it takes the ontology lock inside the writers' lock."""
+        import asyncio
+
+        rag, strategies, _ = await _with_a_people_table(
+            real_falkordb_rag_factory, tmp_path, proposed=True
+        )
+        guests = tmp_path / "guests.csv"
+        guests.write_text("guest_id,name\n1,Zedrick\n")
+        held, removed = asyncio.Event(), asyncio.Event()
+        _hold_after_writing(rag, "Zedrick", removed, held)
+
+        async def declare():
+            try:
+                await rag.set_ontology(_person_tables_ontology(people="edges"))
+            finally:
+                removed.set()
+
+        running = [asyncio.create_task(rag.ingest(str(guests)))]
+        await asyncio.wait_for(held.wait(), timeout=10)
+        running.append(asyncio.create_task(declare()))
+        await asyncio.sleep(0.1)
+        later = rag.ingest(text="Quillon stayed home.", document_id="late", **strategies)
+        running.append(asyncio.create_task(later))
+        await asyncio.wait_for(asyncio.gather(*running), timeout=30)
+
+        assert await _entity_count(rag, "Zedrick") == 1, "the removal deleted the guest"
+        assert await _entity_count(rag, "Quillon") == 1, "the later ingest's entity is gone"
+        assert await _people_mappings(rag) == ([], ["people.csv"])
+
+    async def test_first_use_by_two_ingests_that_replaces_a_proposal_does_not_deadlock(
+        self, real_falkordb_rag_factory, tmp_path
+    ):
+        """A new GraphRAG declares people.csv as edges, and its first two calls
+        are ingests. Setting the ontology up removes the proposal, which needs
+        alone the lock that ingests share."""
+        import asyncio
+
+        first, _, _ = await _with_a_people_table(
+            real_falkordb_rag_factory, tmp_path, proposed=True
+        )
+        rag, extractor, resolver = _names_rag(
+            lambda **kw: real_falkordb_rag_factory(
+                connection=first._conn, ontology=_person_tables_ontology(people="edges"), **kw
+            )
+        )
+        await asyncio.wait_for(
+            asyncio.gather(
+                *(
+                    rag.ingest(text=text, document_id=doc, extractor=extractor, resolver=resolver)
+                    for doc, text in (("a", "Zedrick met Marlowe."), ("b", "Zedrick met Quillon."))
+                )
+            ),
+            timeout=30,
+        )
+        assert await _people_mappings(rag) == ([], ["people.csv"])
+        assert await rag._graph_store.get_document_record("people.csv") is None
+        for name in ("Zedrick", "Quillon", "Marlowe"):
+            assert await _entity_count(rag, name) == 1
+
+    @pytest.mark.parametrize("stored", ["before first use", "after it"])
+    async def test_a_table_ingest_that_replaces_a_proposal_does_not_deadlock(
+        self, real_falkordb_rag_factory, tmp_path, stored
+    ):
+        """Ingesting people.csv as the edges it is declared to be removes the
+        proposal stored for it: as the ontology is set up or, when another
+        GraphRAG stored the proposal later than that, as the ingest registers
+        its mapping, already sharing the writers' lock."""
+        import asyncio
+
+        first, _, path = await _with_a_people_table(
+            real_falkordb_rag_factory, tmp_path, proposed=True
+        )
+        rag, _, _ = _names_rag(
+            lambda **kw: real_falkordb_rag_factory(
+                connection=first._conn, ontology=_person_tables_ontology(people="edges"), **kw
+            )
+        )
+        if stored == "after it":
+            await rag.get_ontology()
+            await first.get_ontology()
+            await first.drop_table("people.csv")
+            _propose_people_as_rows(first)
+            await first.ingest(str(path))
+            assert (await _people_mappings(rag))[0] == ["proposed"]
+
+        await asyncio.wait_for(rag.ingest(str(path)), timeout=30)
+
+        assert await _people_mappings(rag) == ([], ["people.csv"])
+        assert await rag._graph_store.get_document_record("people.csv") is None
+        assert await _entity_count(rag, "Zedrick") == 0
 
     async def test_an_ingest_probes_for_recovery_once(self, real_falkordb_rag_factory):
         """The check made under the writers' lock is Phase 0's own probes, so

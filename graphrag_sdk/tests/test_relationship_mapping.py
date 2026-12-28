@@ -2615,7 +2615,7 @@ class TestOntologyInitializationReentry:
         rag._initialize_ontology = initialize
         await asyncio.wait_for(rag._ensure_ontology_initialized(), timeout=5)
         assert runs == ["initialize"]
-        assert rag._ontology_init_task is None
+        assert rag._ontology_lock_holder is None
 
     async def test_another_task_still_waits_for_initialization(
         self, mock_connection, llm, embedder
