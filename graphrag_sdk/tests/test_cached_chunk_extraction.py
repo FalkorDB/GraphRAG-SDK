@@ -969,10 +969,19 @@ class _ChunkScriptedLLM(MockLLM):
     does not fail a test: ``ainvoke`` retries it, ``abatch_invoke`` turns it
     into a failed chunk and extraction keeps the step-1 entities. So each test
     asserts ``unexpected_calls`` is empty.
+
+    ``relationships`` maps the same phrases to the ``(source, type, target)``
+    facts each of that chunk's answers carries; a chunk left out has none.
     """
 
-    def __init__(self, script: dict[str, list[list[tuple[str, str, str]]]]) -> None:
+    def __init__(
+        self,
+        script: dict[str, list[list[tuple[str, str, str]]]],
+        relationships: dict[str, list[tuple[str, str, str]]] | None = None,
+    ) -> None:
         super().__init__(strict=True)
+        relationships = relationships or {}
+        assert relationships.keys() <= script.keys(), "relationships for an unscripted chunk"
         self._answers = {
             phrase: [
                 json.dumps(
@@ -980,7 +989,10 @@ class _ChunkScriptedLLM(MockLLM):
                         "entities": [
                             {"name": n, "type": t, "description": d} for (n, t, d) in entities
                         ],
-                        "relationships": [],
+                        "relationships": [
+                            {"source": s, "target": o, "type": r, "description": f"{s} {r} {o}"}
+                            for (s, r, o) in relationships.get(phrase, [])
+                        ],
                     }
                 )
                 for entities in answers
@@ -1237,43 +1249,27 @@ class TestCachedUpdateIntegration:
             ExactMatchResolution,
         )
 
-        from .conftest import MockLLM
-
         class _NoLocalNER(EntityExtractor):
             async def extract_entities(self, text, entity_types, source_chunk_id):
                 return []
-
-        def step2(entities, relationships):
-            return json.dumps(
-                {
-                    "entities": [{"name": n, "type": t, "description": d} for n, t, d in entities],
-                    "relationships": [
-                        {"source": s, "target": o, "type": r, "description": f"{s} {r} {o}"}
-                        for s, r, o in relationships
-                    ],
-                }
-            )
 
         alice_acme = [
             ("Alice", "Person", "Engineer"),
             ("Acme Corporation", "Organization", "Tech company"),
         ]
-        llm = MockLLM(
-            responses=[
-                step2(
-                    alice_acme,
-                    [
-                        ("Alice", "WORKS_AT", "Acme Corporation"),
-                        ("Alice", "FOUNDED", "Acme Corporation"),
-                    ],
-                ),
-                step2(
-                    alice_acme + [("Carol", "Person", "Manager")],
-                    [("Alice", "ADVISES", "Acme Corporation")],
-                ),
-                step2([("Dave", "Person", "Manager")], []),
-            ],
-            strict=True,
+        llm = _ChunkScriptedLLM(
+            {
+                "Alice works": [alice_acme],
+                "Carol manages": [alice_acme + [("Carol", "Person", "Manager")]],
+                "Dave now manages": [[("Dave", "Person", "Manager")]],
+            },
+            relationships={
+                "Alice works": [
+                    ("Alice", "WORKS_AT", "Acme Corporation"),
+                    ("Alice", "FOUNDED", "Acme Corporation"),
+                ],
+                "Carol manages": [("Alice", "ADVISES", "Acme Corporation")],
+            },
         )
         extractor = GraphExtraction(llm, entity_extractor=_NoLocalNER())
         rag = real_falkordb_rag_factory(llm=llm, resolver=ExactMatchResolution())
@@ -1299,6 +1295,7 @@ class TestCachedUpdateIntegration:
             extractor=extractor,
         )
 
+        assert llm.unexpected_calls == [], "the LLM was called for an already-extracted chunk"
         assert result.metadata["cache_stats"]["cached_chunks"] == 1
         assert await facts() == ["FOUNDED", "WORKS_AT"]
 
