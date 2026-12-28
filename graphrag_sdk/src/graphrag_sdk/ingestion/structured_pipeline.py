@@ -10,6 +10,7 @@ import hashlib
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 from graphrag_sdk.core.context import Context
@@ -81,16 +82,142 @@ def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._H
     unchanged data to ``update()``'s no-op short circuit.
     """
     digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
-    digest.update(b"\x00columns\x00" + "\x1f".join(columns).encode("utf-8"))
-    digest.update(b"\x00facts\x00" + _FACT_FORMAT.encode("utf-8"))
+    digest.update(_RECORD_HASH_VERSION)
+    digest.update(_frame(b"C", b"".join(_encode_cell(column) for column in columns)))
+    digest.update(_frame(b"X", _FACT_FORMAT.encode("utf-8")))
     return digest
 
 
-def _feed_record(digest: hashlib._Hash, columns: list[str], record: dict[str, Any]) -> None:
-    """Fold one record into a digest, reading columns in declared order."""
-    digest.update(b"\x00row\x00")
-    for column in columns:
-        digest.update(f"{column}={record.get(column, '')}\x1f".encode())
+# Bumped whenever the encoding below changes, so a stored hash from an older
+# encoding can never be mistaken for one from this encoding.
+_RECORD_HASH_VERSION = b"\x00records-v2\x00"
+
+
+def _frame(tag: bytes, payload: bytes) -> bytes:
+    """A tag, the payload's length, then the payload: never ambiguous to concatenate."""
+    return tag + len(payload).to_bytes(8, "big") + payload
+
+
+_CONTAINER_TAGS: dict[type, bytes] = {list: b"L", tuple: b"T", dict: b"D"}
+# A column the record lacks, which record_cells() treats unlike an explicit None.
+_MISSING = _frame(b"M", b"")
+_END = object()
+
+
+def _encode_scalar(value: Any, nested: bool = False) -> bytes:
+    """Encode a value that is not an exact list, tuple or dict.
+
+    ``nested`` marks a value inside a container, where it is rendered by repr().
+    """
+    kind = type(value)
+    if value is None:
+        return _frame(b"N", b"")
+    if kind is bool:
+        return _frame(b"B", b"1" if value else b"0")
+    if kind is int:
+        return _frame(b"I", str(value).encode("ascii"))
+    if kind is float:
+        return _frame(b"F", repr(value).encode("ascii"))
+    if kind is str:
+        return _frame(b"S", value.encode("utf-8", "surrogatepass"))
+    if kind is bytes:
+        return _frame(b"Y", value)
+    if kind is bytearray:
+        return _frame(b"A", bytes(value))
+    # Dates, decimals, subclasses of built-ins (a namedtuple, an OrderedDict)
+    # and loader-specific types: the qualified type keeps "2024-01-02" the date
+    # apart from "2024-01-02" the text. A cell reaches the graph through str()
+    # and the chunk text through format(); a container renders its items through
+    # repr(). So a top-level value keeps str() and format(), skipping a default
+    # repr() that carries a per-instance address, and a nested value keeps str()
+    # and repr(). Each is normalised to an exact str, since a subclass's
+    # __str__ may return itself.
+    name = f"{kind.__module__}.{kind.__qualname__}"
+    texts = [name, str.__str__(str(value))]
+    texts.append(str.__str__(repr(value) if nested else format(value, "")))
+    encoded = b"".join(_frame(b"S", t.encode("utf-8", "surrogatepass")) for t in texts)
+    # A subclass of a built-in can render two values identically while a cast
+    # (float(raw), int(raw), str(raw)) stores them apart, so the underlying
+    # value is kept too, read through the base type's own methods since the
+    # subclass may override them.
+    if isinstance(value, float):
+        encoded += _frame(b"F", float.__repr__(value).encode("ascii"))
+    elif isinstance(value, int):
+        encoded += _frame(b"I", int.__repr__(value).encode("ascii"))
+    elif isinstance(value, str):
+        encoded += _frame(b"S", str.__str__(value).encode("utf-8", "surrogatepass"))
+    elif isinstance(value, (bytes, bytearray)):
+        encoded += _frame(b"Y", bytes(memoryview(value)))
+    return _frame(b"O", encoded)
+
+
+def _encode_cell(value: Any) -> bytes:
+    """Encode a cell for the content hash so that distinct values never collide.
+
+    Each value carries its exact type, and containers carry their structure.
+    Hashing ``str(value)`` alone made the list ``["red", "blue"]`` and the text
+    ``"['red', 'blue']"`` identical, though a LIST column casts them to
+    different elements and the chunk keeps each verbatim, so ``update()``
+    skipped a real change. Length prefixes stop a cell holding a separator from
+    reproducing the next cell. Equal inputs still encode identically, which the
+    no-op short circuit depends on.
+
+    Containers are walked with an explicit stack, so a deeply nested cell
+    cannot exhaust the interpreter's recursion limit.
+    """
+    if type(value) not in _CONTAINER_TAGS:
+        # Most cells are scalars: skip the container walk's setup.
+        return _encode_scalar(value)
+    root: list[bytes] = []
+    # Each open container: its tag, the items still to encode, the encodings
+    # gathered so far, and its id for cycle detection.
+    stack: list[tuple[bytes, Iterator[Any], list[bytes], int]] = []
+    # Open container id -> its depth on the stack.
+    open_depths: dict[int, int] = {}
+
+    def visit(item: Any, parts: list[bytes]) -> None:
+        tag = _CONTAINER_TAGS.get(type(item))
+        if tag is None:
+            parts.append(_encode_scalar(item, nested=bool(stack)))
+        elif id(item) in open_depths:
+            # A self-containing value: mark the cycle rather than looping forever,
+            # naming which enclosing container it points back to by its depth.
+            parts.append(_frame(b"R", str(open_depths[id(item)]).encode("ascii")))
+        else:
+            open_depths[id(item)] = len(stack)
+            items = chain.from_iterable(item.items()) if tag == b"D" else iter(item)
+            stack.append((tag, items, [], id(item)))
+
+    visit(value, root)
+    while stack:
+        tag, items, parts, item_id = stack[-1]
+        nxt = next(items, _END)
+        if nxt is _END:
+            stack.pop()
+            del open_depths[item_id]
+            (stack[-1][2] if stack else root).append(_frame(tag, b"".join(parts)))
+        else:
+            visit(nxt, parts)
+    return root[0]
+
+
+def _encode_columns(columns: list[str]) -> list[tuple[str, bytes]]:
+    """Pair each column with its encoded name, once per batch rather than per row."""
+    return [(column, _encode_cell(column)) for column in columns]
+
+
+def _feed_record(
+    digest: hashlib._Hash, columns: list[tuple[str, bytes]], record: dict[str, Any]
+) -> None:
+    """Fold one record into a digest, reading columns in declared order.
+
+    ``columns`` comes from :func:`_encode_columns`.
+    """
+    cells = b"".join(
+        name + (_encode_cell(record[column]) if column in record else _MISSING)
+        for column, name in columns
+    )
+    digest.update(_frame(b"W", cells))
 
 
 def records_content_hash(batch: RecordBatch, mapping: RecordMapping) -> str:
@@ -102,8 +229,9 @@ def records_content_hash(batch: RecordBatch, mapping: RecordMapping) -> str:
     than duplicating the algorithm.
     """
     digest = _new_record_digest(mapping, batch.columns)
+    columns = _encode_columns(batch.columns)
     for record in batch:
-        _feed_record(digest, batch.columns, record)
+        _feed_record(digest, columns, record)
     return digest.hexdigest()
 
 
@@ -249,31 +377,42 @@ def _fact_name(node_id: str, label: str, name: str | None, key: str) -> str:
     return name
 
 
-def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, str]]) -> None:
+def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, str, str]]) -> None:
     """Write each table edge's ``fact`` from the entities it ends up joining.
 
     Run once every endpoint is final, so a link resolved onto a row of this
     batch or a node already in the graph is named by that entity, not by the
-    key the row carried. A name a row's edges give to entities of two labels —
-    an Organization and a Location both called Paris — is qualified by label,
-    or the two edges would share one text and one vector.
+    key the row carried. ``names`` is ``node_id -> (fact name, label, key)``.
+
+    Two endpoints in the batch must not read the same, or their edges would
+    share one text and one vector. A name given to entities of two labels — an
+    Organization and a Location both called Paris — is qualified by label; a
+    literal name that reads as another entity's key-qualified one — a person
+    called ``John Smith (E-1)`` beside the ambiguous John Smith keyed E-1 — is
+    qualified by its own key.
     """
-    by_row: dict[str, list[GraphRelationship]] = {}
-    for edge in edges:
-        if edge.type == "RELATES":
-            by_row.setdefault(edge.properties["source_chunk_ids"][0], []).append(edge)
-    for row_edges in by_row.values():
-        labels: dict[str, set[str]] = {}
-        for edge in row_edges:
-            for node_id in (edge.start_node_id, edge.end_node_id):
-                name, label = names.get(node_id, (node_id, ""))
-                labels.setdefault(name, set()).add(label)
-        for edge in row_edges:
-            ends = []
-            for node_id in (edge.start_node_id, edge.end_node_id):
-                name, label = names.get(node_id, (node_id, ""))
-                ends.append(f"{name} ({label})" if len(labels[name]) > 1 else name)
-            edge.properties["fact"] = f"({ends[0]}, {edge.properties['rel_type']}, {ends[1]})"
+    relates = [edge for edge in edges if edge.type == "RELATES"]
+    ends = {
+        node_id: names.get(node_id, (node_id, "", ""))
+        for edge in relates
+        for node_id in (edge.start_node_id, edge.end_node_id)
+    }
+    labels: dict[str, set[str]] = {}
+    holders: dict[tuple[str, str], int] = {}
+    for name, label, _ in ends.values():
+        labels.setdefault(name, set()).add(label)
+        holders[(name, label)] = holders.get((name, label), 0) + 1
+    texts: dict[str, str] = {}
+    for node_id, (name, label, key) in ends.items():
+        text = name
+        if holders[(name, label)] > 1 and key and compute_entity_id(name, label) == node_id:
+            text = f"{text} ({key})"
+        texts[node_id] = f"{text} ({label})" if len(labels[name]) > 1 else text
+    for edge in relates:
+        edge.properties["fact"] = (
+            f"({texts[edge.start_node_id]}, {edge.properties['rel_type']}, "
+            f"{texts[edge.end_node_id]})"
+        )
 
 
 def _walk_records(
@@ -979,6 +1118,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # reference to the row's id; the row is where it must stay.
         owned_here = {(label, key) for (label, _), rows in keyed.items() for key, _ in rows}
         resolved: dict[str, str] = {}
+        # Every reference with exactly one graph node behind it, moved or not:
+        # a named node kept under its key-derived id has the reference's id,
+        # and its edges still read its name.
+        matched: dict[str, str] = {}
         by_label: dict[str, list[ReferenceNode]] = {}
         for reference in references:
             if _reference_key(reference) in owned_here:
@@ -999,8 +1142,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     if (label, key) not in result.references_ambiguous:
                         result.references_ambiguous.append((label, key))
                     continue
-                if candidates and candidates[0] != reference.id:
-                    resolved[reference.id] = candidates[0]
+                if candidates:
+                    matched[reference.id] = candidates[0]
+                    if candidates[0] != reference.id:
+                        resolved[reference.id] = candidates[0]
         if result.references_ambiguous:
             logger.warning(
                 "%s: %d foreign key(s) match more than one existing node and were left "
@@ -1009,26 +1154,23 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 len(result.references_ambiguous),
                 ", ".join(f"{label}:{key}" for label, key in result.references_ambiguous),
             )
-        if resolved:
+        if matched:
             # The edge now names the node it lands on, as that node is called;
             # what the row called it is the fallback for a node with no name.
             for label, refs in by_label.items():
-                targets = [resolved[r.id] for r in refs if r.id in resolved]
+                targets = [matched[r.id] for r in refs if r.id in matched]
                 found_names = await self.graph_store.entity_names(label, targets)
                 for reference in refs:
-                    target = resolved.get(reference.id)
+                    target = matched.get(reference.id)
                     if not target:
                         continue
                     name, key = found_names.get(target, (None, None))
+                    key = key or reference.properties["entity_key"]
                     if name:
-                        names[target] = (
-                            _fact_name(
-                                target, label, name, key or reference.properties["entity_key"]
-                            ),
-                            label,
-                        )
+                        names[target] = (_fact_name(target, label, name, key), label, key)
                     elif reference.id in names:
                         names[target] = names[reference.id]
+        if resolved:
             references = [r._replace(id=resolved.get(r.id, r.id)) for r in references]
             for edge in edges:
                 edge.start_node_id = resolved.get(edge.start_node_id, edge.start_node_id)
@@ -1129,8 +1271,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         as unchanged would skip an update that was needed.
         """
         digest = _new_record_digest(mapping, batch.columns)
+        columns = _encode_columns(batch.columns)
         for record in batch:
-            _feed_record(digest, batch.columns, record)
+            _feed_record(digest, columns, record)
         result.content_hash = digest.hexdigest()
 
         chunks: list[TextChunk] = []
@@ -1213,13 +1356,13 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         list[ReferenceNode],
         list[GraphRelationship],
         dict[tuple[str, str], list[tuple[str, str]]],
-        dict[str, tuple[str, str]],
+        dict[str, tuple[str, str, str]],
     ]:
         """Second pass: declared columns become nodes and edges.
 
         Edge ``fact`` texts are left to the caller: an endpoint may still move
         onto a node already in the graph. The last item names every endpoint,
-        ``node_id -> (fact name, label)``, for ``_set_edge_facts``.
+        ``node_id -> (fact name, label, key)``, for ``_set_edge_facts``.
 
         This is why RecordBatch hands over a factory. A one-shot iterator is
         empty by the time this pass runs, and nothing raises.
@@ -1237,9 +1380,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # node, so run() can point placeholders and renamed rows at the id the
         # name now gives them — and only rows this table wrote.
         keyed: dict[tuple[str, str], list[tuple[str, str]]] = {}
-        # node_id -> (rank, fact name, label). A row names its entity better
+        # node_id -> (rank, fact name, label, key). A row names its entity better
         # than a reference does, and a named reference better than a bare key.
-        names: dict[str, tuple[int, str, str]] = {}
+        names: dict[str, tuple[int, str, str, str]] = {}
 
         # An entity's id comes from its NAME — the same derivation a prose mention
         # gets — so a row and a document describing one thing land on one node
@@ -1272,6 +1415,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                         rank,
                         _fact_name(node_id, node.label, display, raw_key),
                         node.label,
+                        raw_key,
                     )
                 if node.reference:
                     # A record that denormalises the referenced entity's name
@@ -1353,7 +1497,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             references,
             edges,
             keyed,
-            {node_id: (name, label) for node_id, (_, name, label) in names.items()},
+            {node_id: (name, label, key) for node_id, (_, name, label, key) in names.items()},
         )
 
     @staticmethod

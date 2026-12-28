@@ -27,8 +27,10 @@ import hashlib
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
+from graphrag_sdk.core.models import DocumentInfo
+from graphrag_sdk.ingestion import structured_pipeline
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
-from graphrag_sdk.ingestion.mapping import record_mapping_for
+from graphrag_sdk.ingestion.loaders.record_loader import RecordBatch, RecordLoaderStrategy
 from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
 
 ORGS = TableMapping(
@@ -1011,6 +1013,44 @@ class TestReSyncingAStructuredSource:
 
         result = await rag.update(path)
         assert result.no_op is True
+
+    async def test_a_typed_value_with_the_same_text_is_a_change(
+        self, real_falkordb_rag_factory, llm, resolver
+    ):
+        """Issue #433: a loader yielding typed values handed over the list
+        ``["red", "blue"]`` and then the string ``"['red', 'blue']"``. Both
+        stringify alike, so the hash said "unchanged" and update() no-opped,
+        though the LIST column casts the string to different elements."""
+        items = TableMapping(
+            source="items.csv",
+            label="Item",
+            key="item_id",
+            name="item_name",
+            properties={"tags": Column("tags", "LIST")},
+            standalone=True,
+        )
+        rows: list[dict] = [{"item_id": "I-1", "item_name": "Alpha", "tags": ["red", "blue"]}]
+
+        class TypedLoader(RecordLoaderStrategy):
+            async def load_records(self, source, ctx):
+                snapshot = [dict(row) for row in rows]
+                return RecordBatch(
+                    open_records=lambda: iter(snapshot),
+                    columns=["item_id", "item_name", "tags"],
+                    document_info=DocumentInfo(uid=source, path=source),
+                )
+
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(items))
+        await rag.ingest("items.csv", record_loader=TypedLoader())
+        assert (await rag.update("items.csv", record_loader=TypedLoader())).no_op is True
+
+        rows[0]["tags"] = "['red', 'blue']"
+        result = await rag.update("items.csv", record_loader=TypedLoader())
+
+        assert result.no_op is False
+        expected = Column("tags", "LIST").cast("['red', 'blue']")
+        assert await _rows(rag, "MATCH (i:Item) RETURN i.items__tags") == [[expected]]
+        assert (await rag.update("items.csv", record_loader=TypedLoader())).no_op is True
 
     async def test_a_changed_mapping_is_not_an_unchanged_source(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
@@ -2092,29 +2132,30 @@ class TestAnEdgeFactFollowsItsRow:
         await rag.close()
 
     async def test_an_unchanged_table_from_before_row_facts_is_rewritten(
-        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path, monkeypatch
     ):
         """A graph written when facts were the mapping aliases holds the hash of
         the same rows; matching it would keep the alias facts forever."""
         rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
         source = tmp_path / "employees.csv"
         path = self._write(source, "Alice Smith")
-        await rag.ingest(path)
-        await rag.finalize()
 
-        # The hash an SDK that wrote alias facts recorded for these rows.
-        columns = self.HEADER.strip().split(",")
-        legacy = hashlib.sha256(record_mapping_for(EMPLOYEES).fingerprint.encode("utf-8"))
-        legacy.update(b"\x00columns\x00" + "\x1f".join(columns).encode("utf-8"))
-        legacy.update(b"\x00row\x00")
-        for column, value in zip(columns, "E-1,Alice Smith,34,Engineer,ORG-42".split(",")):
-            legacy.update(f"{column}={value}\x1f".encode())
+        # Ingested as an SDK that wrote alias facts did: its hash had no fact format.
+        def alias_era_digest(mapping, columns):
+            digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
+            digest.update(structured_pipeline._RECORD_HASH_VERSION)
+            encoded = b"".join(structured_pipeline._encode_cell(column) for column in columns)
+            digest.update(structured_pipeline._frame(b"C", encoded))
+            return digest
+
+        with monkeypatch.context() as patch:
+            patch.setattr(structured_pipeline, "_new_record_digest", alias_era_digest)
+            await rag.ingest(path)
+        await rag.finalize()
         await _rows(
             rag,
-            "MATCH (d:Document) SET d.content_hash = $hash "
-            "WITH d MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() "
             "SET r.fact = '(Person, WORKS_AT, Organization)'",
-            {"hash": legacy.hexdigest()},
         )
 
         result = await rag.update(path)
