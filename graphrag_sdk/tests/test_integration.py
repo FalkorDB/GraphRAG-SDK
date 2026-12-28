@@ -6,6 +6,7 @@ import os
 
 import pytest
 
+from graphrag_sdk.core.exceptions import DatabaseError
 from graphrag_sdk.core.providers import Embedder
 
 from .conftest import falkordb_test_server
@@ -376,6 +377,82 @@ class TestIncrementalUpdateInvariants:
             "Entity orphaned by an update must be removed."
         )
         assert await _entity_count(rag, "Other") == 1
+
+    @pytest.mark.parametrize("content", [b"", b"\xef\xbb\xbf"], ids=["empty", "bom_only"])
+    async def test_update_to_empty_file_clears_document(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, content
+    ):
+        """A file that is empty once decoded (0 bytes, or only a BOM) chunks
+        to nothing. update() to it used to fail at the commit point, because
+        no pending Document was written, and kept the old content."""
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        resolver = ExactMatchResolution()
+        llm = scripted_llm([("Carol", "Person", "Original entity")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        path = tmp_path / "notes.txt"
+        path.write_text("Carol is here.", encoding="utf-8")
+        await rag.ingest(str(path), document_id="doc-A", resolver=resolver)
+        assert await _entity_count(rag, "Carol") == 1
+
+        path.write_bytes(content)
+        result = await rag.update(str(path), document_id="doc-A", resolver=resolver)
+
+        assert result.chunks_indexed == 0
+        assert result.chunks_deleted == 1
+        assert await _entity_count(rag, "Carol") == 0
+        rows = await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'doc-A'}) "
+            "OPTIONAL MATCH (d)-[:PART_OF]->(c:Chunk) "
+            "RETURN d.content_hash IS NOT NULL, count(c)"
+        )
+        assert rows.result_set == [[True, 0]]
+        pending = await rag._graph_store.query_raw(
+            "MATCH (d:Document) WHERE d.id CONTAINS '__pending__' RETURN count(d)"
+        )
+        assert pending.result_set == [[0]]
+        # The recorded hash is the empty text's: the same file is now a no-op.
+        assert (await rag.update(str(path), document_id="doc-A", resolver=resolver)).no_op
+
+    async def test_update_with_no_chunks_from_nonempty_text_keeps_document(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path
+    ):
+        """Non-empty text that a chunker turns into no chunks is not an empty
+        document: update() must fail and keep the old content, without
+        recording the new hash."""
+        from graphrag_sdk.ingestion.chunking_strategies.callable_chunking import (
+            CallableChunking,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        resolver = ExactMatchResolution()
+        llm = scripted_llm([("Carol", "Person", "Original entity")])
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver)
+        path = tmp_path / "notes.txt"
+        path.write_text("Carol is here.", encoding="utf-8")
+        await rag.ingest(str(path), document_id="doc-A", resolver=resolver)
+        old_hash = (
+            await rag._graph_store.query_raw(
+                "MATCH (d:Document {id: 'doc-A'}) RETURN d.content_hash"
+            )
+        ).result_set
+
+        path.write_text("Carol has left.", encoding="utf-8")
+        drop_all = CallableChunking(lambda text: [])
+        with pytest.raises(DatabaseError, match="mark_pending_committed"):
+            await rag.update(str(path), document_id="doc-A", chunker=drop_all, resolver=resolver)
+
+        assert await _entity_count(rag, "Carol") == 1
+        rows = await rag._graph_store.query_raw(
+            "MATCH (d:Document {id: 'doc-A'}) "
+            "OPTIONAL MATCH (d)-[:PART_OF]->(c:Chunk) "
+            "RETURN d.content_hash, count(c)"
+        )
+        assert rows.result_set == [[old_hash[0][0], 1]]
 
     async def test_concurrent_updates_preserve_shared_entity(
         self, real_falkordb_rag_factory, scripted_llm, resolver
@@ -1339,3 +1416,51 @@ class TestIncrementalUpdateInvariants:
         assert result.result_set[0][0] == 1, (
             "writing the same fact twice must still MERGE onto one edge"
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_an_updated_fact_is_re_embedded_by_finalize(real_falkordb_rag_factory, embedder):
+    """#431: update() changes a fact; the next finalize() embeds the new fact."""
+    from graphrag_sdk.core.models import GraphData, GraphNode, GraphRelationship
+    from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
+
+    from .conftest import MockLLM
+
+    class _OneFact(ExtractionStrategy):
+        async def extract(self, chunks, ontology, ctx):
+            data = GraphData()
+            for chunk in chunks.chunks:
+                fact = f"Alice: {chunk.text}"
+                data.nodes += [
+                    GraphNode(id="alice", label="Person", properties={"name": "Alice"}),
+                    GraphNode(id="acme", label="Organization", properties={"name": "Acme"}),
+                ]
+                data.relationships.append(
+                    GraphRelationship(
+                        start_node_id="alice",
+                        end_node_id="acme",
+                        type="RELATES",
+                        properties={
+                            "rel_type": "WORKS_AT",
+                            "fact": fact,
+                            "source_chunk_ids": [chunk.uid],
+                        },
+                    )
+                )
+            return data
+
+    rag = real_falkordb_rag_factory(llm=MockLLM(), resolver=None)
+    await rag.ingest(text="junior engineer at Acme.", document_id="d", extractor=_OneFact())
+    await rag.finalize()
+    await rag.update(text="CEO of Acme.", document_id="d", extractor=_OneFact())
+
+    result = await rag.finalize()
+
+    rows = (
+        await rag._graph_store.query_raw("MATCH ()-[r:RELATES]->() RETURN r.fact, r.embedding")
+    ).result_set
+    assert result.relationships_embedded == 1
+    assert len(rows) == 1
+    assert rows[0][0] == "Alice: CEO of Acme."
+    assert rows[0][1] == pytest.approx(embedder.embed_query("Alice: CEO of Acme."))

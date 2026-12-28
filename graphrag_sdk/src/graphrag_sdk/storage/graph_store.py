@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import unicodedata
 from collections.abc import Sequence
 from typing import Any, NamedTuple
@@ -117,6 +118,16 @@ _JOIN_DESCRIPTION = (
 )
 
 
+# A RELATES write that changes the edge's fact drops its embedding, which was
+# made from the old text: finalize() embeds only edges without one (#431).
+# Runs last, after a relationship-table write may have restored the old fact.
+# A FOREACH, not a WITH ... WHERE: every row must reach the count that follows.
+_DROP_STALE_FACT_EMBEDDING = (
+    " FOREACH (_ IN CASE WHEN coalesce(r.fact, '') <> coalesce(prev_fact, '') "
+    "THEN [1] ELSE [] END | SET r.embedding = null)"
+)
+
+
 def _held(var: str) -> str:
     """What a read returns beside ``description`` for
     :meth:`GraphStore._members`: the piece count and an earlier version's list."""
@@ -124,17 +135,32 @@ def _held(var: str) -> str:
     return f"{{descriptions: {var}.descriptions, {count}: {var}.{count}}}"
 
 
-def _mention_union(props: str) -> str:
+def _reported_count(result: Any, attempted: int) -> int:
+    """The number a write query's ``RETURN`` reports, at most ``attempted``.
+    An aggregate always returns a row, so a reply without a number is from a
+    store that does not count, and is read as everything written. So is no
+    reply at all (``None``), an empty row or a non-finite number, which a
+    custom connection may return."""
+    rows = getattr(result, "result_set", None)
+    row = rows[0] if isinstance(rows, list) and rows else None
+    value = row[0] if isinstance(row, list | tuple) and row else None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return attempted
+    return min(int(value), attempted)
+
+
+def _mention_union(props: str, carry: str = "") -> str:
     """What a mention-edge write does after its MERGE of ``r``: mark an edge
     it creates as this version's (``SAID_VERSION_KEY``; one that existed
     keeps what it had), set the write's ``props``, then combine its spans and
     descriptions with what the edge held, as a merge does
-    (``merge_query.mention_update``)."""
+    (``merge_query.mention_update``). ``carry`` (``", item"``) names a variable
+    the caller reads afterwards."""
     return (
         f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION} "
-        f"WITH r, {props} AS props, coalesce(r.spans, []) AS old_spans, "
+        f"WITH r{carry}, {props} AS props, coalesce(r.spans, []) AS old_spans, "
         f"{description_members('r')} AS old_ds "
-        "WITH r, props, old_spans, "
+        f"WITH r{carry}, props, old_spans, "
         f"{combined_descriptions('old_ds', 'props')} AS all_ds "
         f"SET r += props SET {mention_update('r', 'props')}"
     )
@@ -1238,7 +1264,11 @@ class GraphStore:
                 run's edges look stale to that run's cleanup.
 
         Returns:
-            Number of relationships upserted.
+            Number of relationships upserted. One whose start or end node is
+            not in the graph is not written and not counted. A relationship-table
+            ingest that sees such a shortfall records it in ``incomplete_writes``
+            and skips :meth:`finalize_relationship_snapshot`, so no stale edges
+            are deleted on that run.
         """
         if not relationships:
             return 0
@@ -1253,9 +1283,8 @@ class GraphStore:
         #
         # A relationship-table write also keeps the ``fact`` of an edge a
         # document supports: the table's is one template per mapping, and
-        # replacing the document's left the embedding of the document's text
-        # on an edge whose fact no longer said it (finalize() does not
-        # re-embed an edge that has an embedding).
+        # replacing the document's would leave an edge's fact out of step
+        # with the text its embedding was made from.
         old_snapshot = batch_snapshot = item_snapshot = ""
         if snapshot_property:
             safe_snapshot = sanitize_cypher_label(snapshot_property)
@@ -1357,8 +1386,8 @@ class GraphStore:
             for start in range(0, len(rows), self._BATCH_SIZE):
                 batch = rows[start : start + self._BATCH_SIZE]
                 batch_data = [
-                    {"start_id": sid, "end_id": eid, "properties": props}
-                    for _, sid, eid, props, _ in batch
+                    {"start_id": sid, "end_id": eid, "properties": props, "weight": weight}
+                    for _, sid, eid, props, weight in batch
                 ]
                 src_label, tgt_label = self._REL_LABEL_HINTS.get(
                     rel_type, ("__Entity__", "__Entity__")
@@ -1392,7 +1421,8 @@ class GraphStore:
                         f"     coalesce(r.source_chunk_ids, []) AS old, "
                         f"     coalesce(item.properties.source_chunk_ids, []) AS contrib, "
                         f"     coalesce(r.structured_sources, []) AS old_sources, "
-                        f"     coalesce(item.properties.structured_sources, []) AS sources"
+                        f"     coalesce(item.properties.structured_sources, []) AS sources, "
+                        f"     r.fact AS prev_fact"
                         f"{old_snapshot} "
                         f"SET r += item.properties "
                         f"SET r.source_chunk_ids = old + [c IN contrib WHERE NOT c IN old], "
@@ -1400,6 +1430,7 @@ class GraphStore:
                         f"[s IN sources WHERE NOT s IN old_sources]"
                         f"{batch_piece_count}"
                         f"{batch_snapshot}"
+                        f"{_DROP_STALE_FACT_EMBEDDING}"
                     )
                 elif rel_type == "MENTIONED_IN":
                     # A mention edge is the only record of what its chunk
@@ -1411,7 +1442,7 @@ class GraphStore:
                         f"MATCH (a:`{safe_src}` {{id: item.start_id}}), "
                         f"(b:`{safe_tgt}` {{id: item.end_id}}) "
                         f"MERGE (a)-[r:MENTIONED_IN]->(b) "
-                        f"{_mention_union('item.properties')}"
+                        f"{_mention_union('item.properties', ', item')}"
                     )
                 else:
                     query = (
@@ -1421,9 +1452,20 @@ class GraphStore:
                         f"MERGE (a)-[r:`{safe_rel_type}`]->(b) "
                         f"SET r += item.properties"
                     )
+                # A row whose MATCH finds no endpoint is dropped, not an error.
+                # DISTINCT: one that matches several nodes with its id counts once.
+                query += " WITH DISTINCT item RETURN sum(item.weight)"
+                attempted = sum(weight for *_, weight in batch)
                 try:
-                    await self._conn.query(query, {"batch": batch_data})
-                    count += sum(weight for *_, weight in batch)
+                    result = await self._conn.query(query, {"batch": batch_data})
+                    written = _reported_count(result, attempted)
+                    count += written
+                    if written < attempted:
+                        logger.warning(
+                            f"{attempted - written} of {attempted} [{safe_rel_type}] "
+                            f"relationship(s) not written: no start or end node "
+                            f"({safe_src}→{safe_tgt}) with the given id"
+                        )
                 except Exception as exc:
                     logger.warning(
                         f"Batch upsert failed for [{safe_rel_type}] "
@@ -1452,7 +1494,8 @@ class GraphStore:
                                 f"     coalesce(r.source_chunk_ids, []) AS old, "
                                 f"     coalesce($properties.source_chunk_ids, []) AS contrib, "
                                 f"     coalesce(r.structured_sources, []) AS old_sources, "
-                                f"     coalesce($properties.structured_sources, []) AS sources"
+                                f"     coalesce($properties.structured_sources, []) AS sources, "
+                                f"     r.fact AS prev_fact"
                                 f"{old_snapshot} "
                                 f"SET r += props "
                                 f"SET r.source_chunk_ids = old + "
@@ -1461,6 +1504,7 @@ class GraphStore:
                                 f"[s IN sources WHERE NOT s IN old_sources]"
                                 f"{item_piece_count}"
                                 f"{item_snapshot}"
+                                f"{_DROP_STALE_FACT_EMBEDDING}"
                             )
                         elif rel.type == "MENTIONED_IN":
                             q = (
@@ -1478,8 +1522,14 @@ class GraphStore:
                             )
                         params = {"start_id": sid, "end_id": eid, "properties": props}
                         try:
-                            await self._conn.query(q, params)
-                            count += weight
+                            result = await self._conn.query(f"{q} RETURN count(r)", params)
+                            if _reported_count(result, 1):
+                                count += weight
+                            else:
+                                logger.warning(
+                                    f"Relationship {sid}-[{safe_fb_rel}]->{eid} not written: "
+                                    f"no such start or end node ({safe_fb_src}→{safe_fb_tgt})"
+                                )
                         except Exception as inner_exc:
                             logger.warning(
                                 f"Failed to upsert relationship "

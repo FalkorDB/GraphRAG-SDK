@@ -483,6 +483,14 @@ def test_the_judge_sends_its_concurrency_to_the_llm():
         assert llm.kw["max_concurrency"] == conc
 
 
+@pytest.mark.parametrize("bad", [0, -1, False])
+def test_the_judge_rejects_a_concurrency_below_one(bad):
+    """Rejected at construction: a late error is only logged by dedup, which
+    then merges nothing."""
+    with pytest.raises(ValueError, match="max_concurrency must be >= 1"):
+        LLMJudge(NameOracleLLM(rounds=[[IBM]]), max_concurrency=bad)
+
+
 def test_an_answer_that_is_not_a_clean_partition_is_not_a_verdict():
     for answer in ("SET 1 GROUP: 1, 2, 7", "SET 2 NONE"):
         sim = _sim(judge=NameOracleLLM(rounds=[answer]))
