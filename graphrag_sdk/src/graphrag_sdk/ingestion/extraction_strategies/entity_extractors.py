@@ -329,26 +329,44 @@ _JSON_OPENER = re.compile(r"[\[{]")
 _EMPTY_RESULTS: tuple[Any, ...] = ([], {}, {"entities": []})
 
 
-def _starts_line(text: str, pos: int) -> bool:
-    """Whether only whitespace precedes ``pos`` on its line."""
-    return not text[text.rfind("\n", 0, pos) + 1 : pos].strip()
+def _starts_line(text: str, line_start: int, pos: int) -> bool:
+    """Whether only whitespace precedes ``pos`` on its line, the line also
+    starting at ``line_start``."""
+    i = pos - 1
+    while i >= line_start and text[i] != "\n" and text[i].isspace():
+        i -= 1
+    return i < line_start or text[i] == "\n"
 
 
-def _opens_json(text: str, start: int) -> bool:
-    """Whether the bracket or brace at ``start`` opens JSON rather than a
-    bracketed word: a brace, or a bracket whose content starts with a
-    bracket, a brace or a string (``[{name: Alice}]``, not ``[Person]``)."""
+def _parses_as_json(token: str) -> bool:
+    try:
+        json.loads(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_json_shaped(text: str, start: int, end: int) -> bool:
+    """Whether the closed bracket or brace from ``start`` to ``end`` is
+    malformed JSON rather than a bracketed word: a brace, or a bracket whose
+    content starts with a bracket, a brace or a string (``[{name: Alice}]``),
+    holds a comma (``[Alice, Acme]``, ``[null,]``) or only JSON literals and
+    numbers (``[null null]``); not ``[Person]``."""
     if text[start] == "{":
         return True
-    return text[start + 1 :].lstrip()[:1] in ("[", "{", '"')
+    content = text[start + 1 : end]
+    if content.lstrip()[:1] in ("[", "{", '"') or "," in content:
+        return True
+    return all(_parses_as_json(token) for token in content.split())
 
 
-def _closes(text: str, start: int) -> bool:
-    """Whether the bracket or brace at ``start`` is closed before the end of
-    ``text``, skipping JSON strings. Cut-off JSON never closes."""
+def _closing_index(text: str, start: int) -> int:
+    """Where the bracket or brace at ``start`` is closed, skipping JSON
+    strings, or -1 if it never is: cut-off JSON never closes."""
     depth = 0
     in_string = escaped = False
-    for c in text[start:]:
+    for i in range(start, len(text)):
+        c = text[i]
         if in_string:
             if escaped:
                 escaped = False
@@ -363,8 +381,22 @@ def _closes(text: str, start: int) -> bool:
         elif c in "]}":
             depth -= 1
             if depth == 0:
-                return True
-    return False
+                return i
+    return -1
+
+
+def _is_malformed_piece(text: str) -> bool:
+    """Whether text without brackets to check is malformed JSON: it starts
+    a string, is made up only of JSON literals and numbers, or has a line
+    starting with a closing bracket or brace."""
+    text = text.strip()
+    if not text:
+        return False
+    if text.startswith('"'):
+        return True
+    if all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token):
+        return True
+    return any(line.lstrip()[:1] in ("]", "}") for line in text.splitlines())
 
 
 def _is_prose(text: str) -> bool:
@@ -377,45 +409,42 @@ def _is_prose(text: str) -> bool:
     a line starting with a closing bracket or brace, or holds a bracket or
     brace that opens JSON which does not parse: at the start of a line, never
     closed (``Entities: [{"name": "Al``), or shaped as JSON
-    (``Here you go: [{name: Alice}]``). Complete JSON other than an empty
-    result is not prose either: entities wrapped in text would be lost. A
-    quote or a closed bracketed word inside a sentence is just text.
+    (``Here you go: [{name: Alice}]``, ``Entities: [Alice, Acme]``). Complete
+    JSON other than an empty result is not prose either: entities wrapped in
+    text would be lost. A quote or a closed bracketed word inside a sentence
+    is just text.
     """
+    if _is_malformed_piece(text):
+        return False
     decoder = json.JSONDecoder()
-    # The text around an empty result must be prose in its own right:
-    # ``[]]``, ``[] null`` or ``[] "Alice`` are malformed JSON. Such pieces
-    # are checked from a work list, not by recursion, so a long run of empty
-    # results cannot exhaust the stack.
-    pieces = [text]
-    while pieces:
-        text = pieces.pop()
-        if not text:
-            continue
-        if text.startswith('"'):
-            return False
-        if all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token):
-            return False
-        if any(line.lstrip()[:1] in ("]", "}") for line in text.splitlines()):
-            return False
-        pos = 0
-        while (match := _JSON_OPENER.search(text, pos)) is not None:
-            start = match.start()
-            try:
-                value, pos = decoder.raw_decode(text, start)
-            except json.JSONDecodeError:
-                if (
-                    _starts_line(text, start)
-                    or _opens_json(text, start)
-                    or not _closes(text, start)
-                ):
-                    return False
-                pos = start + 1
-                continue
-            if not any(value == empty for empty in _EMPTY_RESULTS):
+    # The text between empty results must be prose in its own right:
+    # ``[]]``, ``[] null`` or ``[] "Alice`` are malformed JSON. One forward
+    # pass reads each piece once, so a long run of empty results stays linear.
+    piece_start = pos = 0
+    # The furthest end of a bracketed word in the current piece: one that
+    # runs past the next empty result (``No [Person [] here]``) is unclosed.
+    word_end = -1
+    while (match := _JSON_OPENER.search(text, pos)) is not None:
+        start = match.start()
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            if _starts_line(text, piece_start, start):
                 return False
-            pieces += [text[pos:].strip(), text[:start].strip()]
-            break
-    return True
+            close = _closing_index(text, start)
+            if close < 0 or _is_json_shaped(text, start, close):
+                return False
+            word_end = max(word_end, close)
+            pos = start + 1
+            continue
+        if (
+            not any(value == empty for empty in _EMPTY_RESULTS)
+            or word_end >= start
+            or _is_malformed_piece(text[piece_start:start])
+        ):
+            return False
+        piece_start = pos = end
+    return not _is_malformed_piece(text[piece_start:])
 
 
 def _json_type_name(value: Any) -> str:

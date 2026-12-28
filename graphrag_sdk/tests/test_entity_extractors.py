@@ -102,6 +102,9 @@ class TestLLMExtractor:
             "[] null",
             '[] "Alice',
             "null []",
+            "Entities: [Alice, Acme]",
+            "Result: [null,]",
+            "Result: [null null]",
         ],
         ids=[
             "malformed",
@@ -138,6 +141,9 @@ class TestLLMExtractor:
             "literal_after_empty_array",
             "string_after_empty_array",
             "literal_before_empty_array",
+            "unquoted_array_inside_prose",
+            "trailing_comma_array_inside_prose",
+            "literals_array_inside_prose",
         ],
     )
     async def test_unusable_reply_raises(self, reply):
@@ -213,6 +219,27 @@ class TestLLMExtractor:
             except ExtractionError:
                 verdicts.append("failed")
         assert verdicts == ([[], []] if not tail else ["failed", "failed"])
+
+    def test_long_run_of_empty_results_is_read_in_linear_time(self, monkeypatch):
+        """The text between empty results is read once, not rescanned with the
+        rest of the reply each time: parsing runs inside async extraction."""
+        from graphrag_sdk.ingestion.extraction_strategies import entity_extractors
+
+        scanned = []
+        separators = entity_extractors._JSON_SEPARATORS
+
+        class CountingSeparators:
+            def split(self, text):
+                scanned.append(len(text))
+                return separators.split(text)
+
+        monkeypatch.setattr(entity_extractors, "_JSON_SEPARATORS", CountingSeparators())
+        work = []
+        for repeats in (2000, 4000):
+            scanned.clear()
+            assert entity_extractors._is_prose("[]\n" * repeats + "None found.")
+            work.append(sum(scanned))
+        assert work[1] <= 2.5 * work[0]
 
     def test_parse_response_still_returns_empty_on_invalid_json(self):
         """The static parser keeps its lenient contract for existing callers."""

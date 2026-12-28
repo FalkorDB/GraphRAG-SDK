@@ -22,12 +22,14 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
 from graphrag_sdk.core.models import DocumentInfo
+from graphrag_sdk.ingestion import structured_pipeline
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
 from graphrag_sdk.ingestion.loaders.record_loader import RecordBatch, RecordLoaderStrategy
 from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
@@ -2095,6 +2097,93 @@ class TestTheFinalizeReminderCountsTables:
 
         assert result.relationships_written == 1
         assert rag._docs_since_dedup == 0
+
+
+class TestAnEdgeFactFollowsItsRow:
+    """A table edge's ``fact`` names its row's entities, and its vector must say
+    the same thing as the text after a re-sync rewrites it."""
+
+    HEADER = "employee_id,full_name,age,job_title,org_id\n"
+
+    def _write(self, path, name: str) -> str:
+        path.write_text(f"{self.HEADER}E-1,{name},34,Engineer,ORG-42\n", encoding="utf-8")
+        return str(path)
+
+    async def _edge(self, rag):
+        return await _rows(
+            rag,
+            "MATCH (:Person)-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "RETURN r.fact, r.embedding IS NULL",
+        )
+
+    async def test_a_renamed_row_drops_the_vector_of_its_old_fact(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """finalize() only embeds an edge with no embedding, so a vector kept
+        across a rewritten fact would never be replaced."""
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
+        source = tmp_path / "employees.csv"
+        await rag.ingest(self._write(source, "Alice Smith"))
+        await rag.finalize()
+        assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", False]]
+
+        await rag.update(self._write(source, "Alice Jones"))
+
+        assert await self._edge(rag) == [["(Alice Jones, WORKS_AT, ORG-42)", True]]
+        await rag.close()
+
+    async def test_an_unchanged_table_from_before_row_facts_is_rewritten(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path, monkeypatch
+    ):
+        """A graph written when facts were the mapping aliases holds the hash of
+        the same rows; matching it would keep the alias facts forever."""
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
+        source = tmp_path / "employees.csv"
+        path = self._write(source, "Alice Smith")
+
+        # Ingested as an SDK that wrote alias facts did: its hash had no fact format.
+        def alias_era_digest(mapping, columns):
+            digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
+            digest.update(structured_pipeline._RECORD_HASH_VERSION)
+            encoded = b"".join(structured_pipeline._encode_cell(column) for column in columns)
+            digest.update(structured_pipeline._frame(b"C", encoded))
+            return digest
+
+        with monkeypatch.context() as patch:
+            patch.setattr(structured_pipeline, "_new_record_digest", alias_era_digest)
+            await rag.ingest(path)
+        await rag.finalize()
+        await _rows(
+            rag,
+            "MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "SET r.fact = '(Person, WORKS_AT, Organization)'",
+        )
+
+        result = await rag.update(path)
+
+        assert result.no_op is False
+        assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", True]]
+        await rag.close()
+
+    async def test_a_reference_fact_names_the_node_another_table_wrote(
+        self, real_falkordb_rag_factory, llm, resolver, orgs_csv, employees_csv
+    ):
+        """employees.csv carries only ORG-42; orgs.csv already named it."""
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(ORGS, EMPLOYEES)
+        )
+        await rag.ingest(orgs_csv)
+        await rag.ingest(employees_csv)
+
+        facts = await _rows(
+            rag, "MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() RETURN r.fact ORDER BY r.fact"
+        )
+        assert facts == [
+            ["(Alice Smith, WORKS_AT, Acme Corp)"],
+            ["(Bob Jones, WORKS_AT, Acme Corp)"],
+            ["(Carol White, WORKS_AT, Globex)"],
+        ]
+        await rag.close()
 
 
 # ── Renaming or dropping a mapped attribute (issue #434) ──────────
