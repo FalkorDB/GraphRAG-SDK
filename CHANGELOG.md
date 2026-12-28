@@ -144,8 +144,11 @@ mapping sets `name=` (#543).
   allow more time if extraction hit the latency budget. For a batch, the
   hint names only the incomplete files to retry. The
   call still succeeds rather than returning an error, since the document's
-  other writes were made. `GraphRAG.ingest()` still returns without raising;
-  its result gains `metadata["chunks_embedded"]`, the chunks this run
+  other writes were made. For a new document, `GraphRAG.ingest()` still returns
+  without raising; replacing a stored one raises `ExtractionError` when
+  extraction fails, and keeps the stored version
+  ([#541](https://github.com/FalkorDB/GraphRAG-SDK/pull/541)). The result gains
+  `metadata["chunks_embedded"]`, the chunks this run
   embedded, beside `chunks_indexed`, which counts the chunks written to the
   graph. The key is absent when the document was skipped as unchanged, when
   the chunker produced no chunks, or when there is no embedder; read it with
