@@ -1676,6 +1676,8 @@ class TestRemovedDocumentTextLeavesSharedRelationship:
         assert rows[0][0] == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.integration
 class TestIngestOfChangedDocument:
     """``ingest()`` of changed content under an existing id replaces it (#370).
 

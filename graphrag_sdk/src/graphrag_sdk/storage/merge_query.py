@@ -610,7 +610,7 @@ def _move_block(rel_type: str, direction: str, carried: str = _CARRIED) -> str:
             f"{description_members('ex')} AS old_ds, ex IS NULL AS no_ex, "
             f"{_described_fact_head('ex')} AS old_dhead, {_fact_head('ex')} AS old_head, "
             f"{_whole_text('ex')} AS old_whole, ex.fact AS old_fact, ex.embedding AS old_emb, "
-            f"[{', '.join(f'coalesce(ex.{k}, [])' for k in RELATES_SAID_KEYS)}] AS old_said "
+            f"[{', '.join(f'ex.{k}' for k in RELATES_SAID_KEYS)}] AS old_said "
             f"WITH {carried}, e, b, old, old_sources, no_ex, old_dhead, old_head, "
             "old_whole, old_fact, old_emb, old_said, "
             f"{combined_descriptions('old_ds', 'e', cap=False)} AS all_ds "
@@ -638,10 +638,12 @@ def _move_block(rel_type: str, direction: str, carried: str = _CARRIED) -> str:
             "nr.descriptions = CASE WHEN no_ex THEN e.descriptions ELSE null END, "
             "nr.fact = new_fact, "
             # Both edges' records of what each document said: a later delete
-            # of either's document rebuilds the text from what is left.
+            # of either's document rebuilds the text from what is left. An
+            # empty record stays one: it marks text that may be a deleted
+            # document's (``GraphStore.delete_stale_relationships``).
             + "".join(
-                f"nr.{k} = CASE WHEN size(old_said[0]) + size(coalesce(e.{SAID_CHUNKS_KEY}, [])) "
-                f"= 0 THEN null ELSE old_said[{i}] + coalesce(e.{k}, []) END, "
+                f"nr.{k} = CASE WHEN old_said[0] IS NULL AND e.{SAID_CHUNKS_KEY} IS NULL "
+                f"THEN null ELSE coalesce(old_said[{i}], []) + coalesce(e.{k}, []) END, "
                 for i, k in enumerate(RELATES_SAID_KEYS)
             )
             +
