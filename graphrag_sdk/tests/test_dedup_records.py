@@ -500,6 +500,166 @@ async def test_relates_collapse_keeps_survivor_fact_when_duplicate_has_none(grap
     ]
 
 
+async def test_relates_collapse_keeps_what_each_document_said(graph):
+    await graph.query_raw(
+        "CREATE (s:__Entity__:Person {id: 's', name: 'Tim Cook'}), "
+        "(d:__Entity__:Person {id: 'd', name: 'Timothy Cook'}), "
+        "(apple:__Entity__:Organization {id: 'apple', name: 'Apple'}), "
+        "(s)-[:RELATES {rel_type: 'LEADS', fact: 'f1', description: 'd1', "
+        "  source_chunk_ids: ['c1'], said_chunk_ids: ['c1'], said_facts: ['f1'], "
+        "  said_descriptions: ['d1']}]->(apple), "
+        "(d)-[:RELATES {rel_type: 'LEADS', fact: 'f2', description: 'd2', "
+        "  source_chunk_ids: ['c2'], said_chunk_ids: ['c2'], said_facts: ['f2'], "
+        "  said_descriptions: ['d2']}]->(apple), "
+        "(s)-[:RELATES {rel_type: 'OWNS', source_chunk_ids: ['c1']}]->(apple), "
+        "(d)-[:RELATES {rel_type: 'OWNS', source_chunk_ids: ['c2']}]->(apple)"
+    )
+    store = await held(graph)
+    plan_run = await one_absorb_plan(store)
+    assert await absorb(store, graph, plan_run) == APPLIED
+
+    res = await rows(
+        graph,
+        "MATCH (:__Entity__ {id: 's'})-[r:RELATES]->(:__Entity__ {id: 'apple'}) "
+        "RETURN r.rel_type, r.said_chunk_ids, r.said_facts, r.said_descriptions "
+        "ORDER BY r.rel_type",
+    )
+    assert res == [
+        ["LEADS", ["c1", "c2"], ["f1", "f2"], ["d1", "d2"]],
+        ["OWNS", None, None, None],
+    ]
+
+
+@pytest.mark.parametrize("survivor_has_the_edge", [False, True])
+async def test_a_collapse_keeps_the_mark_of_a_deleted_documents_text(graph, survivor_has_the_edge):
+    """An edge an earlier version wrote may keep a deleted document's text,
+    marked by an empty record. Were the mark lost in a collapse, the next
+    write would read the text as the one chunk left's, and deleting that
+    write's document would bring it back."""
+    await graph.query_raw(
+        "CREATE (s:__Entity__:Person {id: 's', name: 'Tim Cook'}), "
+        "(d:__Entity__:Person {id: 'd', name: 'Timothy Cook'}), "
+        "(apple:__Entity__:Organization {id: 'apple', name: 'Apple'}), "
+        "(d)-[:RELATES {rel_type: 'LEADS', fact: 'removed', description: 'removed', "
+        "  source_chunk_ids: ['c1', 'c2']}]->(apple)"
+        + (
+            ", (s)-[:RELATES {rel_type: 'LEADS', fact: 'removed', description: 'removed', "
+            "  source_chunk_ids: ['c1', 'c2']}]->(apple)"
+            if survivor_has_the_edge
+            else ""
+        )
+    )
+    await graph.delete_stale_relationships(["s", "d"], ["c2"])
+    store = await held(graph)
+    plan_run = await one_absorb_plan(store)
+    assert await absorb(store, graph, plan_run) == APPLIED
+    await graph.upsert_relationships(
+        [
+            GraphRelationship(
+                start_node_id="s",
+                end_node_id="apple",
+                type="RELATES",
+                properties={
+                    "rel_type": "LEADS",
+                    "fact": "later",
+                    "description": "later",
+                    "source_chunk_ids": ["c3"],
+                },
+            )
+        ]
+    )
+
+    await graph.delete_stale_relationships(["s"], ["c3"])
+
+    res = await rows(
+        graph, "MATCH ()-[r:RELATES]->() RETURN r.fact, r.description, r.source_chunk_ids"
+    )
+    assert res == [["(Tim Cook, LEADS, Apple)", "", ["c1"]]]
+
+
+async def test_a_delete_after_a_collapse_keeps_what_remaining_documents_said(graph):
+    """A collapse joins both edges' descriptions; a delete takes off only the
+    pieces the removed document alone said, and rebuilds the fact from what
+    is left."""
+    await graph.query_raw(
+        "CREATE (:__Entity__:Person {id: 's', name: 'Tim Cook'}), "
+        "(:__Entity__:Person {id: 'd', name: 'Timothy Cook'}), "
+        "(:__Entity__:Organization {id: 'apple', name: 'Apple'})"
+    )
+
+    def leads(src: str, chunk: str, text: str) -> GraphRelationship:
+        return GraphRelationship(
+            start_node_id=src,
+            end_node_id="apple",
+            type="RELATES",
+            properties={
+                "rel_type": "LEADS",
+                "fact": f"(Tim Cook, LEADS, Apple): {text}",
+                "description": text,
+                "source_chunk_ids": [chunk],
+            },
+        )
+
+    await graph.upsert_relationships([leads("s", "c1", "d1")])
+    await graph.upsert_relationships([leads("s", "c2", "d2")])
+    await graph.upsert_relationships([leads("d", "c3", "d3")])
+    store = await held(graph)
+    plan_run = await one_absorb_plan(store)
+    assert await absorb(store, graph, plan_run) == APPLIED
+    await graph.query_raw("MATCH ()-[r:RELATES]->() SET r.embedding = vecf32([0.5, 0.5])")
+    edge = (
+        "MATCH (:__Entity__ {id: 's'})-[r:RELATES]->() "
+        "RETURN r.fact, r.description, r.description_piece_count, r.embedding IS NULL"
+    )
+    merged = ["(Tim Cook, LEADS, Apple): d2 | d3", "d2 | d3", 2, False]
+    assert await rows(graph, edge) == [merged]
+
+    await graph.delete_stale_relationships(["s"], ["c1"])
+    assert await rows(graph, edge) == [merged]
+
+    await graph.delete_stale_relationships(["s"], ["c2"])
+    assert await rows(graph, edge) == [["(Tim Cook, LEADS, Apple): d3", "d3", None, True]]
+
+
+async def test_a_delete_after_a_collapse_takes_its_text_off_the_joined_fact(graph):
+    """A description-only write replaces a collapse's joined description but
+    not its fact; deleting a document whose text the fact joined still takes
+    that text off the fact."""
+    await graph.query_raw(
+        "CREATE (:__Entity__:Person {id: 's', name: 'Tim Cook'}), "
+        "(:__Entity__:Person {id: 'd', name: 'Timothy Cook'}), "
+        "(:__Entity__:Organization {id: 'apple', name: 'Apple'})"
+    )
+
+    def leads(src: str, chunk: str, text: str) -> GraphRelationship:
+        return GraphRelationship(
+            start_node_id=src,
+            end_node_id="apple",
+            type="RELATES",
+            properties={
+                "rel_type": "LEADS",
+                "fact": f"(Tim Cook, LEADS, Apple): {text}",
+                "description": text,
+                "source_chunk_ids": [chunk],
+            },
+        )
+
+    await graph.upsert_relationships([leads("s", "c1", "d1")])
+    await graph.upsert_relationships([leads("d", "c2", "d2")])
+    store = await held(graph)
+    plan_run = await one_absorb_plan(store)
+    assert await absorb(store, graph, plan_run) == APPLIED
+    partial = leads("s", "c3", "d3")
+    del partial.properties["fact"]
+    await graph.upsert_relationships([partial])
+    edge = "MATCH (:__Entity__ {id: 's'})-[r:RELATES]->() RETURN r.fact, r.description"
+    assert await rows(graph, edge) == [["(Tim Cook, LEADS, Apple): d1 | d2", "d3"]]
+
+    await graph.delete_stale_relationships(["s"], ["c2"])
+
+    assert await rows(graph, edge) == [["(Tim Cook, LEADS, Apple): d1", "d3"]]
+
+
 async def test_a_relates_upsert_after_a_collapse_replaces_the_piece_count(graph):
     """A collapse stores a joined description with its piece count. An upsert
     that replaces the description replaces the count too; one without a
@@ -994,7 +1154,7 @@ async def test_a_table_rekey_fold_keeps_text_only_the_survivors_string_holds(gra
 
 
 async def test_a_rekey_fold_reads_again_when_only_the_count_changed(graph, monkeypatch):
-    """"A | B" without a count is one piece, with one two: a write of the count
+    """ "A | B" without a count is one piece, with one two: a write of the count
     alone between the fold's read and the fold changes what the description
     holds, so the fold reads again instead of writing what the first read saw."""
     await graph.query_raw(

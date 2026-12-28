@@ -11,12 +11,19 @@ from typing import TYPE_CHECKING, Any
 
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.descriptions import (
+    DESCRIPTION_COUNT_KEY,
     LEGACY_LIST_KEY,
     description_piece,
     description_pieces,
     set_description,
 )
-from graphrag_sdk.core.models import GraphData, GraphNode, GraphRelationship, ResolutionResult
+from graphrag_sdk.core.models import (
+    SAID_ENTRY_KEY,
+    GraphData,
+    GraphNode,
+    GraphRelationship,
+    ResolutionResult,
+)
 
 if TYPE_CHECKING:
     from graphrag_sdk.core.providers import LLMInterface
@@ -57,6 +64,20 @@ def description_list(props: dict) -> list[str]:
     which is read instead. Deduplicated, empty pieces dropped.
     """
     return description_pieces(props)
+
+
+def said_entries(props: dict[str, Any]) -> list[list[Any]]:
+    """A RELATES write's ``SAID_ENTRY_KEY`` entries; for a write without
+    them, its own text, once per source chunk (none without text). Folding
+    two writes into one keeps both writes' entries: the folded write's text
+    is only one of them."""
+    if SAID_ENTRY_KEY in props:
+        return list(props[SAID_ENTRY_KEY])
+    fact, description = props.get("fact"), props.get("description")
+    if fact is None and description is None:
+        return []
+    count = props.get(DESCRIPTION_COUNT_KEY) or 0
+    return [[cid, fact, description, count] for cid in props.get("source_chunk_ids") or []]
 
 
 def set_merged_descriptions(survivor: GraphNode, members: list[GraphNode]) -> list[str]:
@@ -568,6 +589,8 @@ def remap_relationships(
     id_remap = flatten_remap(id_remap)
     deduplicated_rels: list[GraphRelationship] = []
     kept: dict[tuple[str, str, str, str], tuple[GraphRelationship, set[Any] | None]] = {}
+    # Each collapsed RELATES key's said entries, extended in place per fold.
+    said: dict[tuple[str, str, str, str], list[list[Any]]] = {}
     for rel in relationships:
         start = id_remap.get(rel.start_node_id, rel.start_node_id)
         end = id_remap.get(rel.end_node_id, rel.end_node_id)
@@ -583,6 +606,14 @@ def remap_relationships(
             deduplicated_rels.append(first)
             continue
         first, seen = kept[rel_key]
+        if rel.type == "RELATES":
+            entries = said.get(rel_key)
+            if entries is None:
+                # Read before the chunk ids below grow: the kept text is the
+                # first edge's only.
+                entries = said[rel_key] = said_entries(first.properties)
+                first.properties = {**first.properties, SAID_ENTRY_KEY: entries}
+            entries += said_entries(rel.properties)
         extra = rel.properties.get("source_chunk_ids")
         if not isinstance(extra, list) or not extra:
             continue
