@@ -269,17 +269,8 @@ def render_record(record: dict[str, Any]) -> str:
     return ", ".join(parts) + "." if parts else ""
 
 
-def _named_ids(
-    batch: RecordBatch,
-    mapping: RecordMapping,
-    resolved: dict[tuple[str, str], str] | None = None,
-) -> dict[str, set[str]]:
-    """Every id a name in the batch derives, with the keys of the rows naming it.
-
-    An id named under two different keys is ambiguous; see below. The map also
-    tells a key standing in for a blank or ambiguous name whose id is already
-    taken: a row keyed ``ab-1`` with no name must not land on the row the name
-    ``AB-1`` identifies.
+def _ambiguous_names(batch: RecordBatch, mapping: RecordMapping) -> set[str]:
+    """The node id of every name the batch gives two different keys.
 
     A name is the entity's identity, so two rows sharing one would become one
     entity — two John Smiths collapsing into a single Person. Those rows keep
@@ -300,50 +291,25 @@ def _named_ids(
     linked to ``E2``. A row and a reference sharing a name under two keys is the
     same collision. The same key under one name twice is one entity named twice,
     not an ambiguity.
-
-    ``resolved`` holds foreign keys already found in the graph. With it given,
-    only names that will be an id are counted and nothing is reported -- the
-    ids reserved, not the ambiguity: a reference resolved there lands on that
-    node, and one to a key this batch writes as a row ends on the row's id,
-    not on its name's.
     """
     keys: dict[str, set[str]] = {}
     names: dict[str, str] = {}
-    rows: set[tuple[str, str]] = set()
-    pointing: list[tuple[str, str, str]] = []
     # (label, key column, name column) for nodes that name what they write; the
     # filter is what lets mypy see the name column is a str below.
-    named = [
-        (node.label, node.key, node.name, node.reference) for node in mapping.nodes if node.name
-    ]
+    named = [(node.label, node.key, node.name) for node in mapping.nodes if node.name]
     if not named:
-        return keys
+        return set()
     for record in batch:
         if not cell_text(record, mapping.anchor.key):
             continue  # skipped by _walk_records: it writes nothing to collide with
-        if resolved is not None:
-            rows.update(
-                (node.label, cell_text(record, node.key))
-                for node in mapping.nodes
-                if not node.reference
-            )
-        for label, key_column, name_column, reference in named:
+        for label, key_column, name_column in named:
             display = cell_text(record, name_column)
             key = record.get(key_column)
             key = "" if key is None else str(key).strip()
             if display and key:
                 node_id = compute_entity_id(display, label)
-                if resolved is not None and reference:
-                    if (label, key) not in resolved:
-                        pointing.append((label, key, node_id))
-                    continue
                 keys.setdefault(node_id, set()).add(key)
                 names.setdefault(node_id, display)
-    if resolved is not None:
-        for label, key, node_id in pointing:
-            if (label, key) not in rows:
-                keys.setdefault(node_id, set()).add(key)
-        return keys
     ambiguous = {node_id for node_id, seen in keys.items() if len(seen) > 1}
     if ambiguous:
         sample = ", ".join(repr(names[node_id]) for node_id in sorted(ambiguous)[:5])
@@ -354,7 +320,7 @@ def _named_ids(
             len(ambiguous),
             sample,
         )
-    return keys
+    return ambiguous
 
 
 def _unique_references(references: list[ReferenceNode]) -> list[ReferenceNode]:
@@ -375,49 +341,6 @@ def _unique_references(references: list[ReferenceNode]) -> list[ReferenceNode]:
 
 def _reference_key(reference: ReferenceNode) -> tuple[str, str]:
     return reference.label, str(reference.properties.get("entity_key", ""))
-
-
-def _collapse_same_key_references(
-    references: list[ReferenceNode],
-    edges: list[GraphRelationship],
-    keyed: dict[tuple[str, str], list[tuple[str, str]]],
-) -> list[ReferenceNode]:
-    """One node per ``(label, key)`` within a batch, however each row named it.
-
-    A reference's id comes from the name the row supplies for it, or from the
-    key when it supplies none. So a citations table whose ``citing`` column
-    carries only an id while its ``cited`` column carries id plus title derives
-    two different ids for the same paper — and a self-referential table
-    (``manager_id`` pointing at rows of the same file) derives one for the row
-    and another for the reference. The lookup against the graph cannot catch
-    either: nothing has been written yet. Without this, a single file raised
-    two placeholders for one key, which the design rules out.
-
-    The row wins when this batch declares the entity, otherwise the reference
-    that names it, otherwise the first bare one. Edges follow the survivor.
-    """
-    canonical: dict[tuple[str, str], str] = {}
-    for (label, _signed_key), rows in keyed.items():
-        for entity_key, node_id in rows:
-            canonical.setdefault((label, entity_key), node_id)
-    for reference in references:
-        key = _reference_key(reference)
-        if reference.name != key[1]:
-            canonical.setdefault(key, reference.id)
-    for reference in references:
-        canonical.setdefault(_reference_key(reference), reference.id)
-
-    remap = {
-        reference.id: canonical[_reference_key(reference)]
-        for reference in references
-        if canonical[_reference_key(reference)] != reference.id
-    }
-    if not remap:
-        return references
-    for edge in edges:
-        edge.start_node_id = remap.get(edge.start_node_id, edge.start_node_id)
-        edge.end_node_id = remap.get(edge.end_node_id, edge.end_node_id)
-    return [reference for reference in references if reference.id not in remap]
 
 
 def _walk_records(
@@ -1108,7 +1031,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         key_ids = await self._key_ids_in_graph(batch, mapping)
         joining = await self._references_joining_documents(batch, mapping)
         resolved = await self._resolve_references(batch, mapping, result, source)
-        nodes, references, edges, keyed = self._map_records(
+        nodes, references, edges, keyed, found = self._map_records(
             batch, mapping, doc_info, result, key_ids, joining, resolved
         )
 
@@ -1120,6 +1043,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 await self.graph_store.reconcile_keyed_identity(label, signed_key, rows)
             )
         result.entities_moved = len(result.identity_moved)
+        references, edges = self._follow_moves(references, edges, found, resolved, result)
 
         # The content hash is what a later ingest of this file short-circuits
         # on, so it is the last thing written, and only when every write before
@@ -1166,6 +1090,43 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         )
         return result
 
+    @staticmethod
+    def _follow_moves(
+        references: list[ReferenceNode],
+        edges: list[GraphRelationship],
+        found: list[tuple[GraphRelationship, bool, tuple[str, str]]],
+        resolved: dict[tuple[str, str], str],
+        result: StructuredIngestionResult,
+    ) -> tuple[list[ReferenceNode], list[GraphRelationship]]:
+        """Point references found in the graph at where the reconciliation left them.
+
+        A foreign key can resolve to a node this table's own row then moves: a
+        node another table keys ``e1`` that this table's re-sync moves to the id
+        its key ``AB-1`` now derives. Left on the old id, the reference raised
+        a placeholder there and the link missed the person. Only the ends that
+        reached the found node follow it, not a row this batch writes at the
+        id it freed.
+        """
+        moved = {
+            key: result.identity_moved[node_id]
+            for key, node_id in resolved.items()
+            if node_id in result.identity_moved
+        }
+        if not moved:
+            return references, edges
+        references = [
+            reference._replace(id=moved.get(_reference_key(reference), reference.id))
+            for reference in references
+        ]
+        for edge, start, key in found:
+            if key in moved and start:
+                edge.start_node_id = moved[key]
+            elif key in moved:
+                edge.end_node_id = moved[key]
+        kept = [edge for edge in edges if edge.start_node_id != edge.end_node_id]
+        result.edges -= len(edges) - len(kept)
+        return references, kept
+
     async def _resolve_references(
         self,
         batch: RecordBatch,
@@ -1187,8 +1148,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         holds that row under last export's id, and the lookup would point the
         reference -- and its edges -- back at it, just before the reconciliation
         moves the row to its new id: measured as Bob reporting to a recreated
-        placeholder of Alice's old name beside the renamed Alice. The collapse
-        in _map_records sends such a reference to the row's id.
+        placeholder of Alice's old name beside the renamed Alice. _map_records
+        sends such a reference to the row's id.
         """
         rows: set[tuple[str, str]] = set()
         wanted: dict[str, dict[str, None]] = {}
@@ -1490,6 +1451,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         list[ReferenceNode],
         list[GraphRelationship],
         dict[tuple[str, str], list[tuple[str, str]]],
+        list[tuple[GraphRelationship, bool, tuple[str, str]]],
     ]:
         """Second pass: declared columns become nodes and edges.
 
@@ -1517,19 +1479,78 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # name should not auto-join either row, and this way it cannot.
         key_ids = key_ids or {}
         resolved = resolved or {}
-        named_ids = _named_ids(batch, mapping)
-        ambiguous = {node_id for node_id, keys in named_ids.items() if len(keys) > 1}
-        # The ids names take: not an ambiguous one, left to the keys, nor one
-        # a reference names but ends elsewhere -- on a node found in the graph
-        # or on this batch's row -- so it keeps no row of this batch off it.
-        reserved = {
-            node_id: keys
-            for node_id, keys in _named_ids(batch, mapping, resolved).items()
-            if node_id not in ambiguous
+        ambiguous = _ambiguous_names(batch, mapping)
+
+        def name_id(label: str, display: str) -> str:
+            node_id = compute_entity_id(display, label) if display else ""
+            return "" if node_id in ambiguous else node_id
+
+        # Every id is final before a node or an edge is built from it. A key's
+        # references are one node, however each row named it: a citations table
+        # whose ``citing`` column carries only an id while ``cited`` adds a title,
+        # or a self-referential ``manager_id``, would otherwise raise two nodes
+        # for one key -- and an edge built on an id the key later gives up
+        # reached the wrong node, or was dropped as a self loop. That node is
+        # this batch's row for the key, else the one found in the graph, else
+        # the first reference that names it, else the first one.
+        rows: dict[tuple[str, str], str] = {}
+        named: dict[tuple[str, str], str] = {}
+        # The ids names take, so a key standing in for a blank or ambiguous name
+        # does not land on another key's: a row keyed ``ab-1`` with no name must
+        # not land on the row the name ``AB-1`` identifies. Only names an id ends
+        # on count -- a reference found in the graph lands there, one to a row
+        # of this batch on the row, and a name its key's first named reference
+        # overrides on that one -- so no other name keeps a row off its node.
+        reserved: dict[str, set[str]] = {}
+        for _index, record, _record_key, _chunk_uid in _walk_records(batch, mapping, doc_info.uid):
+            for node in mapping.nodes:
+                raw_key = cell_text(record, node.key)
+                if not raw_key:
+                    continue
+                key = (node.label, raw_key)
+                display = cell_text(record, node.name)
+                if not node.reference:
+                    rows.setdefault(key, display)
+                    if named_id := name_id(node.label, display):
+                        reserved.setdefault(named_id, set()).add(raw_key)
+                elif key not in named or (
+                    named[key] in ("", raw_key) and display not in ("", raw_key)
+                ):
+                    named[key] = display
+        named = {key: display for key, display in named.items() if key not in rows}
+        for (label, raw_key), display in named.items():
+            node_id = name_id(label, display)
+            if node_id and (label, raw_key) not in resolved:
+                reserved.setdefault(node_id, set()).add(raw_key)
+
+        def key_id(label: str, raw_key: str, reference: bool) -> str:
+            # A key standing in for a name, or a foreign key carrying none.
+            if reference and (label, raw_key) in joining:
+                node_id = compute_entity_id(raw_key, label)
+            else:
+                node_id = key_ids.get((label, raw_key)) or key_entity_id(raw_key, label)
+            if reserved.get(node_id, {raw_key}) != {raw_key}:
+                node_id = key_entity_id(raw_key, label, distinct=True)
+            return node_id
+
+        row_ids = {
+            (label, raw_key): name_id(label, display) or key_id(label, raw_key, False)
+            for (label, raw_key), display in rows.items()
         }
+        reference_ids = {
+            (label, raw_key): resolved.get((label, raw_key))
+            or name_id(label, display)
+            or key_id(label, raw_key, True)
+            for (label, raw_key), display in named.items()
+        }
+        reference_ids.update(row_ids)
+        # Edge ends on a node found in the graph, which the reconciliation may
+        # yet move; see run().
+        found: list[tuple[GraphRelationship, bool, tuple[str, str]]] = []
 
         for _index, record, _record_key, chunk_uid in _walk_records(batch, mapping, doc_info.uid):
             ids: dict[str, str] = {}
+            ends: dict[str, tuple[str, str]] = {}
 
             for node in mapping.nodes:
                 # Stripped, as the row key already is in _walk_records: the id
@@ -1539,38 +1560,31 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 raw_key = cell_text(record, node.key)
                 if not raw_key:
                     continue
-                display = cell_text(record, node.name)
-                node_id = compute_entity_id(display, node.label) if display else ""
-                if node.reference and (node.label, raw_key) in resolved:
-                    node_id = resolved[(node.label, raw_key)]
-                elif not node_id or node_id in ambiguous:
-                    # A key standing in for a name, or a foreign key carrying
-                    # none, must not take the id another key's name derives.
-                    if node.reference and (node.label, raw_key) in joining:
-                        node_id = compute_entity_id(raw_key, node.label)
-                    else:
-                        node_id = key_ids.get((node.label, raw_key)) or key_entity_id(
-                            raw_key, node.label
-                        )
-                    if reserved.get(node_id, {raw_key}) != {raw_key}:
-                        node_id = key_entity_id(raw_key, node.label, distinct=True)
+                key = (node.label, raw_key)
+                if node.reference:
+                    node_id = reference_ids[key]
+                else:
+                    node_id = name_id(node.label, cell_text(record, node.name)) or key_id(
+                        node.label, raw_key, False
+                    )
                 if not node_id:
                     continue
                 ids[node.handle] = node_id
-                if node.reference:
+                if node.reference and key in resolved:
+                    ends[node.handle] = key
+                if node.reference and key in rows:
+                    result.references += 1
+                elif node.reference:
                     # A record that denormalises the referenced entity's name
                     # ("org_id" plus "org_name") can label the stub properly.
                     # Falling back to the raw key would name a node "ORG-42",
                     # which then resolves against nothing and reads as a real
                     # name to whoever queries it.
-                    fallback = raw_key
-                    if node.name:
-                        fallback = cell_text(record, node.name) or raw_key
                     references.append(
                         ReferenceNode(
                             id=node_id,
                             label=node.label,
-                            name=fallback,
+                            name=named[key] or raw_key,
                             properties={
                                 node.signed(node.key_property): raw_key,
                                 # Unsigned and SDK-owned, like is_stub: the value
@@ -1603,6 +1617,8 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                         type="MENTIONED_IN",
                     )
                 )
+                if node.handle in ends:
+                    found.append((edges[-1], True, key))
 
             for edge in mapping.edges:
                 start, end = ids.get(edge.source), ids.get(edge.target)
@@ -1631,9 +1647,12 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     )
                 )
                 result.edges += 1
+                if edge.source in ends:
+                    found.append((edges[-1], True, ends[edge.source]))
+                if edge.target in ends:
+                    found.append((edges[-1], False, ends[edge.target]))
 
-        references = _collapse_same_key_references(references, edges, keyed)
-        return nodes, references, edges, keyed
+        return nodes, references, edges, keyed, found
 
     @staticmethod
     def _node_properties(

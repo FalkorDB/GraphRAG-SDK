@@ -2714,6 +2714,93 @@ class TestDistinctKeysStayDistinctInTheGraph:
             rag, "MATCH (p:Person) RETURN p.id, p.entity_key, p.staff__desk ORDER BY p.entity_key"
         )
         assert rows == [["e1__person", "e1", "D1"], ["bob__person", "e2", "D2"]]
+        links = await _rows(
+            rag,
+            "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) RETURN a.id, b.id",
+        )
+        assert links == [["e1__person", "bob__person"]]
+        mentioned = await _rows(
+            rag,
+            "MATCH (p:Person)-[:MENTIONED_IN]->(c:Chunk {kind:'record'}) WHERE c.desk IS NOT NULL "
+            "RETURN p.id, c.record_key ORDER BY c.record_key, p.id",
+        )
+        assert mentioned == [["bob__person", "e1"], ["e1__person", "e1"], ["bob__person", "e2"]]
+
+    async def test_a_row_key_only_the_surviving_reference_name_reserves(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """The directory holds ``e1`` at ``e1__person``. Staff name the manager
+        ``e2`` both Bob and ``E1``; the reference ends on Bob, so ``E1`` keeps
+        no staff row off the directory's ``e1``."""
+        directory, staff = self._directory_and_staff()
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(directory, staff)
+        )
+        path = tmp_path / "directory.csv"
+        path.write_text("person_id,name\ne1,\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "person_id,name,desk,manager_id,manager_name\ne1,,D1,e2,Bob\ne3,,D3,e2,E1\n",
+            encoding="utf-8",
+        )
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag, "MATCH (p:Person) RETURN p.id, p.entity_key, p.staff__desk ORDER BY p.entity_key"
+        )
+        assert rows == [
+            ["e1__person", "e1", "D1"],
+            ["bob__person", "e2", None],
+            ["e3__person", "e3", "D3"],
+        ]
+        links = await _rows(
+            rag,
+            "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) "
+            "RETURN a.id, b.id ORDER BY a.id",
+        )
+        assert links == [["e1__person", "bob__person"], ["e3__person", "bob__person"]]
+
+    async def test_a_reference_follows_the_shared_node_it_resolved_to(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """Legacy ``ab-1__person`` holds staff's ``AB-1``, and the directory's
+        ``e1`` named ``AB-1`` shares it. Staff's re-sync moves the node to
+        ``AB-1``'s own id, and ``e3``'s manager ``e1`` follows it there."""
+        directory = TableMapping(
+            source="directory.csv", label="Person", key="person_id", name="name"
+        )
+        staff = TableMapping(
+            source="staff.csv",
+            label="Person",
+            key="person_id",
+            links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(directory, staff)
+        )
+        path = tmp_path / "staff.csv"
+        path.write_text("person_id,manager_id\nAB-1,\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        await _rows(rag, "MATCH (p:Person {entity_key: 'AB-1'}) SET p.id = 'ab-1__person'")
+        directory_csv = tmp_path / "directory.csv"
+        directory_csv.write_text("person_id,name\ne1,AB-1\n", encoding="utf-8")
+        await rag.ingest(str(directory_csv))
+        path.write_text("person_id,manager_id\nAB-1,\ne3,e1\n", encoding="utf-8")
+        await rag.update(str(path))
+        rows = await _rows(
+            rag,
+            "MATCH (p:Person) RETURN p.id, p.entity_key, p.staff__person_id, p.is_stub "
+            "ORDER BY p.id",
+        )
+        assert rows == [
+            [key_entity_id("AB-1", "Person"), "AB-1", "AB-1", False],
+            ["e3__person", "e3", "e3", False],
+        ]
+        links = await _rows(
+            rag,
+            "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) RETURN a.id, b.id",
+        )
+        assert links == [["e3__person", key_entity_id("AB-1", "Person")]]
 
     async def test_a_row_key_an_ambiguous_name_derives_keeps_its_node(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
