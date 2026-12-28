@@ -6,7 +6,9 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from graphrag_sdk.core.connection import ConnectionConfig, FalkorDBConnection
 from graphrag_sdk.core.exceptions import (
@@ -491,19 +493,17 @@ class TestDriverErrorsBecomeDatabaseError:
                 conn._ensure_client()
 
     async def test_query_wraps_error_once_retries_are_spent(self):
-        from redis.exceptions import ConnectionError as RedisConnectionError
-
         conn = FalkorDBConnection(ConnectionConfig(retry_count=2, retry_delay=0.001))
         mock_graph = MagicMock()
-        mock_graph.query = AsyncMock(side_effect=RedisConnectionError("Connection reset"))
+        mock_graph.ro_query = AsyncMock(side_effect=RedisConnectionError("Connection reset"))
         conn._driver = MagicMock()
         _skip_version_check(conn)
         conn._graph = mock_graph
 
         with pytest.raises(DatabaseError) as excinfo:
-            await conn.query("MATCH (n) RETURN n")
+            await conn.query("MATCH (n) RETURN n", read_only=True)
 
-        assert mock_graph.query.await_count == 2
+        assert mock_graph.ro_query.await_count == 2
         assert isinstance(excinfo.value.__cause__, RedisConnectionError)
 
     async def test_query_wraps_permanent_error_without_retrying(self):
@@ -886,6 +886,24 @@ def _ro_conn(side_effect, *, retry_count: int = 3):
     conn._breaker = breaker
     conn.config = SimpleNamespace(query_timeout_ms=1000, retry_count=retry_count, retry_delay=0)
     return conn, graph, breaker
+
+
+@pytest.mark.parametrize("error_type", [RedisConnectionError, RedisTimeoutError])
+async def test_lost_write_reply_does_not_repeat_commit(error_type):
+    commits = []
+
+    def commit(cypher, **kwargs):
+        commits.append(cypher)
+        if len(commits) == 1:
+            raise error_type("reply lost")
+
+    conn, _, breaker = _ro_conn(commit)
+    with pytest.raises(DatabaseUnavailableError, match="may have been applied") as excinfo:
+        await conn.query("CREATE (:Item)")
+
+    assert commits == ["CREATE (:Item)"]
+    assert isinstance(excinfo.value.__cause__, error_type)
+    breaker.record_failure.assert_awaited_once()
 
 
 class TestReadOnlyFailFast:

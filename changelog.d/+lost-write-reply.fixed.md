@@ -1,0 +1,1 @@
+**Avoid duplicate Cypher writes after a lost reply** ([#467](https://github.com/FalkorDB/GraphRAG-SDK/issues/467)). A connection loss or socket timeout now raises `DatabaseUnavailableError` warning that the write may have been applied. Queries using `read_only=True` still retry.
