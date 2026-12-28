@@ -395,6 +395,10 @@ class GraphRAG:
         self.ontology = ontology or Ontology()
         self._embedding_dimension = embedding_dimension
         self._config_validated = False
+        self._config_validate_task: asyncio.Task[None] | None = None
+        self._config_validate_loop: asyncio.AbstractEventLoop | None = None
+        self._config_validate_waiters: dict[asyncio.Task[None], set[object]] = {}
+        self._config_validate_generation: int = 0
         # Per-call strategies currently lent the facade's ontology by
         # retrieve(), with how many calls are using each.
         self._lent_ontology: dict[int, int] = {}
@@ -621,7 +625,8 @@ class GraphRAG:
         # mapping against the stored one. Storing the new one first makes that
         # diff compare a mapping against itself, so a dropped column reports as
         # no change and its property stays on every node it was written to.
-        declared_tables = list(self.ontology.tables) or list(loaded.tables)
+        own_tables = self._with_stored_renames(self.ontology.tables, loaded.tables)
+        declared_tables = own_tables or list(loaded.tables)
         declared_relationship_tables = list(self.ontology.relationship_tables) or list(
             loaded.relationship_tables
         )
@@ -646,7 +651,7 @@ class GraphRAG:
                 self._relationship_tables_being_declared = being_declared
                 try:
                     await self._check_the_declaration_before_writing(
-                        list(self.ontology.tables), being_declared, types=types
+                        own_tables, being_declared, types=types
                     )
                 finally:
                     self._relationship_tables_being_declared = []
@@ -715,6 +720,31 @@ class GraphRAG:
             )
 
         self._ontology_initialized = True
+
+    @staticmethod
+    def _with_stored_renames(
+        declared: Sequence[TableMapping], stored: Sequence[TableMapping]
+    ) -> list[TableMapping]:
+        """``declared``, each keeping the ``stored_as`` names its stored mapping has.
+
+        :meth:`rename_attribute` records a rename only in the graph. Without
+        this, the original declaration reads as having dropped the new name,
+        and registering it deletes the values. A ``stored_as`` entry in the
+        declaration itself wins.
+        """
+        by_signature = {mapping.signature: mapping for mapping in stored if mapping.stored_as}
+        result: list[TableMapping] = []
+        for mapping in declared:
+            previous = by_signature.get(mapping.signature)
+            if previous is not None and previous.label == mapping.label:
+                kept = {
+                    prop: name
+                    for prop, name in previous.stored_as.items()
+                    if prop in mapping.properties
+                }
+                mapping = dataclasses.replace(mapping, stored_as={**kept, **mapping.stored_as})
+            result.append(mapping)
+        return result
 
     async def get_ontology(self) -> Ontology:
         """Return the persisted global ontology.
@@ -1084,9 +1114,16 @@ class GraphRAG:
         the rename, and a collision with an existing attribute would
         overwrite values on the data graph.
 
+        A table mapping that writes ``old_name`` is updated to write
+        ``new_name`` (see ``TableMapping.stored_as``), so re-ingests and later
+        instances use the new name, including instances given the original
+        declaration as ``ontology=``.
+
         Refused while a relationship table resolves an endpoint by
         ``old_name``: its stored mapping still names the old key. Drop the
-        relationship table first with :meth:`drop_table`.
+        relationship table first with :meth:`drop_table`. Also refused for a
+        property that holds a table's row key or link key, and for a
+        ``new_name`` that a table cannot write (not an identifier, or reserved).
 
         v1: entity owners only. Relation-attribute evolution raises
         ``NotImplementedError`` — workaround is ``delete_all()`` followed by
@@ -1119,9 +1156,16 @@ class GraphRAG:
             [(owner_label, old_name)],
             f"rename_attribute({owner_label!r}, {old_name!r}, {new_name!r})",
         )
+        mappings = self._table_mappings_after(
+            owner_label,
+            old_name,
+            new_name,
+            f"rename_attribute({owner_label!r}, {old_name!r}, {new_name!r})",
+        )
         nodes_touched = await self._graph_store.rename_node_property(
             owner_label, old_name, new_name
         )
+        await self._replace_table_mappings(mappings)
         await self._ontology_store.rename_property_label(kind, owner_label, old_name, new_name)
         logger.info(
             "rename_attribute %s.%s → %s: %d nodes touched",
@@ -1131,6 +1175,46 @@ class GraphRAG:
             nodes_touched,
         )
         return await self._refresh_global_ontology()
+
+    def _table_mappings_after(
+        self, label: str, name: str, new_name: str | None, action: str
+    ) -> list[TableMapping]:
+        """The table mappings that write ``label.name``, as ``action`` leaves them.
+
+        Each one writes ``new_name`` instead, or nothing when it is ``None``.
+        Raises, before anything is written, if ``name`` is a key or a table
+        cannot write ``new_name``.
+        """
+        changed: list[TableMapping] = []
+        for mapping in self._global_ontology.tables:
+            keys = {(n.label, n.signed(n.key_property)) for n in record_mapping_for(mapping).nodes}
+            if (label, name) in keys:
+                raise ValueError(
+                    f"Cannot {action}: {mapping.source!r} stores its row key or a link key "
+                    f"as {label}.{name} and would write it again on the next ingest. "
+                    f"drop_table({mapping.source!r}) first."
+                )
+            if mapping.label != label:
+                continue
+            for prop in mapping.typed_properties:
+                if mapping.signed_name(prop) != name:
+                    continue
+                properties = dict(mapping.properties)
+                stored_as = dict(mapping.stored_as)
+                stored_as.pop(prop, None)
+                if new_name is None:
+                    del properties[prop]
+                elif new_name != f"{mapping.signature}__{prop}":
+                    stored_as[prop] = new_name
+                changed.append(
+                    dataclasses.replace(mapping, properties=properties, stored_as=stored_as)
+                )
+        return changed
+
+    async def _replace_table_mappings(self, mappings: list[TableMapping]) -> None:
+        for mapping in mappings:
+            await self._ontology_store.replace_table_mapping(mapping)
+            self._natural_mappings.pop(os.path.basename(os.path.normpath(mapping.source)), None)
 
     async def rename_relation(self, old: str, new: str) -> Ontology:
         """Rename a relation type. Recreates every ``[:old]`` edge as
@@ -1167,8 +1251,14 @@ class GraphRAG:
         the two steps leaves the data graph already cleaned and a retry
         completes the ontology side.
 
+        A table mapping that writes ``name`` stops declaring that property, so
+        re-ingests and later instances leave it out. The column stays in the
+        source file. A declaration passed as ``ontology=`` still wins over the
+        stored mapping, so update it in your code too.
+
         Refused while a relationship table resolves an endpoint by ``name``;
-        drop the relationship table first with :meth:`drop_table`.
+        drop the relationship table first with :meth:`drop_table`. Also refused
+        for a property that holds a table's row key or link key.
 
         v1: entity owners only. Relation-attribute evolution raises
         ``NotImplementedError`` — workaround is ``delete_all()`` followed by
@@ -1186,7 +1276,11 @@ class GraphRAG:
         self._refuse_removing_an_endpoint_key(
             [(owner_label, name)], f"drop_attribute({owner_label!r}, {name!r})"
         )
+        mappings = self._table_mappings_after(
+            owner_label, name, None, f"drop_attribute({owner_label!r}, {name!r})"
+        )
         nodes_touched = await self._graph_store.drop_node_property(owner_label, name)
+        await self._replace_table_mappings(mappings)
         await self._ontology_store.drop_entity_property(owner_label, name)
         logger.info("drop_attribute %s.%s: %d nodes touched", owner_label, name, nodes_touched)
         return await self._refresh_global_ontology()
@@ -1381,7 +1475,7 @@ class GraphRAG:
             entities_deleted += deleted.entities_deleted
         touched, released = await self._retract_table(mapping)
         for label, property_name in self._signed_properties_of(mapping):
-            await self._ontology_store.drop_entity_property(label, property_name)
+            await self._undeclare_table_property(mapping, label, property_name)
         await self._ontology_store.drop_table_mapping(mapping.source)
         self._natural_mappings.pop(os.path.basename(os.path.normpath(source)), None)
         self._mapping_changes.discard(mapping.source)
@@ -1493,6 +1587,40 @@ class GraphRAG:
             None,
         )
 
+    async def _drop_table_property(
+        self,
+        mapping: TableMapping,
+        label: str,
+        property_name: str,
+        ids: Sequence[str] | None = None,
+    ) -> int:
+        """Remove one property ``mapping`` wrote from the nodes of ``label``.
+
+        A ``<signature>__`` name can only be this table's. A name from
+        ``stored_as`` can be on other nodes too, so it is removed only from
+        nodes holding the table's row key.
+        """
+        having = None
+        if not property_name.startswith(f"{mapping.signature}__"):
+            row = record_mapping_for(mapping).nodes[0]
+            having = row.signed(row.key_property)
+        return await self._graph_store.drop_node_property(
+            label, property_name, ids=ids, having=having
+        )
+
+    async def _undeclare_table_property(
+        self, mapping: TableMapping, label: str, property_name: str
+    ) -> None:
+        """Take a property ``mapping`` wrote out of the ontology.
+
+        A ``stored_as`` name stays declared while other nodes still hold it.
+        """
+        if not property_name.startswith(
+            f"{mapping.signature}__"
+        ) and await self._graph_store.has_node_property(label, property_name):
+            return
+        await self._ontology_store.drop_entity_property(label, property_name)
+
     @staticmethod
     def _signed_properties_of(mapping: TableMapping) -> list[tuple[str, str]]:
         """Every ``(label, property)`` the table writes under its signature.
@@ -1541,9 +1669,7 @@ class GraphRAG:
         touched = released = 0
         for scope in scopes:
             for label, property_name in self._signed_properties_of(mapping):
-                touched += await self._graph_store.drop_node_property(
-                    label, property_name, ids=scope
-                )
+                touched += await self._drop_table_property(mapping, label, property_name, ids=scope)
             for node in own.nodes:
                 peers = [n for other in others for n in other.nodes if n.label == node.label]
                 released += await self._graph_store.release_entity_keys(
@@ -2168,6 +2294,9 @@ class GraphRAG:
         self._vector_store._id_indices_ensured = False
         # The __GraphRAGConfig__ node is gone too; re-validate next time.
         self._config_validated = False
+        self._config_validate_generation += 1
+        self._config_validate_task = None
+        self._config_validate_loop = None
         # Force re-registration of self.ontology next call.
         self._ontology_initialized = False
 
@@ -2981,9 +3110,14 @@ class GraphRAG:
         before = set(self._signed_properties_of(previous))
         after = set(self._signed_properties_of(mapping))
         still_declared = record_mapping_for(mapping).nodes
-        for label, property_name in sorted(before - after):
-            touched = await self._graph_store.drop_node_property(label, property_name)
-            await self._ontology_store.drop_entity_property(label, property_name)
+        # stored_as names first: finding their nodes takes the row key, which
+        # this loop may be about to remove.
+        prefix = f"{previous.signature}__"
+        for label, property_name in sorted(
+            before - after, key=lambda pair: (pair[1].startswith(prefix), pair)
+        ):
+            touched = await self._drop_table_property(previous, label, property_name)
+            await self._undeclare_table_property(previous, label, property_name)
             if touched:
                 # WARNING, not INFO: this is the one place a redeclaration
                 # deletes data, and INFO never reaches an unconfigured logger.
@@ -5718,6 +5852,12 @@ class GraphRAG:
         except Exception:
             logger.debug("Failed to write graph config node", exc_info=True)
 
+    @staticmethod
+    def _consume_task_exception(task: asyncio.Task[None]) -> None:
+        """Mark an unawaited background validation task's exception as retrieved."""
+        if not task.cancelled():
+            task.exception()
+
     async def _validate_graph_config(self, *, ctx: Context | None = None) -> None:
         """Check that the current embedder matches the graph's stored config.
 
@@ -5731,6 +5871,10 @@ class GraphRAG:
            Catches the case where a fresh graph (no config node) was built
            with a mismatched dim before any error surfaces.
 
+        Concurrent callers on the same event loop share a single in-flight
+        validation task (single-flight) so neither normal startup nor a
+        transient outage triggers N redundant or serialized calls.
+
         Raises ``ConfigError`` on confirmed mismatch. Transient probe
         failures (network, auth) are logged at DEBUG and skipped — the
         underlying error will surface during the actual ingest/retrieve
@@ -5739,9 +5883,77 @@ class GraphRAG:
         if self._config_validated:
             return
 
+        timeout: float | None = None
+        if ctx is not None:
+            ctx.ensure_budget("graph config query")
+            if ctx.latency_budget_ms is not None:
+                timeout = ctx.provider_timeout_seconds("graph config validation")
+
+        waiter = object()
+        loop = asyncio.get_running_loop()
+        task = self._config_validate_task
+        if task is None or task.done() or self._config_validate_loop is not loop:
+            gen = self._config_validate_generation
+            task = loop.create_task(
+                self._run_validate_graph_config(gen, creator_ctx=ctx, creator_waiter=waiter)
+            )
+            task.add_done_callback(self._consume_task_exception)
+            self._config_validate_task = task
+            self._config_validate_loop = loop
+
+        self._config_validate_waiters.setdefault(task, set()).add(waiter)
         try:
-            if ctx is not None:
-                ctx.ensure_budget("graph config query")
+            if timeout is not None:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            else:
+                await asyncio.shield(task)
+        except asyncio.TimeoutError as exc:
+            assert ctx is not None and ctx.latency_budget_ms is not None
+            raise LatencyBudgetExceededError(
+                f"Latency budget exceeded waiting for graph config validation "
+                f"(elapsed={ctx.elapsed_ms:.1f}ms, budget={ctx.latency_budget_ms:.1f}ms)"
+            ) from exc
+        finally:
+            waiters = self._config_validate_waiters.get(task)
+            if waiters is not None:
+                waiters.discard(waiter)
+                if not waiters:
+                    self._config_validate_waiters.pop(task, None)
+                    if not task.done():
+                        if self._config_validate_task is task:
+                            self._config_validate_task = None
+                            self._config_validate_loop = None
+                        task.cancel()
+
+    async def _run_validate_graph_config(
+        self,
+        generation: int,
+        *,
+        creator_ctx: Context | None = None,
+        creator_waiter: object | None = None,
+    ) -> None:
+        """Execute one shared validation attempt and clear the in-flight slot."""
+        try:
+            validated = await self._validate_graph_config_once(
+                creator_ctx=creator_ctx,
+                creator_waiter=creator_waiter,
+            )
+            if validated and self._config_validate_generation == generation:
+                self._config_validated = True
+        finally:
+            if self._config_validate_task is asyncio.current_task():
+                self._config_validate_task = None
+                self._config_validate_loop = None
+
+    async def _validate_graph_config_once(
+        self,
+        *,
+        creator_ctx: Context | None = None,
+        creator_waiter: object | None = None,
+    ) -> bool:
+        """Run config query + embedder probe once (unbudgeted); return True if validated."""
+
+        try:
             try:
                 # Read-only: on a graph that was never written, a plain
                 # query would create the key.
@@ -5779,22 +5991,25 @@ class GraphRAG:
         except Exception:
             # Don't mark as validated on transient failures — retry next call.
             logger.debug("Failed to validate graph config", exc_info=True)
-            return
+            return False
 
         # Probe the embedder once: confirm it produces vectors of the
         # configured dimension. Catches user error like
         # ``embedding_dimension=256`` paired with a 1536-dim model.
-        if ctx is not None:
-            ctx.ensure_budget("graph config embedder probe")
+        # Only short-circuit on the creator's budget when no other caller is
+        # waiting; the probe itself always runs unbudgeted so a short-budget
+        # caller cannot trigger EmbeddingTimeoutError and skip dim validation
+        # for concurrent waiters.
+        current_task = asyncio.current_task()
+        if (
+            creator_ctx is not None
+            and creator_waiter is not None
+            and current_task is not None
+            and self._config_validate_waiters.get(current_task) == {creator_waiter}
+        ):
+            creator_ctx.ensure_budget("graph config embedder probe")
         try:
-            probe = await self.embedder.aembed_query(
-                "dim_check",
-                timeout=(
-                    ctx.provider_timeout_seconds("graph config embedder probe")
-                    if ctx is not None
-                    else None
-                ),
-            )
+            probe = await self.embedder.aembed_query("dim_check", timeout=None)
         except LatencyBudgetExceededError:
             raise
         except Exception:
@@ -5803,7 +6018,7 @@ class GraphRAG:
             # the dim check for this instance. Return so the next call
             # retries the probe once the underlying issue clears.
             logger.debug("Embedder probe failed; skipping dim check", exc_info=True)
-            return
+            return False
         else:
             if not probe:
                 # Empty list / None means the embedder produced nothing for
@@ -5824,7 +6039,7 @@ class GraphRAG:
                     f"embedder to produce {self._embedding_dimension} dims."
                 )
 
-        self._config_validated = True
+        return True
 
     # ── Answer Post-processing ─────────────────────────────────
 

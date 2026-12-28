@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.models import DocumentInfo
+from graphrag_sdk.core.models import DocumentInfo, GraphRelationship
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import compute_entity_id
 from graphrag_sdk.ingestion.loaders.record_loader import CsvRecordLoader, RecordBatch
 from graphrag_sdk.ingestion.mapping import (
@@ -31,6 +31,8 @@ from graphrag_sdk.ingestion.mapping import (
 )
 from graphrag_sdk.ingestion.structured_pipeline import (
     StructuredIngestionPipeline,
+    _fact_name,
+    _set_edge_facts,
     record_cells,
     record_chunk_uid,
     records_content_hash,
@@ -529,6 +531,52 @@ class TestStructuredIngest:
             "(John Smith (E-1), WORKS_AT, Acme Corp)",
             "(John Smith (E-2), WORKS_AT, Acme Corp)",
         ]
+
+    @pytest.mark.parametrize(
+        "ends",
+        [
+            # Organization "Paris (Location)" reads as the Location called Paris.
+            [
+                ("Paris", "Organization", "ORG-1"),
+                ("Paris", "Location", "LOC-1"),
+                ("Paris (Location)", "Organization", "ORG-2"),
+            ],
+            # A Location literally called what the Organization Paris becomes.
+            [
+                ("Paris", "Organization", "ORG-1"),
+                ("Paris", "Location", "LOC-1"),
+                ("Paris (Organization)", "Location", "LOC-2"),
+            ],
+            # E-9's key-qualified name is E-5's literal one.
+            [
+                ("John Smith", "Person", "E-1"),
+                ("John Smith", "Person", "E-2"),
+                ("John Smith (E-1)", "Person", "E-9"),
+                ("John Smith (E-1) (E-9)", "Person", "E-5"),
+            ],
+        ],
+    )
+    def test_no_two_endpoints_read_the_same_once_qualified(self, ends):
+        """Qualifying one name can land it on another; the final texts decide."""
+        shared = [(name, label) for name, label, _ in ends]
+        names = {}
+        for name, label, key in ends:
+            # An ambiguous name keeps its entities under their keys, as a row does.
+            unique = shared.count((name, label)) == 1
+            node_id = compute_entity_id(name if unique else key, label)
+            names[node_id] = (_fact_name(node_id, label, name, key), label, key)
+        edges = [
+            GraphRelationship(
+                start_node_id="alice",
+                end_node_id=node_id,
+                type="RELATES",
+                properties={"rel_type": "ASSOCIATED_WITH"},
+            )
+            for node_id in names
+        ]
+        _set_edge_facts(edges, {**names, "alice": ("Alice", "Person", "E-0")})
+        facts = [edge.properties["fact"] for edge in edges]
+        assert len(set(facts)) == len(facts), facts
 
     async def test_a_reference_fact_names_a_graph_node_kept_under_its_key(
         self, employees_csv, ctx: Context

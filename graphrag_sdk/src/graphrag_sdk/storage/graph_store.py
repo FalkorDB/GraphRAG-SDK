@@ -116,14 +116,6 @@ _JOIN_DESCRIPTION = (
     f"n.{DESCRIPTION_COUNT_KEY} = {description_count_of('d_all')}, n.descriptions = null"
 )
 
-# A RELATES write that changes an edge's ``fact`` takes the vector of the old
-# text off it: embed_relationships only embeds an edge with no embedding, so a
-# kept one would go on matching what the edge no longer says.
-_DROP_STALE_FACT_EMBEDDING = (
-    " SET r.embedding = CASE WHEN prev_fact IS NULL OR prev_fact = r.fact "
-    "THEN r.embedding ELSE null END"
-)
-
 
 # A RELATES write that changes the edge's fact drops its embedding, which was
 # made from the old text: finalize() embeds only edges without one (#431).
@@ -2849,9 +2841,16 @@ class GraphStore:
         return int(rows[0][0] or 0), int(rows[0][1] or 0)
 
     async def drop_node_property(
-        self, label: str, prop: str, *, ids: Sequence[str] | None = None
+        self,
+        label: str,
+        prop: str,
+        *,
+        ids: Sequence[str] | None = None,
+        having: str | None = None,
     ) -> int:
         """Remove ``prop`` from every node carrying ``label``, or from ``ids`` only.
+
+        ``having`` also restricts it to the nodes that hold that property.
 
         Returns the number of nodes touched.
         """
@@ -2860,6 +2859,8 @@ class GraphStore:
         if ids is not None and not ids:
             return 0
         scope, params = self._id_scope(ids)
+        if having is not None:
+            scope += f" AND n.`{sanitize_cypher_label(having)}` IS NOT NULL"
         r = await self._conn.query(
             f"MATCH (n:`{safe_label}`) WHERE n.`{safe_prop}` IS NOT NULL{scope} "
             f"REMOVE n.`{safe_prop}` "
@@ -2867,6 +2868,15 @@ class GraphStore:
             params,
         )
         return r.result_set[0][0] if r.result_set else 0
+
+    async def has_node_property(self, label: str, prop: str) -> bool:
+        """Whether any node carrying ``label`` holds ``prop``."""
+        safe_label = sanitize_cypher_label(label)
+        safe_prop = sanitize_cypher_label(prop)
+        r = await self._conn.query(
+            f"MATCH (n:`{safe_label}`) WHERE n.`{safe_prop}` IS NOT NULL RETURN n.id LIMIT 1"
+        )
+        return bool(r.result_set)
 
     @staticmethod
     def _id_scope(ids: Sequence[str] | None) -> tuple[str, dict[str, Any] | None]:

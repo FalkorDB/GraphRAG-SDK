@@ -94,6 +94,8 @@ class NodeMapping:
     tables describing one entity write ``hr__age`` and ``finance__age`` rather
     than racing on ``age``.
     """
+    stored_as: dict[str, str] = field(default_factory=dict)
+    """Properties written under an exact name; see ``TableMapping.stored_as``."""
 
     def __post_init__(self) -> None:
         if not self.label or not self.label.strip():
@@ -131,7 +133,7 @@ class NodeMapping:
         """
         if not self.signature or prop in RESERVED_PROPERTY_NAMES:
             return prop
-        return f"{self.signature}__{prop}"
+        return self.stored_as.get(prop, f"{self.signature}__{prop}")
 
     @property
     def key_property(self) -> str:
@@ -371,6 +373,10 @@ class RecordMapping:
             parts.append(
                 f"node({node.handle}|{node.label}|{node.key}|{node.name or ''}"
                 f"|{'ref' if node.reference else 'own'}|{columns})"
+            )
+            parts.extend(
+                f"stored_as({node.handle}|{prop}|{stored})"
+                for prop, stored in sorted(node.stored_as.items())
             )
         for edge in sorted(self.edges, key=lambda e: (e.type, e.source, e.target)):
             columns = ",".join(
@@ -669,4 +675,6 @@ def record_mapping_for(mapping: TableMapping) -> RecordMapping:
         description=mapping.description,
         signature=mapping.signature,
     )
+    # The subject comes first; link targets declare no properties.
+    nodes[0].stored_as = dict(mapping.stored_as)
     return RecordMapping(nodes=nodes, edges=edges)
