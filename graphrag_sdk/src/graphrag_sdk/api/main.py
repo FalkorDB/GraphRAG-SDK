@@ -2543,7 +2543,8 @@ class GraphRAG:
             ctx: Execution context.
 
         Returns:
-            ``IngestionResult`` for a single document,
+            ``IngestionResult`` for a single document (its subclass
+            ``UpdateResult`` when changed content replaced a stored one),
             ``StructuredIngestionResult`` for an entity-anchored table, or
             ``RelationshipIngestionResult`` for a relationship-only table. For a list of sources,
             ``list[IngestionResult | Exception]`` aligned by index — each slot
