@@ -334,6 +334,15 @@ def _starts_line(text: str, pos: int) -> bool:
     return not text[text.rfind("\n", 0, pos) + 1 : pos].strip()
 
 
+def _opens_json(text: str, start: int) -> bool:
+    """Whether the bracket or brace at ``start`` opens JSON rather than a
+    bracketed word: a brace, or a bracket whose content starts with a
+    bracket, a brace or a string (``[{name: Alice}]``, not ``[Person]``)."""
+    if text[start] == "{":
+        return True
+    return text[start + 1 :].lstrip()[:1] in ("[", "{", '"')
+
+
 def _closes(text: str, start: int) -> bool:
     """Whether the bracket or brace at ``start`` is closed before the end of
     ``text``, skipping JSON strings. Cut-off JSON never closes."""
@@ -366,10 +375,11 @@ def _is_prose(text: str) -> bool:
     or malformed JSON: a reply that starts a string, is made up only of JSON
     literals and numbers (``nul``, ``null null``, ``1, 2``, ``null,``), has
     a line starting with a closing bracket or brace, or holds a bracket or
-    brace that opens JSON which does not parse, either at the start of a line
-    or never closed (``Entities: [{"name": "Al``). Complete JSON other than
-    an empty result is not prose either: entities wrapped in text would be
-    lost. A quote or a closed bracket inside a sentence is just text.
+    brace that opens JSON which does not parse: at the start of a line, never
+    closed (``Entities: [{"name": "Al``), or shaped as JSON
+    (``Here you go: [{name: Alice}]``). Complete JSON other than an empty
+    result is not prose either: entities wrapped in text would be lost. A
+    quote or a closed bracketed word inside a sentence is just text.
     """
     if not text:
         return True
@@ -386,7 +396,7 @@ def _is_prose(text: str) -> bool:
         try:
             value, pos = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
-            if _starts_line(text, start) or not _closes(text, start):
+            if _starts_line(text, start) or _opens_json(text, start) or not _closes(text, start):
                 return False
             pos = start + 1
             continue
