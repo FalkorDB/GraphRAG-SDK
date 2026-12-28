@@ -325,19 +325,74 @@ def _is_json_scalar_token(token: str) -> bool:
     return _JSON_NUMBER_PREFIX.fullmatch(token) is not None
 
 
-def _is_prose(text: str) -> bool:
-    """Whether a reply that is not JSON is free text rather than cut-off JSON.
+_JSON_OPENER = re.compile(r"[\[{]")
+_EMPTY_RESULTS: tuple[Any, ...] = ([], {}, {"entities": []})
 
-    Empty text is prose. Text holding a bracket, brace or quote, or made up
-    only of JSON literals and numbers, alone or joined by JSON punctuation
-    (``nul``, ``null null``, ``1, 2``, ``null,``), is cut-off or malformed
-    JSON, not a statement.
+
+def _starts_line(text: str, pos: int) -> bool:
+    """Whether only whitespace precedes ``pos`` on its line."""
+    return not text[text.rfind("\n", 0, pos) + 1 : pos].strip()
+
+
+def _closes(text: str, start: int) -> bool:
+    """Whether the bracket or brace at ``start`` is closed before the end of
+    ``text``, skipping JSON strings. Cut-off JSON never closes."""
+    depth = 0
+    in_string = escaped = False
+    for c in text[start:]:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth -= 1
+            if depth == 0:
+                return True
+    return False
+
+
+def _is_prose(text: str) -> bool:
+    """Whether a reply that is not JSON as a whole still means "no entities".
+
+    Empty text and free text are; so is a complete empty result (``[]``,
+    ``{}``, ``{"entities": []}``) with text around it. Not prose, as cut-off
+    or malformed JSON: a reply that starts a string, is made up only of JSON
+    literals and numbers (``nul``, ``null null``, ``1, 2``, ``null,``), has
+    a line starting with a closing bracket or brace, or holds a bracket or
+    brace that opens JSON which does not parse, either at the start of a line
+    or never closed (``Entities: [{"name": "Al``). Complete JSON other than
+    an empty result is not prose either: entities wrapped in text would be
+    lost. A quote or a closed bracket inside a sentence is just text.
     """
     if not text:
         return True
-    if any(c in text for c in '[]{}"'):
+    if text.startswith('"'):
         return False
-    return not all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token)
+    if all(_is_json_scalar_token(token) for token in _JSON_SEPARATORS.split(text) if token):
+        return False
+    if any(line.lstrip()[:1] in ("]", "}") for line in text.splitlines()):
+        return False
+    decoder = json.JSONDecoder()
+    pos = 0
+    while (match := _JSON_OPENER.search(text, pos)) is not None:
+        start = match.start()
+        try:
+            value, pos = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            if _starts_line(text, start) or not _closes(text, start):
+                return False
+            pos = start + 1
+            continue
+        if not any(value == empty for empty in _EMPTY_RESULTS):
+            return False
+    return True
 
 
 def _json_type_name(value: Any) -> str:
@@ -1034,8 +1089,9 @@ class LLMExtractor(EntityExtractor):
         The prompt asks for a JSON array; an object holding it under
         ``entities`` is accepted too. An empty reply, an empty object, or
         prose with no JSON in it ("There are no entities in this text."), is
-        read as no entities: a chunk without entities answers that way on
-        every retry.
+        read as no entities, as is a complete empty result with text around
+        it (``[]`` then a sentence): a chunk without entities answers that way
+        on every retry.
         Raises ``ValueError`` for anything else: malformed, cut off at the
         output limit (a cut-off array, string or literal does not parse, nor
         does a code fence with nothing or part of a ``json`` tag after it),

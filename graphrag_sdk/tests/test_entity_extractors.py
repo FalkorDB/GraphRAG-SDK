@@ -91,6 +91,10 @@ class TestLLMExtractor:
             "1, 2",
             "]",
             "}",
+            '[{"name": "Al',
+            '{"entities": [',
+            "Here you go:\n[{name: Alice}]",
+            'Found: [{"name": "Alice", "type": "Person"}] in the text.',
         ],
         ids=[
             "malformed",
@@ -116,6 +120,10 @@ class TestLLMExtractor:
             "numbers_with_comma",
             "closing_bracket",
             "closing_brace",
+            "cut_off_name",
+            "cut_off_object",
+            "malformed_json_on_own_line",
+            "entities_inside_prose",
         ],
     )
     async def test_unusable_reply_raises(self, reply):
@@ -141,6 +149,11 @@ class TestLLMExtractor:
             "1 entity found.",
             "0 entities",
             "Note: none, sorry.",
+            'No entities of type "Person" were found.',
+            "No [Person] entities here.",
+            "[]\nThere are no entities in this text.",
+            'Here is the result: {"entities": []} (nothing found)',
+            "```json\n[]\n```\nNo entities found.",
         ],
         ids=[
             "array",
@@ -152,6 +165,11 @@ class TestLLMExtractor:
             "prose_starting_with_number",
             "prose_number_then_word",
             "prose_with_punctuation",
+            "prose_with_quote",
+            "prose_with_brackets",
+            "array_then_prose",
+            "object_inside_prose",
+            "fenced_array_then_prose",
         ],
     )
     async def test_reply_without_entities_returns_empty(self, reply):

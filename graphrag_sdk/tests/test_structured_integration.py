@@ -22,10 +22,14 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
+from graphrag_sdk.core.models import DocumentInfo
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import DEFAULT_ENTITY_TYPES
+from graphrag_sdk.ingestion.loaders.record_loader import RecordBatch, RecordLoaderStrategy
 from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
 
 ORGS = TableMapping(
@@ -1008,6 +1012,44 @@ class TestReSyncingAStructuredSource:
 
         result = await rag.update(path)
         assert result.no_op is True
+
+    async def test_a_typed_value_with_the_same_text_is_a_change(
+        self, real_falkordb_rag_factory, llm, resolver
+    ):
+        """Issue #433: a loader yielding typed values handed over the list
+        ``["red", "blue"]`` and then the string ``"['red', 'blue']"``. Both
+        stringify alike, so the hash said "unchanged" and update() no-opped,
+        though the LIST column casts the string to different elements."""
+        items = TableMapping(
+            source="items.csv",
+            label="Item",
+            key="item_id",
+            name="item_name",
+            properties={"tags": Column("tags", "LIST")},
+            standalone=True,
+        )
+        rows: list[dict] = [{"item_id": "I-1", "item_name": "Alpha", "tags": ["red", "blue"]}]
+
+        class TypedLoader(RecordLoaderStrategy):
+            async def load_records(self, source, ctx):
+                snapshot = [dict(row) for row in rows]
+                return RecordBatch(
+                    open_records=lambda: iter(snapshot),
+                    columns=["item_id", "item_name", "tags"],
+                    document_info=DocumentInfo(uid=source, path=source),
+                )
+
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(items))
+        await rag.ingest("items.csv", record_loader=TypedLoader())
+        assert (await rag.update("items.csv", record_loader=TypedLoader())).no_op is True
+
+        rows[0]["tags"] = "['red', 'blue']"
+        result = await rag.update("items.csv", record_loader=TypedLoader())
+
+        assert result.no_op is False
+        expected = Column("tags", "LIST").cast("['red', 'blue']")
+        assert await _rows(rag, "MATCH (i:Item) RETURN i.items__tags") == [[expected]]
+        assert (await rag.update("items.csv", record_loader=TypedLoader())).no_op is True
 
     async def test_a_changed_mapping_is_not_an_unchanged_source(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
@@ -2053,3 +2095,148 @@ class TestTheFinalizeReminderCountsTables:
 
         assert result.relationships_written == 1
         assert rag._docs_since_dedup == 0
+
+
+# ── Renaming or dropping a mapped attribute (issue #434) ──────────
+
+
+_STAFF = TableMapping(
+    source="employees.csv",
+    label="Person",
+    key="employee_id",
+    name="full_name",
+    properties={"age": Column("age", "INTEGER")},
+    standalone=True,
+)
+
+
+def _write_staff(path, age: int) -> str:
+    path.write_text(f"employee_id,full_name,age\nE-1,Alice,{age}\n", encoding="utf-8")
+    return str(path)
+
+
+async def _alice(rag) -> dict:
+    result = await rag._conn.query("MATCH (p:Person {name: 'Alice'}) RETURN properties(p)")
+    return result.result_set[0][0]
+
+
+async def _person_attributes(rag) -> set[str]:
+    ontology = await rag.get_ontology()
+    person = next(e for e in ontology.entities if e.label == "Person")
+    return {p.name for p in person.properties}
+
+
+@pytest.mark.parametrize("new_name", ["years", "employees__years"])
+async def test_a_renamed_table_attribute_stays_renamed_on_reopen(
+    real_falkordb_rag_factory, llm, tmp_path, new_name
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.rename_attribute("Person", "employees__age", new_name)
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), connection=first._conn.config
+    )
+    await reopened.ingest(_write_staff(csv, 31))
+
+    alice = await _alice(reopened)
+    assert alice[new_name] == 31
+    assert "employees__age" not in alice
+    attributes = await _person_attributes(reopened)
+    assert new_name in attributes
+    assert "employees__age" not in attributes
+
+
+async def test_a_dropped_table_attribute_stays_dropped_on_reopen(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.drop_attribute("Person", "employees__age")
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), connection=first._conn.config
+    )
+    await reopened.ingest(_write_staff(csv, 31))
+
+    assert "employees__age" not in await _alice(reopened)
+    assert "employees__age" not in await _person_attributes(reopened)
+
+
+@pytest.mark.parametrize("new_name", ["years", "employees__years"])
+async def test_a_rename_survives_reopening_with_the_original_declaration(
+    real_falkordb_rag_factory, llm, tmp_path, caplog, new_name
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.rename_attribute("Person", "employees__age", new_name)
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=ExactMatchResolution(),
+        ontology=Ontology(tables=[_STAFF]),
+        connection=first._conn.config,
+    )
+    attributes = await _person_attributes(reopened)
+
+    assert (await _alice(reopened))[new_name] == 30
+    assert "no longer declares" not in caplog.text
+    assert new_name in attributes
+    assert "employees__age" not in attributes
+
+    await reopened.ingest(_write_staff(csv, 31))
+
+    alice = await _alice(reopened)
+    assert alice[new_name] == 31
+    assert "employees__age" not in alice
+
+
+async def test_drop_table_leaves_a_renamed_property_on_other_nodes(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    rag = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await rag.ingest(_write_staff(tmp_path / "employees.csv", 30))
+    await rag.rename_attribute("Person", "employees__age", "age")
+    await rag._conn.query("CREATE (:Person:__Entity__ {id: 'bob', name: 'Bob', age: 50})")
+
+    await rag.drop_table("employees.csv")
+
+    result = await rag._conn.query("MATCH (p:Person) RETURN p.name, p.age")
+    ages = dict(result.result_set)
+    assert ages["Bob"] == 50
+    assert ages.get("Alice") is None
+    assert "age" in await _person_attributes(rag)
+
+
+async def test_removing_a_renamed_column_from_the_declaration_leaves_other_nodes(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(tmp_path / "employees.csv", 30))
+    await first.rename_attribute("Person", "employees__age", "age")
+    await first._conn.query("CREATE (:Person:__Entity__ {id: 'bob', name: 'Bob', age: 50})")
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=ExactMatchResolution(),
+        ontology=Ontology(tables=[replace(_STAFF, properties={}, stored_as={})]),
+        connection=first._conn.config,
+    )
+    await reopened.get_ontology()
+
+    result = await reopened._conn.query("MATCH (p:Person) RETURN p.name, p.age")
+    ages = dict(result.result_set)
+    assert ages == {"Alice": None, "Bob": 50}

@@ -343,6 +343,41 @@ class TestMalformedExtractionReplyStaysRetryable:
         record = await rag._graph_store.get_document_record("doc-A")
         assert record is not None and record.content_hash
 
+    @pytest.mark.parametrize(
+        "reply",
+        ['No entities of type "Person" were found.', "[]\nThere are no entities in this text."],
+        ids=["prose_with_quote", "array_then_prose"],
+    )
+    async def test_update_with_no_entities_reply_certifies_document(
+        self, real_falkordb_rag_factory, reply
+    ):
+        """A chunk answered with "no entities" in words around a quote or an
+        empty array is a chunk without entities: update() records the hash
+        and a second update of the same text is a no-op, not an error."""
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import (
+            GraphExtraction,
+        )
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import (
+            ExactMatchResolution,
+        )
+
+        llm = _SwitchableLLM(reply, json.dumps({"entities": [], "relationships": []}))
+        rag = real_falkordb_rag_factory(llm=llm, resolver=ExactMatchResolution())
+        extractor = GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm))
+        await rag.ingest(text="The weather is mild.", document_id="doc-A", extractor=extractor)
+
+        result = await rag.update(
+            text="The weather is cold today.", document_id="doc-A", extractor=extractor
+        )
+        assert result.metadata["extraction"]["failed_chunks"] == []
+        record = await rag._graph_store.get_document_record("doc-A")
+        assert record is not None and record.content_hash
+        again = await rag.update(
+            text="The weather is cold today.", document_id="doc-A", extractor=extractor
+        )
+        assert again.no_op
+
 
 @pytest.mark.asyncio
 @pytest.mark.integration

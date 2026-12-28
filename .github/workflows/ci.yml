@@ -22,6 +22,13 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of its previous commit. Every
+# other run (push, nightly, manual) has a group of its own, so none is ever
+# cancelled or skipped: record-coverage must see every push to main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   lint:
     name: Lint
@@ -58,7 +65,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]"
+      # 3.12 runs the suite once, under coverage; the other versions without.
       - name: Run tests
+        if: matrix.python-version != '3.12'
         run: python -m pytest tests/ -q
       - name: Run tests with coverage (3.12 only)
         if: matrix.python-version == '3.12'
