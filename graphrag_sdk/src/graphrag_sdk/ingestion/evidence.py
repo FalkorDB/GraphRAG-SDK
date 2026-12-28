@@ -23,11 +23,16 @@ _REACH = 180
 #: Joins two windows of one chunk that do not touch.
 WINDOW_JOIN = " … "
 
-# A sentence ends at ., ! or ? followed by whitespace; at a blank line; or at a
+#: Where a sentence ends, here and in the default chunker: at a mark followed by
+#: whitespace, or at a CJK mark, which needs none. The marks and closing quotes
+#: or brackets right after a CJK mark belong to its sentence (！！！, 。」).
+SENTENCE_END = r"[.!?।॥؟۔](?=\s)|[。！？｡][。！？｡!?」』｣”’）)】》〉〕］\]｝]*"
+
+# A sentence ends at SENTENCE_END; at a blank line; or at a
 # line break that starts a new block (a list item, a table row, a heading). A
 # single line break inside a paragraph does not end it: PDFs and e-mails wrap
 # lines mid-sentence.
-_END = re.compile(r"[.!?](?=\s)|\n[ \t]*\n|\n(?=[ \t]*(?:[-*•|#>]|\d+[.)]\s))")
+_END = re.compile(SENTENCE_END + r"|\n[ \t]*\n|\n(?=[ \t]*(?:[-*•|#>]|\d+[.)]\s))")
 
 
 def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:

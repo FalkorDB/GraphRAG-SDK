@@ -1,5 +1,7 @@
 """Evidence cut from a chunk around spans (ingestion/evidence.py)."""
 
+import pytest
+
 from graphrag_sdk.ingestion.evidence import (
     evidence_text,
     find_spans,
@@ -256,3 +258,21 @@ def test_a_span_given_twice_is_kept_once():
 
 def test_a_zero_cap_gives_nothing():
     assert evidence_text("Alice runs Acme.", [(0, 5)], max_chars=0) == ""
+
+
+def test_evidence_stops_at_unspaced_sentence_boundaries():
+    text = "今天下雨。明天晴天！后天呢？"
+    assert evidence_text(text, find_spans(text, "明天晴天")) == "明天晴天！"
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "sentence"),
+    [
+        ("今天天气太好了！！！明天去公园散步。", "天气", "今天天气太好了！！！"),
+        ("今天天气太好了！！！明天去公园散步。", "公园", "明天去公园散步。"),
+        ("他说：「今天下雨。」然后走了。", "今天", "他说：「今天下雨。」"),
+        ("他说：「今天下雨。」然后走了。", "然后", "然后走了。"),
+    ],
+)
+def test_evidence_keeps_a_cjk_sentence_closing_punctuation(text, name, sentence):
+    assert evidence_text(text, find_spans(text, name)) == sentence
