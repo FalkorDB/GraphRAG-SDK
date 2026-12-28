@@ -371,7 +371,7 @@ def _is_prose(text: str) -> bool:
     """Whether a reply that is not JSON as a whole still means "no entities".
 
     Empty text and free text are; so is a complete empty result (``[]``,
-    ``{}``, ``{"entities": []}``) with text around it. Not prose, as cut-off
+    ``{}``, ``{"entities": []}``) with prose around it. Not prose, as cut-off
     or malformed JSON: a reply that starts a string, is made up only of JSON
     literals and numbers (``nul``, ``null null``, ``1, 2``, ``null,``), has
     a line starting with a closing bracket or brace, or holds a bracket or
@@ -402,6 +402,9 @@ def _is_prose(text: str) -> bool:
             continue
         if not any(value == empty for empty in _EMPTY_RESULTS):
             return False
+        # The text around an empty result must be prose in its own right:
+        # ``[]]``, ``[] null`` or ``[] "Alice`` are malformed JSON.
+        return _is_prose(text[:start].strip()) and _is_prose(text[pos:].strip())
     return True
 
 

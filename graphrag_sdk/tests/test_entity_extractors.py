@@ -97,6 +97,11 @@ class TestLLMExtractor:
             'Found: [{"name": "Alice", "type": "Person"}] in the text.',
             'Entities: [{"name": "Alice",}]',
             "Here you go: [{name: Alice}]",
+            "[]]",
+            '{"entities": []}}',
+            "[] null",
+            '[] "Alice',
+            "null []",
         ],
         ids=[
             "malformed",
@@ -128,6 +133,11 @@ class TestLLMExtractor:
             "entities_inside_prose",
             "malformed_json_inside_prose",
             "unquoted_json_inside_prose",
+            "stray_bracket_after_empty_array",
+            "stray_brace_after_empty_object",
+            "literal_after_empty_array",
+            "string_after_empty_array",
+            "literal_before_empty_array",
         ],
     )
     async def test_unusable_reply_raises(self, reply):
