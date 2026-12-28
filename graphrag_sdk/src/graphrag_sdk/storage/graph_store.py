@@ -202,6 +202,22 @@ _DESCRIPTION_SUMMARY_PROMPT = (
 _INDEX_READY_WAIT_S = 60.0
 
 
+def left_in_place(label: str, key: str, node_id: str, held: Any) -> bool:
+    """Whether reconciling ``key`` leaves its row's node at ``node_id`` in place.
+
+    True when the node, at an id ``key`` derives (plain or with its digest),
+    holds another spelling of it as ``entity_key``: a node two keys collapsed
+    onto before #420. See :meth:`GraphStore.reconcile_keyed_identity`.
+    """
+    key_id = compute_entity_id(key, label)
+    return (
+        isinstance(held, str)
+        and held != key
+        and compute_entity_id(held) == compute_entity_id(key)
+        and (node_id == key_id or node_id.startswith(f"{key_id}#"))
+    )
+
+
 class GraphStore:
     """Unified graph data access layer for FalkorDB.
 
@@ -717,13 +733,7 @@ class GraphStore:
         # share because both rows name it still follows a rename.
         owned: dict[str, list[str]] = {}
         for new_id, key, old_id, held in getattr(signed, "result_set", None) or []:
-            key_id = compute_entity_id(key, label)
-            if (
-                isinstance(held, str)
-                and held != key
-                and compute_entity_id(held) == compute_entity_id(key)
-                and (old_id == key_id or old_id.startswith(f"{key_id}#"))
-            ):
+            if left_in_place(label, key, old_id, held):
                 continue
             ids = owned.setdefault(new_id, [])
             if old_id not in ids:
@@ -2869,9 +2879,16 @@ class GraphStore:
         return int(rows[0][0] or 0), int(rows[0][1] or 0)
 
     async def drop_node_property(
-        self, label: str, prop: str, *, ids: Sequence[str] | None = None
+        self,
+        label: str,
+        prop: str,
+        *,
+        ids: Sequence[str] | None = None,
+        having: str | None = None,
     ) -> int:
         """Remove ``prop`` from every node carrying ``label``, or from ``ids`` only.
+
+        ``having`` also restricts it to the nodes that hold that property.
 
         Returns the number of nodes touched.
         """
@@ -2880,6 +2897,8 @@ class GraphStore:
         if ids is not None and not ids:
             return 0
         scope, params = self._id_scope(ids)
+        if having is not None:
+            scope += f" AND n.`{sanitize_cypher_label(having)}` IS NOT NULL"
         r = await self._conn.query(
             f"MATCH (n:`{safe_label}`) WHERE n.`{safe_prop}` IS NOT NULL{scope} "
             f"REMOVE n.`{safe_prop}` "
@@ -2887,6 +2906,15 @@ class GraphStore:
             params,
         )
         return r.result_set[0][0] if r.result_set else 0
+
+    async def has_node_property(self, label: str, prop: str) -> bool:
+        """Whether any node carrying ``label`` holds ``prop``."""
+        safe_label = sanitize_cypher_label(label)
+        safe_prop = sanitize_cypher_label(prop)
+        r = await self._conn.query(
+            f"MATCH (n:`{safe_label}`) WHERE n.`{safe_prop}` IS NOT NULL RETURN n.id LIMIT 1"
+        )
+        return bool(r.result_set)
 
     @staticmethod
     def _id_scope(ids: Sequence[str] | None) -> tuple[str, dict[str, Any] | None]:

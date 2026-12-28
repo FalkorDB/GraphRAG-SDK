@@ -22,6 +22,8 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from graphrag_sdk import Column, Entity, Link, Ontology, TableMapping
@@ -2580,3 +2582,252 @@ class TestDistinctKeysStayDistinctInTheGraph:
             ["e1", key_entity_id("ACME CORP", "Organization"), None],
         ]
         assert await _rows(rag, "MATCH (o:Organization) RETURN count(o)") == [[3]]
+
+    async def test_another_table_keying_a_legacy_node_exactly_joins_it(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """Legacy ``AB-1`` at ``ab-1__part`` is the same key another table now
+        writes: that row joins the node, and stays on it once the owning table
+        re-syncs and moves it to the exact id."""
+        catalog = TableMapping(
+            source="catalog.csv",
+            label="Part",
+            key="part_no",
+            properties={"colour": Column("colour")},
+            standalone=True,
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, catalog)
+        )
+        parts = await self._legacy_ab1(rag, tmp_path)
+        path = tmp_path / "catalog.csv"
+        path.write_text("part_no,colour\nAB-1,red\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        query = "MATCH (p:Part) RETURN p.id, p.entity_key, p.parts__price, p.catalog__colour"
+        assert await _rows(rag, query) == [["ab-1__part", "AB-1", 20, "red"]]
+
+        exact = [[key_entity_id("AB-1", "Part"), "AB-1", 20, "red"]]
+        await rag.update(str(parts), force=True)
+        assert await _rows(rag, query) == exact
+        await rag.update(str(path), force=True)
+        assert await _rows(rag, query) == exact
+
+    async def test_a_key_does_not_take_a_legacy_node_a_third_spelling_holds(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path, monkeypatch
+    ):
+        """Legacy ``ab-1__part`` holds parts' ``AB-1`` with ``entity_key``
+        ``Ab-1`` from the catalog. The node stays put on re-sync, so parts'
+        ``ab-1`` must not land on it."""
+        catalog = TableMapping(
+            source="catalog.csv",
+            label="Part",
+            key="part_no",
+            properties={"colour": Column("colour")},
+            standalone=True,
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(self.PARTS, catalog)
+        )
+        parts = await self._legacy_ab1(rag, tmp_path)
+        path = tmp_path / "catalog.csv"
+        path.write_text("part_no,colour\nAb-1,red\n", encoding="utf-8")
+        with monkeypatch.context() as legacy:
+            legacy.setattr(
+                structured_pipeline,
+                "key_entity_id",
+                lambda key, label, distinct=False: compute_entity_id(key, label),
+            )
+            await rag.ingest(str(path))
+        parts.write_text("part_no,price\nAB-1,20\nab-1,10\n", encoding="utf-8")
+        await rag.update(str(parts))
+        rows = await _rows(
+            rag, "MATCH (p:Part) RETURN p.entity_key, p.parts__price, p.catalog__colour"
+        )
+        assert sorted(rows, key=str) == [
+            ["AB-1", 20, None],
+            ["Ab-1", None, "red"],
+            ["ab-1", 10, None],
+        ]
+
+    async def test_a_row_key_a_resolved_reference_names_keeps_its_node(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """The directory holds ``e1`` at ``e1__person`` and ``e2`` as Bob. A
+        staff row ``e1`` whose manager is ``e2`` written as ``E1`` lands on the
+        directory's ``e1``: the manager link resolves to Bob, not that id."""
+        directory = TableMapping(
+            source="directory.csv", label="Person", key="person_id", name="name"
+        )
+        staff = TableMapping(
+            source="staff.csv",
+            label="Person",
+            key="person_id",
+            name="name",
+            properties={"desk": Column("desk")},
+            links=[Link("REPORTS_TO", to="Person", by="manager_id", name="manager_name")],
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(directory, staff)
+        )
+        path = tmp_path / "directory.csv"
+        path.write_text("person_id,name\ne1,\ne2,Bob\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "person_id,name,desk,manager_id,manager_name\ne1,,D1,e2,E1\n", encoding="utf-8"
+        )
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag, "MATCH (p:Person) RETURN p.id, p.entity_key, p.staff__desk ORDER BY p.entity_key"
+        )
+        assert rows == [["e1__person", "e1", "D1"], ["bob__person", "e2", None]]
+        links = await _rows(
+            rag,
+            "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) RETURN a.id, b.id",
+        )
+        assert links == [["e1__person", "bob__person"]]
+
+
+# ── Renaming or dropping a mapped attribute (issue #434) ──────────
+
+
+_STAFF = TableMapping(
+    source="employees.csv",
+    label="Person",
+    key="employee_id",
+    name="full_name",
+    properties={"age": Column("age", "INTEGER")},
+    standalone=True,
+)
+
+
+def _write_staff(path, age: int) -> str:
+    path.write_text(f"employee_id,full_name,age\nE-1,Alice,{age}\n", encoding="utf-8")
+    return str(path)
+
+
+async def _alice(rag) -> dict:
+    result = await rag._conn.query("MATCH (p:Person {name: 'Alice'}) RETURN properties(p)")
+    return result.result_set[0][0]
+
+
+async def _person_attributes(rag) -> set[str]:
+    ontology = await rag.get_ontology()
+    person = next(e for e in ontology.entities if e.label == "Person")
+    return {p.name for p in person.properties}
+
+
+@pytest.mark.parametrize("new_name", ["years", "employees__years"])
+async def test_a_renamed_table_attribute_stays_renamed_on_reopen(
+    real_falkordb_rag_factory, llm, tmp_path, new_name
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.rename_attribute("Person", "employees__age", new_name)
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), connection=first._conn.config
+    )
+    await reopened.ingest(_write_staff(csv, 31))
+
+    alice = await _alice(reopened)
+    assert alice[new_name] == 31
+    assert "employees__age" not in alice
+    attributes = await _person_attributes(reopened)
+    assert new_name in attributes
+    assert "employees__age" not in attributes
+
+
+async def test_a_dropped_table_attribute_stays_dropped_on_reopen(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.drop_attribute("Person", "employees__age")
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), connection=first._conn.config
+    )
+    await reopened.ingest(_write_staff(csv, 31))
+
+    assert "employees__age" not in await _alice(reopened)
+    assert "employees__age" not in await _person_attributes(reopened)
+
+
+@pytest.mark.parametrize("new_name", ["years", "employees__years"])
+async def test_a_rename_survives_reopening_with_the_original_declaration(
+    real_falkordb_rag_factory, llm, tmp_path, caplog, new_name
+):
+    csv = tmp_path / "employees.csv"
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(csv, 30))
+    await first.rename_attribute("Person", "employees__age", new_name)
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=ExactMatchResolution(),
+        ontology=Ontology(tables=[_STAFF]),
+        connection=first._conn.config,
+    )
+    attributes = await _person_attributes(reopened)
+
+    assert (await _alice(reopened))[new_name] == 30
+    assert "no longer declares" not in caplog.text
+    assert new_name in attributes
+    assert "employees__age" not in attributes
+
+    await reopened.ingest(_write_staff(csv, 31))
+
+    alice = await _alice(reopened)
+    assert alice[new_name] == 31
+    assert "employees__age" not in alice
+
+
+async def test_drop_table_leaves_a_renamed_property_on_other_nodes(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    rag = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await rag.ingest(_write_staff(tmp_path / "employees.csv", 30))
+    await rag.rename_attribute("Person", "employees__age", "age")
+    await rag._conn.query("CREATE (:Person:__Entity__ {id: 'bob', name: 'Bob', age: 50})")
+
+    await rag.drop_table("employees.csv")
+
+    result = await rag._conn.query("MATCH (p:Person) RETURN p.name, p.age")
+    ages = dict(result.result_set)
+    assert ages["Bob"] == 50
+    assert ages.get("Alice") is None
+    assert "age" in await _person_attributes(rag)
+
+
+async def test_removing_a_renamed_column_from_the_declaration_leaves_other_nodes(
+    real_falkordb_rag_factory, llm, tmp_path
+):
+    first = real_falkordb_rag_factory(
+        llm=llm, resolver=ExactMatchResolution(), ontology=Ontology(tables=[_STAFF])
+    )
+    await first.ingest(_write_staff(tmp_path / "employees.csv", 30))
+    await first.rename_attribute("Person", "employees__age", "age")
+    await first._conn.query("CREATE (:Person:__Entity__ {id: 'bob', name: 'Bob', age: 50})")
+
+    reopened = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=ExactMatchResolution(),
+        ontology=Ontology(tables=[replace(_STAFF, properties={}, stored_as={})]),
+        connection=first._conn.config,
+    )
+    await reopened.get_ontology()
+
+    result = await reopened._conn.query("MATCH (p:Person) RETURN p.name, p.age")
+    ages = dict(result.result_set)
+    assert ages == {"Alice": None, "Bob": 50}

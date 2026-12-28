@@ -299,7 +299,8 @@ class OntologyStore:
             column_result = await self._query(
                 "MATCH (t:TableMapping)-[:MAPS_COLUMN]->(c:MappedColumn) "
                 "RETURN t.source AS source, c.property AS property, c.column AS column, "
-                "c.type AS type, c.description AS description ORDER BY id(t), id(c)",
+                "c.type AS type, c.description AS description, c.stored_as AS stored_as "
+                "ORDER BY id(t), id(c)",
                 read_only=True,
             )
             link_result = await self._query(
@@ -820,6 +821,7 @@ class OntologyStore:
           with it. The next registration of that source writes it whole again.
         """
         columns_by_source: dict[str, dict[str, Column]] = {}
+        stored_as_by_source: dict[str, dict[str, str]] = {}
         for row in column_rows:
             if not (isinstance(row, list) and len(row) >= 4 and row[0] and row[1] and row[2]):
                 continue
@@ -828,6 +830,8 @@ class OntologyStore:
                 type=row[3] or "STRING",
                 description=row[4] if len(row) > 4 else None,
             )
+            if len(row) > 5 and row[5]:
+                stored_as_by_source.setdefault(row[0], {})[row[1]] = row[5]
 
         # (source, link type, link to, link by) -> {property: Column}. A column
         # stored before ``link_to`` existed is filed under ``None`` and matched on
@@ -900,6 +904,7 @@ class OntologyStore:
                     standalone=bool(row[4]) if len(row) > 4 else False,
                     derived=bool(row[5]) if len(row) > 5 else False,
                     description=row[6] if len(row) > 6 else None,
+                    stored_as=dict(stored_as_by_source.get(source, {})),
                 )
             except ValueError as exc:  # MappingError included
                 logger.warning(
@@ -1074,9 +1079,11 @@ class OntologyStore:
             await self._query(
                 "MATCH (t:TableMapping {source: $source}) "
                 "MERGE (t)-[:MAPS_COLUMN]->(c:MappedColumn {property: $prop}) "
-                "SET c.column = $column, c.type = $type, c.description = $description",
+                "SET c.column = $column, c.type = $type, c.description = $description, "
+                "c.stored_as = $stored_as",
                 {
                     "source": mapping.source,
+                    "stored_as": mapping.stored_as.get(prop_name),
                     "prop": prop_name,
                     "column": column.name,
                     "type": column.type,
@@ -1122,6 +1129,10 @@ class OntologyStore:
                         "description": column.description,
                     },
                 )
+
+    async def replace_table_mapping(self, mapping: TableMapping) -> None:
+        """Overwrite the stored mapping for ``mapping.source``."""
+        await self._upsert_table_mapping(mapping)
 
     async def drop_table_mapping(self, source: str) -> None:
         """Remove a stored table mapping and its column and link children.

@@ -37,7 +37,7 @@ from graphrag_sdk.ingestion.mapping import (
     safe_property_name,
 )
 from graphrag_sdk.ingestion.mapping_proposal import _WHOLE_FILE, profile_columns
-from graphrag_sdk.storage.graph_store import ReferenceNode
+from graphrag_sdk.storage.graph_store import ReferenceNode, left_in_place
 
 logger = logging.getLogger(__name__)
 
@@ -269,7 +269,11 @@ def render_record(record: dict[str, Any]) -> str:
     return ", ".join(parts) + "." if parts else ""
 
 
-def _named_ids(batch: RecordBatch, mapping: RecordMapping) -> dict[str, set[str]]:
+def _named_ids(
+    batch: RecordBatch,
+    mapping: RecordMapping,
+    resolved: dict[tuple[str, str], str] | None = None,
+) -> dict[str, set[str]]:
     """Every id a name in the batch derives, with the keys of the rows naming it.
 
     An id named under two different keys is ambiguous; see below. The map also
@@ -296,25 +300,36 @@ def _named_ids(batch: RecordBatch, mapping: RecordMapping) -> dict[str, set[str]
     linked to ``E2``. A row and a reference sharing a name under two keys is the
     same collision. The same key under one name twice is one entity named twice,
     not an ambiguity.
+
+    ``resolved`` holds foreign keys already found in the graph: such a
+    reference lands on that node, not on its name's id, so with it given its
+    name is left out and nothing is reported -- the ids reserved, not the
+    ambiguity.
     """
     keys: dict[str, set[str]] = {}
     names: dict[str, str] = {}
     # (label, key column, name column) for nodes that name what they write; the
     # filter is what lets mypy see the name column is a str below.
-    named = [(node.label, node.key, node.name) for node in mapping.nodes if node.name]
+    named = [
+        (node.label, node.key, node.name, node.reference) for node in mapping.nodes if node.name
+    ]
     if not named:
         return keys
     for record in batch:
         if not cell_text(record, mapping.anchor.key):
             continue  # skipped by _walk_records: it writes nothing to collide with
-        for label, key_column, name_column in named:
+        for label, key_column, name_column, reference in named:
             display = cell_text(record, name_column)
             key = record.get(key_column)
             key = "" if key is None else str(key).strip()
+            if resolved is not None and reference and (label, key) in resolved:
+                continue
             if display and key:
                 node_id = compute_entity_id(display, label)
                 keys.setdefault(node_id, set()).add(key)
                 names.setdefault(node_id, display)
+    if resolved is not None:
+        return keys
     ambiguous = {node_id for node_id, seen in keys.items() if len(seen) > 1}
     if ambiguous:
         sample = ", ".join(repr(names[node_id]) for node_id in sorted(ambiguous)[:5])
@@ -1076,63 +1091,12 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             await self._build_lexical_graph(doc_info, chunks, ctx, link_sequential=False)
             await self._mark_content_hash(doc_info.uid, result.content_hash)
             return result
-        kept_apart = await self._keys_kept_apart(batch, mapping)
+        key_ids = await self._key_ids_in_graph(batch, mapping)
         joining = await self._references_joining_documents(batch, mapping)
+        resolved = await self._resolve_references(batch, mapping, result, source)
         nodes, references, edges, keyed = self._map_records(
-            batch, mapping, doc_info, result, kept_apart, joining
+            batch, mapping, doc_info, result, key_ids, joining, resolved
         )
-
-        # A foreign key arriving AFTER its target's source must attach to the real
-        # node, not raise a placeholder beside it. Look every reference up by its
-        # key; where the target already exists, point the edges there instead —
-        # and the reference too, so its claim still lands: the signed key column
-        # is how the graph knows this table points at that node, and what a
-        # re-sync or a drop reads to decide whose row the node still is.
-        #
-        # A reference to a row this batch writes is left out of the lookup. The
-        # graph still holds that row under last export's id, and the lookup would
-        # point the reference -- and its edges -- back at it, just before the
-        # reconciliation below moves the row to its new id: measured as Bob
-        # reporting to a recreated placeholder of Alice's old name beside the
-        # renamed Alice. The collapse in _map_records already sent such a
-        # reference to the row's id; the row is where it must stay.
-        owned_here = {(label, key) for (label, _), rows in keyed.items() for key, _ in rows}
-        resolved: dict[str, str] = {}
-        by_label: dict[str, list[ReferenceNode]] = {}
-        for reference in references:
-            if _reference_key(reference) in owned_here:
-                continue
-            by_label.setdefault(reference.label, []).append(reference)
-        for label, refs in by_label.items():
-            found = await self.graph_store.resolve_by_entity_key(
-                label, [str(r.properties.get("entity_key", "")) for r in refs]
-            )
-            for reference in refs:
-                key = str(reference.properties.get("entity_key", ""))
-                candidates = found.get(key, [])
-                if len(candidates) > 1:
-                    # Two tables numbered this label from 1, and this key means a
-                    # different row in each. The edge stays on a placeholder that
-                    # says only "the one keyed thus"; picking a node would pick one
-                    # table's row for the other's link.
-                    if (label, key) not in result.references_ambiguous:
-                        result.references_ambiguous.append((label, key))
-                    continue
-                if candidates and candidates[0] != reference.id:
-                    resolved[reference.id] = candidates[0]
-        if result.references_ambiguous:
-            logger.warning(
-                "%s: %d foreign key(s) match more than one existing node and were left "
-                "on placeholders: %s",
-                source,
-                len(result.references_ambiguous),
-                ", ".join(f"{label}:{key}" for label, key in result.references_ambiguous),
-            )
-        if resolved:
-            references = [r._replace(id=resolved.get(r.id, r.id)) for r in references]
-            for edge in edges:
-                edge.start_node_id = resolved.get(edge.start_node_id, edge.start_node_id)
-                edge.end_node_id = resolved.get(edge.end_node_id, edge.end_node_id)
 
         # The other direction: a placeholder this source's rows now name, or a row
         # whose name changed since the last export. Both carry the key; both are
@@ -1188,10 +1152,72 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         )
         return result
 
-    async def _keys_kept_apart(
+    async def _resolve_references(
+        self,
+        batch: RecordBatch,
+        mapping: RecordMapping,
+        result: StructuredIngestionResult,
+        source: str,
+    ) -> dict[tuple[str, str], str]:
+        """``(label, key) -> id`` of the existing node each foreign key reaches.
+
+        A foreign key arriving AFTER its target's source must attach to the real
+        node, not raise a placeholder beside it: the reference and its edges
+        take that node's id, and the reference still lands there, so its claim
+        does too -- the signed key column is how the graph knows this table
+        points at that node, and what a re-sync or a drop reads to decide whose
+        row the node still is. Looked up before mapping, so no row of this batch
+        is kept off an id only the reference's name would have derived.
+
+        A reference to a row this batch writes is left out. The graph still
+        holds that row under last export's id, and the lookup would point the
+        reference -- and its edges -- back at it, just before the reconciliation
+        moves the row to its new id: measured as Bob reporting to a recreated
+        placeholder of Alice's old name beside the renamed Alice. The collapse
+        in _map_records sends such a reference to the row's id.
+        """
+        rows: set[tuple[str, str]] = set()
+        wanted: dict[str, dict[str, None]] = {}
+        for record in batch:
+            if not cell_text(record, mapping.anchor.key):
+                continue  # skipped by _walk_records: nothing of it is mapped
+            for node in mapping.nodes:
+                key = cell_text(record, node.key)
+                if not key:
+                    continue
+                if node.reference:
+                    wanted.setdefault(node.label, {})[key] = None
+                else:
+                    rows.add((node.label, key))
+        resolved: dict[tuple[str, str], str] = {}
+        for label, keys in wanted.items():
+            found = await self.graph_store.resolve_by_entity_key(
+                label, [key for key in keys if (label, key) not in rows]
+            )
+            for key in keys:
+                candidates = found.get(key, [])
+                if len(candidates) > 1:
+                    # Two tables numbered this label from 1, and this key means a
+                    # different row in each. The edge stays on a placeholder that
+                    # says only "the one keyed thus"; picking a node would pick one
+                    # table's row for the other's link.
+                    result.references_ambiguous.append((label, key))
+                elif candidates:
+                    resolved[(label, key)] = candidates[0]
+        if result.references_ambiguous:
+            logger.warning(
+                "%s: %d foreign key(s) match more than one existing node and were left "
+                "on placeholders: %s",
+                source,
+                len(result.references_ambiguous),
+                ", ".join(f"{label}:{key}" for label, key in result.references_ambiguous),
+            )
+        return resolved
+
+    async def _key_ids_in_graph(
         self, batch: RecordBatch, mapping: RecordMapping
-    ) -> set[tuple[str, str]]:
-        """``(label, key)`` pairs whose key-derived id must carry the key's digest.
+    ) -> dict[tuple[str, str], str]:
+        """``(label, key) -> id`` for each key whose id the graph already decides.
 
         A key's plain id can already hold another key's node: one written before
         #420, when keys derived their id through the name normalisation (key
@@ -1207,12 +1233,19 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         contest the key.
 
         A node this table's own rows sign under a key the batch also carries is
-        left out: the reconciliation that follows moves it to the id that key
-        now derives, freeing this one. Decided by key, before mapping, so only
-        ids that fall back to the key are affected -- never a name-derived id,
-        nor a reference already resolved to an existing node.
+        left out when the reconciliation that follows moves it to the id that
+        key now derives, freeing this one. Decided by key, before mapping, so
+        only ids that fall back to the key are affected -- never a name-derived
+        id, nor a reference already resolved to an existing node.
+
+        The other way round, a key normalisation changes whose pre-#420 node
+        another table's row wrote under exactly that key (``AB-1`` at
+        ``ab-1__part``) joins that node where it is: a row written at the digest
+        id would split the entity, and only the owning table's re-sync can move
+        it. That re-sync does, and this table's row follows it there.
         """
         canonical: dict[tuple[str, str | None], set[str]] = {}
+        legacy: dict[tuple[str, str | None], set[str]] = {}
         owned: dict[tuple[str, str | None], set[str]] = {}
         for record in batch:
             if not cell_text(record, mapping.anchor.key):
@@ -1225,26 +1258,48 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 owned.setdefault((node.label, signed), set()).add(key)
                 if compute_entity_id(key) == key:
                     canonical.setdefault((node.label, signed), set()).add(key)
-        kept_apart: set[tuple[str, str]] = set()
-        for (label, signed), keys in canonical.items():
+                elif not node.reference:
+                    legacy.setdefault((node.label, signed), set()).add(key)
+        key_ids: dict[tuple[str, str], str] = {}
+        for label, signed in {*canonical, *legacy}:
+            keys = canonical.get((label, signed), set())
             own = owned[(label, signed)]
             plain = {key_entity_id(key, label): key for key in keys}
             exact = {key_entity_id(key, label, distinct=True): key for key in keys}
-            held = await self.graph_store.keys_held_at(label, [*plain, *exact], signed)
+            previous = {compute_entity_id(key, label) for key in legacy.get((label, signed), ())}
+            held = await self.graph_store.keys_held_at(label, [*plain, *exact, *previous], signed)
             for node_id, (held_key, signed_value, is_stub) in held.items():
                 if node_id in exact:
                     if held_key == exact[node_id] and not is_stub:
-                        kept_apart.add((label, exact[node_id]))
+                        key_ids[(label, exact[node_id])] = node_id
                     continue
-                key = plain[node_id]
-                if isinstance(held_key, str) and held_key != key and signed_value not in own:
-                    kept_apart.add((label, key))
-        if kept_apart:
+                if node_id in plain:
+                    key = plain[node_id]
+                    if (
+                        isinstance(held_key, str)
+                        and held_key != key
+                        and (
+                            signed_value not in own
+                            or (
+                                signed_value != key
+                                and left_in_place(label, signed_value, node_id, held_key)
+                            )
+                        )
+                    ):
+                        key_ids[(label, key)] = key_entity_id(key, label, distinct=True)
+                if (
+                    node_id in previous
+                    and held_key in legacy[(label, signed)]
+                    and signed_value is None
+                    and not is_stub
+                ):
+                    key_ids[(label, held_key)] = node_id
+        if key_ids:
             logger.info(
-                "%d key(s) take their exact id: another key's node holds the plain one",
-                len(kept_apart),
+                "%d key(s) take an id another key's node or a pre-#420 one decides",
+                len(key_ids),
             )
-        return kept_apart
+        return key_ids
 
     async def _references_joining_documents(
         self, batch: RecordBatch, mapping: RecordMapping
@@ -1413,8 +1468,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         mapping: RecordMapping,
         doc_info: DocumentInfo,
         result: StructuredIngestionResult,
-        kept_apart: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
+        key_ids: dict[tuple[str, str], str] | None = None,
         joining: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
+        resolved: dict[tuple[str, str], str] | None = None,
     ) -> tuple[
         list[GraphNode],
         list[ReferenceNode],
@@ -1445,8 +1501,13 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # with no merge step. Two rows sharing a name would then collapse into
         # one entity, so those fall back to the key: a mention of an ambiguous
         # name should not auto-join either row, and this way it cannot.
+        key_ids = key_ids or {}
+        resolved = resolved or {}
         named_ids = _named_ids(batch, mapping)
         ambiguous = {node_id for node_id, keys in named_ids.items() if len(keys) > 1}
+        # The ids names take: a foreign key found in the graph takes that node's
+        # id instead of its name's, so it keeps no row of this batch off it.
+        reserved = _named_ids(batch, mapping, resolved) if resolved else named_ids
 
         for _index, record, _record_key, chunk_uid in _walk_records(batch, mapping, doc_info.uid):
             ids: dict[str, str] = {}
@@ -1461,18 +1522,20 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                     continue
                 display = cell_text(record, node.name)
                 node_id = compute_entity_id(display, node.label) if display else ""
-                if not node_id or node_id in ambiguous:
+                if node.reference and (node.label, raw_key) in resolved:
+                    node_id = resolved[(node.label, raw_key)]
+                elif not node_id or node_id in ambiguous:
                     # A key standing in for a name, or a foreign key carrying
                     # none, must not take the id another key's name derives.
                     if node.reference and (node.label, raw_key) in joining:
                         node_id = compute_entity_id(raw_key, node.label)
                     else:
-                        node_id = key_entity_id(
-                            raw_key, node.label, distinct=(node.label, raw_key) in kept_apart
+                        node_id = key_ids.get((node.label, raw_key)) or key_entity_id(
+                            raw_key, node.label
                         )
                     # Only a name no other row shares takes its id; an
                     # ambiguous one is left to the keys, this one included.
-                    holders = named_ids.get(node_id, {raw_key})
+                    holders = reserved.get(node_id, {raw_key})
                     if len(holders) == 1 and holders != {raw_key}:
                         node_id = key_entity_id(raw_key, node.label, distinct=True)
                 if not node_id:

@@ -476,6 +476,9 @@ class TableMapping:
             that an unconnected island is something you *said*, rather than
             something a typo produced.
         description: Optional prose, carried into the generated ontology.
+        stored_as: ``property_name -> graph property``, for a mapped property
+            written under that exact name instead of ``<signature>__<name>``.
+            :meth:`GraphRAG.rename_attribute` records the new name here.
 
     Example::
 
@@ -507,6 +510,7 @@ class TableMapping:
     quietly inert.
     """
     description: str | None = None
+    stored_as: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.key is None:
@@ -567,6 +571,41 @@ class TableMapping:
                 f"property would overwrite the row's identity. Store it under "
                 f"another name."
             )
+        self.stored_as = dict(self.stored_as)
+        for prop, stored in self.stored_as.items():
+            if prop not in self.properties:
+                raise MappingError(
+                    f"TableMapping({self.source!r}) stored_as names {prop!r}, "
+                    "which is not a mapped property"
+                )
+            if not _IDENTIFIER.match(stored) or stored in RESERVED_PROPERTY_NAMES:
+                raise MappingError(
+                    f"TableMapping({self.source!r}) stores {prop!r} as {stored!r}, which "
+                    "cannot be written by a table: use an identifier the SDK does not own"
+                )
+        if self.stored_as:
+            self._check_stored_as_targets()
+
+    def _check_stored_as_targets(self) -> None:
+        """Refuse a ``stored_as`` name that another value is, or could be, written to."""
+        prefix = f"{self.signature}__"
+        keys = [self.key_column, *(link.by for link in self.links if link.to == self.label)]
+        taken = {self.signed_name(safe_property_name(key)) for key in keys}
+        taken |= {self.signed_name(p) for p in self.properties if p not in self.stored_as}
+        for prop, stored in self.stored_as.items():
+            problem = None
+            if stored == "descriptions":
+                problem = "a name the SDK owns"
+            elif "__" in stored and not stored.startswith(prefix):
+                problem = f"outside this table's {prefix!r} prefix"
+            elif stored in taken:
+                problem = "already used by the key or another property"
+            if problem:
+                raise MappingError(
+                    f"TableMapping({self.source!r}) stores {prop!r} as {stored!r}, "
+                    f"which is {problem}"
+                )
+            taken.add(stored)
 
     @property
     def key_column(self) -> str:
@@ -608,6 +647,7 @@ class TableMapping:
                 f"{link.type}->{link.to}:{link.by}.{name}={column.name}:{column.type}"
                 for name, column in link.typed_properties.items()
             )
+        parts += sorted(f"{prop}=>{stored}" for prop, stored in self.stored_as.items())
         return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
 
     def signed_name(self, prop: str) -> str:
@@ -620,7 +660,7 @@ class TableMapping:
         """
         if prop in RESERVED_PROPERTY_NAMES:
             return prop
-        return f"{self.signature}__{prop}"
+        return self.stored_as.get(prop, f"{self.signature}__{prop}")
 
     @property
     def typed_properties(self) -> dict[str, Column]:

@@ -1068,6 +1068,7 @@ class TableMapping:
     standalone: bool = False                     # a new label that deliberately relates to nothing
     derived: bool = False                        # True for a mapping the SDK proposed
     description: str | None = None
+    stored_as: dict[str, str] = field(default_factory=dict)            # property_name -> exact graph property
 
     key_column: str                              # property: key, or name when no key was declared
     signature: str                               # property: the prefix every property is stored under
@@ -1082,6 +1083,7 @@ class TableMapping:
 | `name` | Derives the node id, so a row and a prose mention of that name are one node. Two rows sharing a name fall back to their key and are reported, so an ambiguous mention joins neither |
 | `properties` | Validated against the file's real header before anything is written. The signed columns reach the ontology as `Attribute(structured=True)` and are left out of the extraction prompt. Names must be identifiers without `__`; a header that is not an identifier is stored under a `col_` name |
 | `links` | See `Link`. A label that a `Link` points at may have only one key column across tables |
+| `stored_as` | Writes a mapped property under this exact name instead of `<signature>__<property>` (`{"age": "years"}`); `rename_attribute()` records it. The target must be an identifier the SDK does not own, not already used by the key or another property of the table, and may contain `__` only after the table's own `<signature>__` prefix |
 
 `MappingError` (a `ValueError`) is raised for a declaration that does not fit (an unknown column, a cell that does not parse as its type, a row with more fields than the header, a label the sanitiser would rewrite), and the graph is left untouched.
 
@@ -1131,7 +1133,7 @@ class CsvRecordLoader(RecordLoaderStrategy):
     def __init__(self, *, delimiter: str | None = None, encoding: str = "utf-8-sig", document_id: str | None = None): ...
 ```
 
-`CsvRecordLoader` is the default; `delimiter=None` sniffs comma, semicolon, tab or pipe, and the default encoding reads UTF-8 with or without the byte-order mark Excel writes. The file is read once before anything is written: a row with more fields than the header is refused with its row number rather than loaded shifted. Implement `RecordLoaderStrategy` for another format and pass it as `ingest(..., record_loader=...)`.
+`CsvRecordLoader` is the default; `delimiter=None` sniffs comma, semicolon, tab or pipe, and the default encoding reads UTF-8 with or without the byte-order mark Excel writes. The file is read once before anything is written: a row with more fields than the header is refused with its row number rather than loaded shifted. Malformed quoting, such as an unclosed quote or text after a closing quote, is refused with the line its record starts on rather than read leniently, which would fold every later row into one cell. Implement `RecordLoaderStrategy` for another format and pass it as `ingest(..., record_loader=...)`.
 
 ### StructuredIngestionResult
 
