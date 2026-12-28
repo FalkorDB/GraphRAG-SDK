@@ -1916,13 +1916,14 @@ class TestOneIdentitySchemeForBothHalves:
         ], "the node followed the name; the embedding of the old name did not"
         await rag.close()
 
+    @pytest.mark.parametrize(("hr_key", "crm_key"), [("E1", "e1"), ("ALICE_SMITH", "alice_smith")])
     async def test_a_renamed_row_two_tables_share_keeps_its_node(
-        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path, hr_key, crm_key
     ):
         """HR's ``E1`` and CRM's ``e1`` both name Alice Smith, so they share her
         node, which holds CRM's key once CRM writes last. HR renaming her still
         moves that node: only a node at the key-derived id two keys collapsed
-        onto stays put."""
+        onto stays put -- even when both keys derive her name's id too."""
         crm = TableMapping(
             source="crm.csv",
             label="Person",
@@ -1938,12 +1939,14 @@ class TestOneIdentitySchemeForBothHalves:
             "description:'led the platform team'})"
         )
         hr = tmp_path / "employees.csv"
-        hr.write_text("employee_id,full_name,age,job_title,org_id\nE1,Alice Smith,34,Eng,\n")
+        hr.write_text(f"employee_id,full_name,age,job_title,org_id\n{hr_key},Alice Smith,34,Eng,\n")
         await rag.ingest(str(hr))
         path = tmp_path / "crm.csv"
-        path.write_text("customer_id,full_name,email\ne1,Alice Smith,a@x.io\n")
+        path.write_text(f"customer_id,full_name,email\n{crm_key},Alice Smith,a@x.io\n")
         await rag.ingest(str(path))
-        hr.write_text("employee_id,full_name,age,job_title,org_id\nE1,Alicia Smith,35,Eng,\n")
+        hr.write_text(
+            f"employee_id,full_name,age,job_title,org_id\n{hr_key},Alicia Smith,35,Eng,\n"
+        )
         await rag.ingest(str(hr))
 
         rows = await _rows(
@@ -2686,6 +2689,74 @@ class TestDistinctKeysStayDistinctInTheGraph:
             "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) RETURN a.id, b.id",
         )
         assert links == [["e1__person", "bob__person"]]
+
+    async def test_a_row_key_a_same_batch_reference_names_keeps_its_node(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """The catalog holds ``e1`` at ``e1__person``. A staff row ``e1`` whose
+        manager ``e2`` is written as ``E1``, with ``e2`` a staff row named Bob,
+        lands on the catalog's ``e1``: the manager reference ends on Bob's row,
+        so the name ``E1`` takes no id."""
+        directory, staff = self._directory_and_staff()
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(directory, staff)
+        )
+        path = tmp_path / "directory.csv"
+        path.write_text("person_id,name\ne1,\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "person_id,name,desk,manager_id,manager_name\ne1,,D1,e2,E1\ne2,Bob,D2,,\n",
+            encoding="utf-8",
+        )
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag, "MATCH (p:Person) RETURN p.id, p.entity_key, p.staff__desk ORDER BY p.entity_key"
+        )
+        assert rows == [["e1__person", "e1", "D1"], ["bob__person", "e2", "D2"]]
+
+    async def test_a_row_key_an_ambiguous_name_derives_keeps_its_node(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """The directory holds ``e1`` at ``e1__person`` and ``e3`` as Bob. Staff
+        name both ``e3`` (the manager) and ``e2`` ``E1``, so no row takes that
+        name's id, and the staff row ``e1`` lands on the directory's ``e1``."""
+        directory, staff = self._directory_and_staff()
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(directory, staff)
+        )
+        path = tmp_path / "directory.csv"
+        path.write_text("person_id,name\ne1,\ne3,Bob\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "person_id,name,desk,manager_id,manager_name\ne1,,D1,e3,E1\ne2,E1,D2,,\n",
+            encoding="utf-8",
+        )
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag, "MATCH (p:Person) RETURN p.id, p.entity_key, p.staff__desk ORDER BY p.entity_key"
+        )
+        assert rows == [
+            ["e1__person", "e1", "D1"],
+            ["e2__person", "e2", "D2"],
+            ["bob__person", "e3", None],
+        ]
+
+    @staticmethod
+    def _directory_and_staff():
+        directory = TableMapping(
+            source="directory.csv", label="Person", key="person_id", name="name"
+        )
+        staff = TableMapping(
+            source="staff.csv",
+            label="Person",
+            key="person_id",
+            name="name",
+            properties={"desk": Column("desk")},
+            links=[Link("REPORTS_TO", to="Person", by="manager_id", name="manager_name")],
+        )
+        return directory, staff
 
 
 # ── Renaming or dropping a mapped attribute (issue #434) ──────────

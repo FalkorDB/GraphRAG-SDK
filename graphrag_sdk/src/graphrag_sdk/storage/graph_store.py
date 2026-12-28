@@ -202,12 +202,17 @@ _DESCRIPTION_SUMMARY_PROMPT = (
 _INDEX_READY_WAIT_S = 60.0
 
 
-def left_in_place(label: str, key: str, node_id: str, held: Any) -> bool:
+def left_in_place(label: str, key: str, node_id: str, held: Any, name: Any = None) -> bool:
     """Whether reconciling ``key`` leaves its row's node at ``node_id`` in place.
 
     True when the node, at an id ``key`` derives (plain or with its digest),
     holds another spelling of it as ``entity_key``: a node two keys collapsed
     onto before #420. See :meth:`GraphStore.reconcile_keyed_identity`.
+
+    Not when the node's ``name`` derives that id and is no key's spelling: two
+    rows naming ``Alice Smith`` share ``alice_smith__person`` by name, keyed
+    ``ALICE_SMITH`` and ``alice_smith`` or not, and the node follows a rename.
+    A placeholder's name is its key, so a node raised as one is still a key's.
     """
     key_id = compute_entity_id(key, label)
     return (
@@ -215,6 +220,11 @@ def left_in_place(label: str, key: str, node_id: str, held: Any) -> bool:
         and held != key
         and compute_entity_id(held) == compute_entity_id(key)
         and (node_id == key_id or node_id.startswith(f"{key_id}#"))
+        and not (
+            isinstance(name, str)
+            and name not in (key, held)
+            and compute_entity_id(name, label) == node_id
+        )
     )
 
 
@@ -621,8 +631,8 @@ class GraphStore:
 
     async def keys_held_at(
         self, label: str, ids: Sequence[str], signed_key: str | None = None
-    ) -> dict[str, tuple[Any, Any, bool]]:
-        """``id -> (entity_key, signed key, is_stub)`` of each ``label`` node at ``ids``.
+    ) -> dict[str, tuple[Any, Any, bool, Any]]:
+        """``id -> (entity_key, signed key, is_stub, name)`` of each ``label`` node at ``ids``.
 
         ``signed_key`` names one table's key property, read back as the second
         value -- ``None`` when not asked for or not set. One query per batch.
@@ -632,16 +642,16 @@ class GraphStore:
         await self._ensure_label_id_index(label)
         safe_label = sanitize_cypher_label(label)
         signed = f"n.`{sanitize_cypher_label(signed_key)}`" if signed_key else "null"
-        held: dict[str, tuple[Any, Any, bool]] = {}
+        held: dict[str, tuple[Any, Any, bool, Any]] = {}
         unique = list(dict.fromkeys(ids))
         for start in range(0, len(unique), self._BATCH_SIZE):
             found = await self.query_raw(
                 f"UNWIND $ids AS i MATCH (n:`{safe_label}` {{id: i}}) "
-                f"RETURN n.id, n.entity_key, {signed}, coalesce(n.is_stub, false)",
+                f"RETURN n.id, n.entity_key, {signed}, coalesce(n.is_stub, false), n.name",
                 {"ids": unique[start : start + self._BATCH_SIZE]},
             )
             for row in getattr(found, "result_set", None) or []:
-                held[row[0]] = (row[1], row[2], bool(row[3]))
+                held[row[0]] = (row[1], row[2], bool(row[3]), row[4])
         return held
 
     async def resolve_by_property(
@@ -720,7 +730,7 @@ class GraphStore:
             f"UNWIND $rows AS it "
             f"MATCH (n:`{safe_label}` {{`{safe_key}`: it.k}}) "
             f"WHERE n.id <> it.new_id "
-            f"RETURN it.new_id, it.k, n.id, n.entity_key",
+            f"RETURN it.new_id, it.k, n.id, n.entity_key, n.name",
             params,
         )
         # Before #420 keys differing only in case or spacing derived one id, so
@@ -729,11 +739,12 @@ class GraphStore:
         # first key along, and the first key's re-sync would move it back. It
         # stays, and this table's row is written fresh at its own id: the
         # re-sync then takes this table's columns off the node it left. Only
-        # at an id the key derives, plain or with its digest: a node two keys
-        # share because both rows name it still follows a rename.
+        # at an id the key derives, plain or with its digest, and not its
+        # name's: a node two keys share because both rows name it still
+        # follows a rename.
         owned: dict[str, list[str]] = {}
-        for new_id, key, old_id, held in getattr(signed, "result_set", None) or []:
-            if left_in_place(label, key, old_id, held):
+        for new_id, key, old_id, held, name in getattr(signed, "result_set", None) or []:
+            if left_in_place(label, key, old_id, held, name):
                 continue
             ids = owned.setdefault(new_id, [])
             if old_id not in ids:

@@ -301,13 +301,16 @@ def _named_ids(
     same collision. The same key under one name twice is one entity named twice,
     not an ambiguity.
 
-    ``resolved`` holds foreign keys already found in the graph: such a
-    reference lands on that node, not on its name's id, so with it given its
-    name is left out and nothing is reported -- the ids reserved, not the
-    ambiguity.
+    ``resolved`` holds foreign keys already found in the graph. With it given,
+    only names that will be an id are counted and nothing is reported -- the
+    ids reserved, not the ambiguity: a reference resolved there lands on that
+    node, and one to a key this batch writes as a row ends on the row's id,
+    not on its name's.
     """
     keys: dict[str, set[str]] = {}
     names: dict[str, str] = {}
+    rows: set[tuple[str, str]] = set()
+    pointing: list[tuple[str, str, str]] = []
     # (label, key column, name column) for nodes that name what they write; the
     # filter is what lets mypy see the name column is a str below.
     named = [
@@ -318,17 +321,28 @@ def _named_ids(
     for record in batch:
         if not cell_text(record, mapping.anchor.key):
             continue  # skipped by _walk_records: it writes nothing to collide with
+        if resolved is not None:
+            rows.update(
+                (node.label, cell_text(record, node.key))
+                for node in mapping.nodes
+                if not node.reference
+            )
         for label, key_column, name_column, reference in named:
             display = cell_text(record, name_column)
             key = record.get(key_column)
             key = "" if key is None else str(key).strip()
-            if resolved is not None and reference and (label, key) in resolved:
-                continue
             if display and key:
                 node_id = compute_entity_id(display, label)
+                if resolved is not None and reference:
+                    if (label, key) not in resolved:
+                        pointing.append((label, key, node_id))
+                    continue
                 keys.setdefault(node_id, set()).add(key)
                 names.setdefault(node_id, display)
     if resolved is not None:
+        for label, key, node_id in pointing:
+            if (label, key) not in rows:
+                keys.setdefault(node_id, set()).add(key)
         return keys
     ambiguous = {node_id for node_id, seen in keys.items() if len(seen) > 1}
     if ambiguous:
@@ -1268,7 +1282,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             exact = {key_entity_id(key, label, distinct=True): key for key in keys}
             previous = {compute_entity_id(key, label) for key in legacy.get((label, signed), ())}
             held = await self.graph_store.keys_held_at(label, [*plain, *exact, *previous], signed)
-            for node_id, (held_key, signed_value, is_stub) in held.items():
+            for node_id, (held_key, signed_value, is_stub, name) in held.items():
                 if node_id in exact:
                     if held_key == exact[node_id] and not is_stub:
                         key_ids[(label, exact[node_id])] = node_id
@@ -1282,7 +1296,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                             signed_value not in own
                             or (
                                 signed_value != key
-                                and left_in_place(label, signed_value, node_id, held_key)
+                                and left_in_place(label, signed_value, node_id, held_key, name)
                             )
                         )
                     ):
@@ -1343,7 +1357,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             held = await self.graph_store.keys_held_at(label, list(plain))
             joining.update(
                 (label, plain[node_id])
-                for node_id, (held_key, _, _) in held.items()
+                for node_id, (held_key, *_) in held.items()
                 if held_key is None
             )
         return joining
@@ -1505,9 +1519,14 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         resolved = resolved or {}
         named_ids = _named_ids(batch, mapping)
         ambiguous = {node_id for node_id, keys in named_ids.items() if len(keys) > 1}
-        # The ids names take: a foreign key found in the graph takes that node's
-        # id instead of its name's, so it keeps no row of this batch off it.
-        reserved = _named_ids(batch, mapping, resolved) if resolved else named_ids
+        # The ids names take: not an ambiguous one, left to the keys, nor one
+        # a reference names but ends elsewhere -- on a node found in the graph
+        # or on this batch's row -- so it keeps no row of this batch off it.
+        reserved = {
+            node_id: keys
+            for node_id, keys in _named_ids(batch, mapping, resolved).items()
+            if node_id not in ambiguous
+        }
 
         for _index, record, _record_key, chunk_uid in _walk_records(batch, mapping, doc_info.uid):
             ids: dict[str, str] = {}
@@ -1533,10 +1552,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                         node_id = key_ids.get((node.label, raw_key)) or key_entity_id(
                             raw_key, node.label
                         )
-                    # Only a name no other row shares takes its id; an
-                    # ambiguous one is left to the keys, this one included.
-                    holders = reserved.get(node_id, {raw_key})
-                    if len(holders) == 1 and holders != {raw_key}:
+                    if reserved.get(node_id, {raw_key}) != {raw_key}:
                         node_id = key_entity_id(raw_key, node.label, distinct=True)
                 if not node_id:
                     continue
