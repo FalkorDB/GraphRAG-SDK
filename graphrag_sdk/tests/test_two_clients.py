@@ -156,6 +156,38 @@ async def test_a_fact_is_not_lost_when_a_third_document_brings_the_entity_back(
     await _assert_dave_audits(ingesting, "Initech", "third")
 
 
+async def test_a_description_another_client_just_repeated_stays(
+    real_falkordb_rag_factory, monkeypatch
+):
+    # The cleanup has read that no other document says it; then one does, in
+    # the same words, which leaves the entity's description as it was read.
+    ingesting, cleaning = _two_clients(real_falkordb_rag_factory)
+    await _ingest(ingesting, "old", "Acme")
+    keep = _DaveAnd("Initech")
+    data = keep.extract
+
+    async def says_something_else(chunks, ontology, ctx):
+        found = await data(chunks, ontology, ctx)
+        found.nodes[0].properties["description"] = "Lives in Berlin."
+        found.mentions[0].descriptions[:] = ["Lives in Berlin."]
+        return found
+
+    monkeypatch.setattr(keep, "extract", says_something_else)
+    await ingesting.ingest(text="Dave audits Initech.", document_id="keep", extractor=keep)
+
+    async def ingest():
+        await _ingest(ingesting, "new", "Globex")
+
+    ran = _run_after(monkeypatch, cleaning, "NOT d IN $besides RETURN d ORDER BY first", ingest)
+    await cleaning.delete_document("old")
+
+    assert ran
+    ((description,),) = await _rows(
+        ingesting, "MATCH (e:__Entity__ {id: 'dave'}) RETURN e.description"
+    )
+    assert set(description.split(" | ")) == {SAME, "Lives in Berlin."}
+
+
 def _two_exports(tmp_path) -> Ontology:
     """old.csv and new.csv, one row each: the same person at the same employer."""
 

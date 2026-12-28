@@ -1299,11 +1299,19 @@ class GraphStore:
         return props
 
     async def _write_description(
-        self, eid: str, old: str, members: list[str], *, summarised: bool | None = None
+        self,
+        eid: str,
+        old: str,
+        members: list[str],
+        *,
+        summarised: bool | None = None,
+        taken: Sequence[str] = (),
     ) -> int:
         """Set an entity's description to ``members`` — only if it still reads
         ``old``, so a write made meanwhile is never lost. ``summarised`` sets
-        (True) or clears (False) the summary marker; ``None`` leaves it."""
+        (True) or clears (False) the summary marker; ``None`` leaves it.
+        ``taken``: only if no mention edge says any of these. A write that adds
+        a text the description already holds leaves it reading ``old``."""
         pieces = split_description(join_description(members))
         desc, count = join_description(pieces), description_count(pieces)
         marker = ""
@@ -1311,10 +1319,18 @@ class GraphStore:
             marker = f", e.{SUMMARISED_KEY} = " + ("true" if summarised else "null")
         r = await self._conn.query(
             "MATCH (e:__Entity__ {id: $id}) WHERE coalesce(e.description, '') = $old "
-            f"SET e.description = $desc, e.{DESCRIPTION_COUNT_KEY} = $count, "
+            + (
+                "OPTIONAL MATCH (e)-[m:MENTIONED_IN]->(:Chunk) WHERE m.description IS NOT NULL "
+                f"AND any(d IN {description_members('m')} WHERE d IN $taken) "
+                "WITH e, count(m) AS saying WHERE saying = 0 "
+                if taken
+                else ""
+            )
+            + f"SET e.description = $desc, e.{DESCRIPTION_COUNT_KEY} = $count, "
             "e.descriptions = null" + marker + " RETURN count(e)",
             # A summary is one piece: join_description replaces a "|" in it.
-            {"id": eid, "old": old, "desc": desc or None, "count": count},
+            {"id": eid, "old": old, "desc": desc or None, "count": count}
+            | ({"taken": list(taken)} if taken else {}),
         )
         return r.result_set[0][0] if r.result_set else 0
 
@@ -1524,9 +1540,11 @@ class GraphStore:
             if rebuild:
                 # An update removes unchanged chunks too, whose new copies say
                 # the same: a summary nothing was taken from stays.
-                if set(await self._remaining_said(eid, among=list(gone))) >= gone:
+                still = await self._remaining_said(eid, among=list(gone))
+                if set(still) >= gone:
                     continue
                 kept = await self._remaining_said(eid, limit=MAX_DESCRIPTION_MEMBERS)
+                taken = gone.difference(still)
             else:
                 dropped = [m for m in members if m in gone]
                 if not dropped:
@@ -1538,6 +1556,7 @@ class GraphStore:
                     # and an edge that records nothing may have said the other.
                     still += shared_earlier_pieces(self._held_props(current, held))
                 kept = [m for m in members if m not in gone or m in still]
+                taken = set(dropped).difference(still)
                 # Not beside a kept summary, which may already cover them.
                 if not summarised and len(members) >= MAX_DESCRIPTION_MEMBERS > len(kept):
                     kept += await self._remaining_said(
@@ -1546,7 +1565,11 @@ class GraphStore:
             if kept == members:
                 continue
             if await self._write_description(
-                eid, current, kept, summarised=False if rebuild else None
+                eid,
+                current,
+                kept,
+                summarised=False if rebuild else None,
+                taken=sorted(taken),
             ):
                 written += 1
             else:
