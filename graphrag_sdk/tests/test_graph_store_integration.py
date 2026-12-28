@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import random
+import time
 from uuid import uuid4
 
 import pytest
@@ -472,6 +473,100 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         await people.delete_stale_relationships(["alice"], ["c2"])
 
         assert await self._edge(people) == [["CEO", "d-CEO", ["c1"], True]]
+
+    async def _forget_the_record(self, store):
+        """Leave the edge as a version without the record wrote it."""
+        await store._conn.query(
+            "MATCH ()-[r:RELATES]->() "
+            "SET r.said_chunk_ids = null, r.said_facts = null, r.said_descriptions = null, "
+            "r.said_description_piece_counts = null"
+        )
+
+    @pytest.mark.parametrize("later", ["engineer", "CEO"])
+    async def test_an_earlier_versions_text_comes_back_to_its_one_chunk(self, people, later):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await self._forget_the_record(people)
+        await people.upsert_relationships([_works_at("c2", later, f"d-{later}")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
+    async def test_an_earlier_versions_text_is_not_guessed_between_chunks(self, people):
+        # Either of c1 and c2 may have said "CEO", and c2 goes first.
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        await self._forget_the_record(people)
+        await people.upsert_relationships([_works_at("c3", "advisor", "d-advisor")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+        await people.delete_stale_relationships(["alice"], ["c3"])
+
+        assert await self._edge(people) == [["(Alice, WORKS_AT, Acme)", "", ["c1"], True]]
+
+    async def test_a_chunk_left_by_a_delete_does_not_own_an_earlier_versions_text(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "d-CEO")])
+        await self._forget_the_record(people)
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+        await people.upsert_relationships([_works_at("c3", "advisor", "d-advisor")])
+        await people.delete_stale_relationships(["alice"], ["c3"])
+
+        assert await self._edge(people) == [["(Alice, WORKS_AT, Acme)", "", ["c1"], True]]
+
+    async def test_cleanup_of_many_shared_relationships_is_not_quadratic(self, people):
+        # Matching each edge again by its endpoints scanned: about 20 s for
+        # these, and past the query timeout for 1,000. Now well under 2 s.
+        n = 400
+        await people.upsert_nodes(
+            [
+                GraphNode(id=f"{side}{i}", label="Person", properties={"name": f"{side}{i}"})
+                for side in "pq"
+                for i in range(n)
+            ]
+        )
+        for chunk in ("c1", "c2"):
+            await people.upsert_relationships(
+                [
+                    GraphRelationship(
+                        start_node_id=f"p{i}",
+                        end_node_id=f"q{i}",
+                        type="RELATES",
+                        properties={
+                            "rel_type": "KNOWS",
+                            "fact": f"said by {chunk}",
+                            "description": f"said by {chunk}",
+                            "source_chunk_ids": [chunk],
+                        },
+                    )
+                    for i in range(n)
+                ]
+            )
+
+        started = time.monotonic()
+        await people.delete_stale_relationships([f"p{i}" for i in range(n)], ["c2"])
+
+        assert time.monotonic() - started < 8
+        result = await people._conn.query("MATCH ()-[r:RELATES]->() RETURN r.fact, count(r)")
+        assert result.result_set == [["said by c1", n]]
+
+    async def test_a_write_onto_a_heavily_shared_edge_is_not_cubic(self, people):
+        # Reading the row's lists through its map copied them at every step
+        # of a nested scan: about 12 s for these. Now well under 1 s.
+        n = 300
+
+        def writes(doc):
+            return [_works_at(f"{doc}-{i}", f"{doc} {i}", f"d-{doc} {i}") for i in range(n)]
+
+        await people.upsert_relationships(writes("one"))
+        started = time.monotonic()
+        await people.upsert_relationships(writes("two"))
+
+        assert time.monotonic() - started < 5
+        await people.delete_stale_relationships(["alice"], [f"two-{i}" for i in range(n)])
+        ((fact, _, chunks, _),) = await self._edge(people)
+        assert fact.startswith("one ") and len(chunks) == n
 
     async def test_chunks_aggregated_by_extraction_each_keep_their_text(self, people):
         said = [("c1", "engineer"), ("c2", "appointed CEO")]

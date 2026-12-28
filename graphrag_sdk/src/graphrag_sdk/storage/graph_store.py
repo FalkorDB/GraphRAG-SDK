@@ -220,28 +220,50 @@ def _relates_said(said: str) -> tuple[str, str]:
     the fact the edge kept may be another document's, which a
     description-only write does not support. Likewise a write without a
     description.
+
+    An edge an earlier version wrote has no lists. When one chunk is its only
+    support, its text is read as that chunk's entry, so deleting the new
+    write's document gives it back. With several, which of them said it is
+    not known, and a guess could bring back a deleted document's text.
     """
     c, f, d, n = RELATES_SAID_KEYS
-    read = ", " + ", ".join(f"coalesce(r.{k}, []) AS old_{k}" for k in RELATES_SAID_KEYS)
-    kept = f"[i IN range(0, size(old_{c}) - 1) WHERE NOT old_{c}[i] IN {said}.c]"
-    each = f"i IN range(0, size({said}.c) - 1)"
+    sole = (
+        f"r.{c} IS NULL AND size(coalesce(r.source_chunk_ids, [])) = 1 "
+        "AND size(coalesce(r.structured_sources, [])) = 0 "
+        "AND coalesce(r.fact, r.description) IS NOT NULL"
+    )
+    legacy = {
+        c: "r.source_chunk_ids",
+        f: "[coalesce(r.fact, false)]",
+        d: "[coalesce(r.description, false)]",
+        n: f"[coalesce(r.{DESCRIPTION_COUNT_KEY}, 0)]",
+    }
+    # The row's lists go into variables of their own: read through the map in
+    # the nested scan below, the server copies the list at every step.
+    read = "".join(
+        f", CASE WHEN {sole} THEN {legacy[k]} ELSE coalesce(r.{k}, []) END AS old_{k}"
+        f", coalesce({said}.{part}, []) AS new_{k}"
+        for k, part in zip(RELATES_SAID_KEYS, "cfdn", strict=True)
+    )
+    kept = f"[i IN range(0, size(old_{c}) - 1) WHERE NOT old_{c}[i] IN new_{c}]"
+    each = f"i IN range(0, size(new_{c}) - 1)"
 
     def earlier(k: str) -> str:
         return (
-            f"head([j IN range(0, size(old_{c}) - 1) WHERE old_{c}[j] = {said}.c[i] | old_{k}[j]])"
+            f"head([j IN range(0, size(old_{c}) - 1) WHERE old_{c}[j] = new_{c}[i] | old_{k}[j]])"
         )
 
     new = {
-        c: f"{said}.c",
-        f: f"[{each} | coalesce({said}.f[i], {earlier(f)}, false)]",
-        d: f"[{each} | coalesce({said}.d[i], {earlier(d)}, false)]",
+        c: f"new_{c}",
+        f: f"[{each} | coalesce(new_{f}[i], {earlier(f)}, false)]",
+        d: f"[{each} | coalesce(new_{d}[i], {earlier(d)}, false)]",
         n: (
-            f"[{each} | CASE WHEN {said}.d[i] IS NOT NULL THEN {said}.n[i] "
+            f"[{each} | CASE WHEN new_{d}[i] IS NOT NULL THEN new_{n}[i] "
             f"ELSE coalesce({earlier(n)}, 0) END]"
         ),
     }
     write = "".join(
-        f", r.{k} = CASE WHEN size(coalesce({said}.c, [])) > 0 "
+        f", r.{k} = CASE WHEN size(new_{c}) > 0 "
         f"THEN [i IN {kept} | old_{k}[i]] + {new[k]} ELSE r.{k} END"
         for k in RELATES_SAID_KEYS
     )
@@ -2763,7 +2785,11 @@ class GraphStore:
                 "AND any(c IN r.source_chunk_ids WHERE c IN $old_chunks) "
                 "WITH r, "
                 "  [c IN r.source_chunk_ids WHERE NOT c IN $old_chunks] AS remaining "
-                "SET r.source_chunk_ids = remaining",
+                # An edge an earlier version wrote now holds text that may be
+                # the removed chunks': an empty record keeps the next write
+                # from reading it as the one chunk left's (_relates_said).
+                "SET r.source_chunk_ids = remaining, "
+                f"r.{RELATES_SAID_KEYS[0]} = coalesce(r.{RELATES_SAID_KEYS[0]}, [])",
                 {"ids": batch, "old_chunks": old_chunk_ids},
             )
             # Delete edges whose provenance went empty. Scoped to the
@@ -2863,9 +2889,10 @@ class GraphStore:
             "UNWIND $ids AS eid "
             "MATCH (e:__Entity__ {id: eid})-[r:RELATES]-(:__Entity__) "
             f"WHERE any(x IN coalesce(r.{c}, []) WHERE x IN $old_chunks) "
+            # Not MATCH (a)-[r]->(b), which the server answers by scanning.
             "WITH DISTINCT r "
-            "MATCH (a)-[r]->(b) "
-            f"WITH a, b, r, coalesce(r.{c}, []) AS sc, coalesce(r.{f}, []) AS sf, "
+            "WITH startNode(r) AS a, endNode(r) AS b, r, "
+            f"coalesce(r.{c}, []) AS sc, coalesce(r.{f}, []) AS sf, "
             f"coalesce(r.{d}, []) AS sd, coalesce(r.{n}, []) AS sn "
             "WITH a, b, r, sf, sd, sn, sc, "
             "[i IN range(0, size(sc) - 1) WHERE NOT sc[i] IN $old_chunks] AS kept, "
