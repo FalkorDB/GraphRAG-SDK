@@ -49,6 +49,11 @@ jobs:
         run: ruff format --check src/
 
   test:
+    # On a pull request into main, the unit jobs run the tests Auryn selected
+    # (select-tests), as the integration jobs do; skipped or failed, or on any
+    # other event, the whole suite runs.
+    needs: select-tests
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     # A run takes 3 to 5 minutes. Without a limit a hung suite holds the
     # runner for the 6-hour default, and the nightly alert waits as long.
@@ -59,19 +64,36 @@ jobs:
     defaults:
       run:
         working-directory: graphrag_sdk
+    env:
+      RUN_ALL: ${{ github.event_name != 'pull_request' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install -e ".[dev]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        # No dependency cache: it would hold torch and its CUDA wheels, ~2.8 GB
+        # per Python version even pruned (measured on #591), so slower to
+        # restore than uv is to download them, and three of them would evict
+        # Auryn's graph from the repository's 10 GB of Actions cache.
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[dev]"
+      - name: Download Auryn's selection
+        if: env.RUN_ALL == 'false'
+        # Missing, the run step falls back to the whole suite.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: auryn-selection
+          path: ${{ runner.temp }}/auryn-selection
       # 3.12 runs the suite once, under coverage; the other versions without.
       - name: Run tests
         if: matrix.python-version != '3.12'
-        run: python -m pytest tests/ -q
+        run: ../.github/scripts/run-tests.sh -q
       - name: Run tests with coverage (3.12 only)
         if: matrix.python-version == '3.12'
-        run: python -m pytest tests/ --cov=src/graphrag_sdk --cov-report=term-missing -q
+        run: ../.github/scripts/run-tests.sh --cov=src/graphrag_sdk --cov-report=term-missing -q
 
   falkordb-versions:
     name: Resolve FalkorDB versions
@@ -112,11 +134,13 @@ jobs:
             | jq -r '"version=" + (.[] | select(.engine == "C") | .version)' >> "$GITHUB_OUTPUT"
 
   # Test-impact analysis with Auryn (FalkorDB/auryn-test-impact): a pull request's
-  # integration jobs run only the tests that execute the code it changes.
-  # Auryn keeps a code graph of the SDK and each test's coverage in the Actions
-  # cache (an embedded FalkorDB; no server, no secrets). `record-coverage`
-  # refreshes them on every push to main; `select-tests` reads them on a pull
-  # request. Pushes, the nightly run and manual runs still run the whole suite.
+  # unit and integration jobs run only the tests that execute the code it
+  # changes. Auryn keeps a code graph of the SDK and each test's coverage in the
+  # Actions cache (an embedded FalkorDB; no server, no secrets).
+  # `record-coverage` refreshes them on every push to main, from the whole
+  # suite with RUN_INTEGRATION=1, so unit tests included; `select-tests` reads
+  # them on a pull request. Pushes, the nightly run and manual runs still run
+  # the whole suite.
   select-tests:
     name: Select tests (Auryn)
     # Coverage is recorded on main: a pull request into staging runs the
@@ -132,7 +156,6 @@ jobs:
       id-token: write  # Auryn telemetry: an OIDC token proves the repository and run
     outputs:
       run-all: ${{ steps.list.outputs.run-all }}
-      tests: ${{ steps.list.outputs.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,27 +170,33 @@ jobs:
           telemetry: dashboard     # opt-in (beta): the selection's numbers, never source or names
           telemetry-public: "true" # listed on https://tia-telemetry.falkordb.com
       - id: list
-        # The ids as a JSON array, a parametrized test once by its function
-        # (pytest then runs all its cases): some cases' ids are kilobytes long.
-        # A list still over 64 KB runs the whole suite instead: the integration
-        # job gets it through an environment variable (Linux: 128 KiB at most).
+        # The selection reaches the test jobs as Auryn's pytest plugin
+        # (auryn_select.py and its lists of ids, as an artifact): it keeps
+        # each selected parameter case of a parametrized test, plus the cases
+        # the recording never measured, with no limit on the list's length.
         # A change to CI (the workflows, the pinned FalkorDB versions) or to
         # docker-compose.yml changes how every test runs: the whole suite.
         env:
           OK: ${{ steps.auryn.outcome == 'success' }}
           ALL: ${{ steps.auryn.outputs.run-all }}
-          FILE: ${{ steps.auryn.outputs.tests-file }}
+          DIR: ${{ steps.auryn.outputs.pytest-plugin-dir }}
         run: |
           if git diff --name-only HEAD^1 HEAD | grep -qE '^(\.github/|docker-compose\.yml$)'; then ALL=true; fi
-          tests=[]
-          if [ "$OK" = true ] && [ "$ALL" != true ]; then
-            tests=$(sed 's/\[.*$//' "$FILE" | sort -u | jq -R . | jq -s -c .)
-          fi
-          if [ "$OK" != true ] || [ "$ALL" = true ] || [ "${#tests}" -gt 65536 ]; then
-            echo "run-all=true" >> "$GITHUB_OUTPUT"; echo "tests=[]" >> "$GITHUB_OUTPUT"
+          if [ "$OK" = true ] && [ "$ALL" != true ] && [ -n "$DIR" ] \
+             && [ -f "$DIR/auryn_select.py" ] && [ -f "$DIR/auryn_tests.txt" ]; then
+            echo "Selected: $(grep -c . "$DIR/auryn_tests.txt" || true) test ids."
+            echo "run-all=false" >> "$GITHUB_OUTPUT"
           else
-            echo "run-all=false" >> "$GITHUB_OUTPUT"; echo "tests=$tests" >> "$GITHUB_OUTPUT"
+            echo "run-all=true" >> "$GITHUB_OUTPUT"
           fi
+      # A failed upload fails this job, and the test jobs then run the whole suite.
+      - if: steps.list.outputs.run-all == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: auryn-selection
+          path: ${{ steps.auryn.outputs.pytest-plugin-dir }}
+          if-no-files-found: error
+          retention-days: 1
 
   record-coverage:
     name: Record coverage (Auryn)
@@ -204,7 +233,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        # No dependency cache: it would hold torch and its CUDA wheels, ~2.8 GB
+        # per Python version even pruned (measured on #591), so slower to
+        # restore than uv is to download them, and three of them would evict
+        # Auryn's graph from the repository's 10 GB of Actions cache.
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[dev]"
         working-directory: graphrag_sdk
       # Runs the suite (found from graphrag_sdk/pyproject.toml) with this
       # Python, recording what each test executes. A push re-records only the
@@ -252,12 +288,31 @@ jobs:
       # The tests refuse port 6379 unless asked; here it is the throwaway
       # service container above.
       FALKOR_TEST_ALLOW_6379: "1"
+      # On a pull request, both engines run the same tests: the ones Auryn
+      # selected (select-tests), or the whole suite when it could not tell,
+      # or when it failed.
+      RUN_ALL: ${{ github.event_name != 'pull_request' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev]"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        # No dependency cache: it would hold torch and its CUDA wheels, ~2.8 GB
+        # per Python version even pruned (measured on #591), so slower to
+        # restore than uv is to download them, and three of them would evict
+        # Auryn's graph from the repository's 10 GB of Actions cache.
+        with:
+          enable-cache: false
+      - run: uv pip install --system -e ".[dev]"
+      - name: Download Auryn's selection
+        if: env.RUN_ALL == 'false'
+        # Missing, the run step falls back to the whole suite.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: auryn-selection
+          path: ${{ runner.temp }}/auryn-selection
       - name: Wait for FalkorDB
         # The service container is healthchecked above, but give the
         # graph layer an extra moment to be reachable from Python.
@@ -300,25 +355,7 @@ jobs:
         # (the structured-ingestion, backfill, cached-extraction and
         # ontology-evolution suites) runs here against the live service. The
         # unit job skips them, so this is the only place they run at all.
-        # On a pull request, both engines run the same tests: the ones Auryn
-        # selected (select-tests), or the whole suite when it could not tell,
-        # or when it failed.
-        env:
-          RUN_ALL: ${{ github.event_name != 'pull_request' || needs.select-tests.result != 'success' || needs.select-tests.outputs.run-all != 'false' }}
-          SELECTED: ${{ needs.select-tests.outputs.tests }}
-        run: |
-          if [ "$RUN_ALL" = true ]; then
-            python -m pytest tests/ -q
-          else
-            # ids are relative to the repository root; this job runs in graphrag_sdk/
-            jq -r '.[]' <<<"$SELECTED" | sed 's#^graphrag_sdk/##' > "$RUNNER_TEMP/selected.txt"
-            if [ -s "$RUNNER_TEMP/selected.txt" ]; then
-              echo "Running the $(wc -l < "$RUNNER_TEMP/selected.txt") tests Auryn selected."
-              xargs -r -d '\n' -a "$RUNNER_TEMP/selected.txt" python -m pytest -q
-            else
-              echo "No tests selected: no test runs the code this pull request changes."
-            fi
-          fi
+        run: ../.github/scripts/run-tests.sh -q
 
   # A cron job has nobody watching it: GitHub only emails whoever last touched
   # the cron line, so a red nightly would otherwise go unnoticed. The reporter
