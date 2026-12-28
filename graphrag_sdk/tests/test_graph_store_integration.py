@@ -395,6 +395,21 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
             ["(Alice, WORKS_AT, Acme): d-two", "d-two", ["c3"], True]
         ]
 
+    async def test_a_fact_built_from_a_removed_piped_description_goes(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        for chunk, text in (("c2", "A | B"), ("c3", "d-two")):
+            partial = _works_at(chunk, "unused", text)
+            del partial.properties["fact"]
+            await people.upsert_relationships([partial])
+            if chunk == "c2":
+                await people.delete_stale_relationships(["alice"], ["c1"])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [
+            ["(Alice, WORKS_AT, Acme): d-two", "d-two", ["c3"], True]
+        ]
+
     async def test_a_chunk_keeps_every_entry_it_recorded(self, people):
         await people.upsert_relationships([_works_at("c9", "CEO", "d-CEO")])
         await people._conn.query(

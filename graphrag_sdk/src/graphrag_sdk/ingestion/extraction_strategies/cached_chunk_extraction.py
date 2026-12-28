@@ -77,7 +77,7 @@ from graphrag_sdk.core.models import (
     TextChunks,
 )
 from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
-from graphrag_sdk.ingestion.resolution_strategies.base import description_list
+from graphrag_sdk.ingestion.resolution_strategies.base import description_list, said_entries
 from graphrag_sdk.utils.cypher import merge_key_value
 
 if TYPE_CHECKING:
@@ -99,18 +99,6 @@ def _rel_type_key(value: Any) -> Any:
     MERGEs on ``coalesce(rel_type, '')``, so ``None`` and missing are ``""``.
     """
     return merge_key_value("" if value is None else value)
-
-
-def _said_entries(props: dict[str, Any]) -> list[list[Any]]:
-    """A relationship write's ``SAID_ENTRY_KEY`` entries; for a write without
-    them, its own text, once per source chunk (none without text)."""
-    if SAID_ENTRY_KEY in props:
-        return list(props[SAID_ENTRY_KEY])
-    fact, description = props.get("fact"), props.get("description")
-    if fact is None and description is None:
-        return []
-    count = props.get(DESCRIPTION_COUNT_KEY) or 0
-    return [[cid, fact, description, count] for cid in props.get("source_chunk_ids") or []]
 
 
 class CachedChunkExtraction(ExtractionStrategy):
@@ -478,10 +466,11 @@ class CachedChunkExtraction(ExtractionStrategy):
                     # split the later text at ``|``.
                     # A later part's own text is what the document now says,
                     # but only for its own chunks: a cached chunk's entries
-                    # stay, and the other part's chunks record its text.
-                    old_props, new_props = current.properties or {}, rel.properties or {}
-                    if SAID_ENTRY_KEY in old_props or SAID_ENTRY_KEY in new_props:
-                        merged[SAID_ENTRY_KEY] = _said_entries(old_props) + _said_entries(new_props)
+                    # stay, and the other write's chunks record its text.
+                    if rel.type == "RELATES":
+                        merged[SAID_ENTRY_KEY] = said_entries(
+                            current.properties or {}
+                        ) + said_entries(rel.properties or {})
                     if "description" in (rel.properties or {}):
                         merged.pop(DESCRIPTION_COUNT_KEY, None)
                         if (rel.properties or {}).get(DESCRIPTION_COUNT_KEY) is not None:

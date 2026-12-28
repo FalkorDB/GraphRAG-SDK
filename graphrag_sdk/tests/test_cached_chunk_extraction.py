@@ -39,7 +39,8 @@ from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
 from graphrag_sdk.ingestion.extraction_strategies.cached_chunk_extraction import (
     CachedChunkExtraction,
 )
-from graphrag_sdk.storage.graph_store import GraphStore
+from graphrag_sdk.ingestion.resolution_strategies.base import remap_relationships
+from graphrag_sdk.storage.graph_store import GraphStore, _said_records
 
 from .conftest import MockLLM
 
@@ -1552,6 +1553,32 @@ class TestRelationshipMergeUnion:
             ["newA", "own text", "", 0],
             ["newB", "fresh text", None, 0],
         ]
+
+    def test_fresh_writes_folded_together_each_keep_their_chunks_text(self):
+        """Two fresh writes of one edge fold into the later one's text; each
+        chunk still records what its own write said."""
+        fresh = GraphData(
+            nodes=[],
+            relationships=[self._rel("engineer", ["c1"]), self._rel("CEO", ["c2"])],
+        )
+
+        (merged,) = CachedChunkExtraction._merge([GraphData(nodes=[]), fresh]).relationships
+
+        assert _said_records([merged.properties])["f"] == ["engineer", "CEO"]
+
+    def test_a_resolver_collapse_keeps_each_cached_chunks_entries(self):
+        """Resolution collapsing two cached edges onto one keeps the second
+        edge's chunk entries, not only its chunk ids."""
+        rels = []
+        for target, chunk, text in (("acme", "c1", "engineer"), ("acme_corp", "c2", "CEO")):
+            rel = self._rel("edge text", [chunk])
+            rel.end_node_id = target
+            rel.properties["said_entry"] = [[chunk, text, "", 0]]
+            rels.append(rel)
+
+        (out,) = remap_relationships(rels, {"acme_corp": "acme"})
+
+        assert _said_records([out.properties])["f"] == ["engineer", "CEO"]
 
     def test_fresh_description_brings_its_own_piece_count(self):
         """A cached joined description carries its piece count. A fresh

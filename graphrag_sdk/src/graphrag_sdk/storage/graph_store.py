@@ -44,6 +44,7 @@ from graphrag_sdk.storage.merge_query import (
     SAID_VERSION,
     SAID_VERSION_KEY,
     _described_fact_head,
+    _piece,
     combined_descriptions,
     copy_on_server,
     description_count_of,
@@ -2716,10 +2717,12 @@ class GraphStore:
         # A fact written as the bare form plus a description (one a dedup
         # merge joined, or one rebuilt here) that holds a piece only removed
         # entries said: a later description-only write left it in place.
+        # Each candidate is read as a piece, as the pieces it is matched to
+        # are (a whole description's ``|`` is stored there as ``¦``).
         tail = f"substring(coalesce(r.fact, ''), size({bare}) + 2)"
         built_gone = (
-            f"(coalesce(r.fact, '') STARTS WITH {bare} + ': ' AND any(p IN [{tail}] + "
-            f"split({tail}, '{DESCRIPTION_SEPARATOR}') "
+            f"(coalesce(r.fact, '') STARTS WITH ({bare} + ': ') AND any(p IN "
+            f"[t IN [{tail}] + split({tail}, '{DESCRIPTION_SEPARATOR}') | {_piece('t')}] "
             "WHERE p IN gone_pieces AND NOT p IN kept_pieces))"
         )
         await self._conn.query(
