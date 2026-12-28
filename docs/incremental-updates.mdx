@@ -47,7 +47,7 @@ The pipeline stores a SHA-256 `content_hash` on the Document. Re-ingesting or up
 
 The hash is written last, and only when every write was reported in full. A failed extraction, an edge the graph store dropped after a transient error, or a chunk left without an embedding withholds it, and `metadata["incomplete_writes"]` lists the shortfalls. The next `ingest()` or `update()` of that content then runs again and repairs the document instead of skipping it.
 
-Chunk ids are derived from the document id, the chunk's position and its text, so re-ingesting the same file writes onto the same chunk nodes. Inserting a paragraph re-ids every later chunk; only byte-identical files are a no-op.
+Chunk ids are derived from the document id, the chunk's position and its text, so re-ingesting the same file writes onto the same chunk nodes. Inserting a paragraph re-ids every later chunk; only byte-identical files are a no-op. Changed content under an existing id goes through `update()` even when you call `ingest()`, so the old version's chunks never stay beside the new ones. A chunk that fails extraction raises `ExtractionError` and the stored version stays live, as in a direct `update()`; only a document's first ingest is stored without a hash when a chunk fails. Empty content is refused with `ValueError` and the stored version kept, where a direct `update()` replaces it with an empty document.
 
 ---
 
@@ -262,7 +262,7 @@ result = await rag.apply_changes(
 | `loader` / `chunker` / `extractor` / `resolver` | Strategy overrides forwarded to the add/update path. Ignored for deletes.                                                                                                                  |
 | `cache_unchanged_chunks` | Forwarded to `update()` for the `modified` list. See [Chunk-level extraction cache](#chunk-level-extraction-cache).                                                                                |
 | `max_concurrency`    | Parallelism cap for `ingest()` of the `added` list. Safe to raise — adds have no orphan-cleanup race surface.                                                                                          |
-| `update_concurrency` | **Default 1, and you almost certainly should not raise it.** The orphan-cleanup invariant only holds while updates serialize. See [Concurrency](#concurrency-and-the-update_concurrency-trap) below.   |
+| `update_concurrency` | Updates on one `GraphRAG` instance run one at a time whatever this is, so raising it has no effect. **Default 1, and you almost certainly should not raise it.** The orphan-cleanup invariant only holds while updates serialize. See [Concurrency](#concurrency-and-the-update_concurrency-trap) below.   |
 
 The order `deletes → updates → adds` is part of the public contract; do not assume reordering is safe. Relationship tables (a `RelationshipMapping` in the ontology) in `added` or `modified` run after all of it, `modified` first, because their endpoints resolve against nodes the entity tables in the same batch write. A git diff that lists `consumed_batch.csv` before `unit.csv` still writes every edge, and each entry keeps its position in the result.
 
@@ -315,6 +315,8 @@ Raising `update_concurrency` above 1 is unsafe in general because the orphan-cle
 So an update doing orphan cleanup will always see at least one incident edge. Raising the default to ≥2 is **only safe** if you can independently guarantee that no two parallel updates can share an entity in their candidate snapshots. The integration test `test_concurrent_updates_preserve_shared_entity` is the tripwire for this invariant — break it before bumping the value.
 
 Concurrent updates to the **same** `document_id` are not supported: serialize them yourself.
+
+Within one `GraphRAG` instance, an `update()`, an `ingest()` that replaces changed content, and an ingest's crash recovery wait for that instance's running ingests (documents and tables) to finish writing, and new ingests wait while they run, so their orphan cleanup cannot delete an entity another ingest has written but not yet linked. An ingest that waited re-checks the stored document before writing (documents and tables), so it replaces or re-syncs a version an update wrote meanwhile instead of writing beside it, and writes afresh a document deleted meanwhile. If an update bound the `document_id` to a different file meanwhile, the waiting ingest is refused, not rebound. Two `ingest()` calls for the same `document_id` run one at a time, so a first ingest is never written beside another one's chunks; ingests of different ids still run in parallel. Separate processes or instances writing the same graph are not coordinated.
 
 ---
 

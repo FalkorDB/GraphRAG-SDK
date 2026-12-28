@@ -51,6 +51,9 @@ class FakeStore:
         self.queries.append(cypher)
         raise AssertionError("no database call expected")
 
+    async def get_document_record(self, document_id: str) -> None:
+        return None  # no stored document
+
 
 class FakeRAG:
     def __init__(self) -> None:

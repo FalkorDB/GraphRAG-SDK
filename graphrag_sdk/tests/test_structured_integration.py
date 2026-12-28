@@ -22,6 +22,7 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from dataclasses import replace
 
@@ -2140,6 +2141,147 @@ class TestTheFinalizeReminderCountsTables:
 
         assert result.relationships_written == 1
         assert rag._docs_since_dedup == 0
+
+
+class TestFirstTableWriteAndAReplacement:
+    async def test_replacement_waits_for_a_first_table_write(
+        self, real_falkordb_rag_factory, scripted_llm, orgs_csv, monkeypatch
+    ):
+        # The replacement drops Acme Corp from its document while the table is
+        # writing Acme Corp's row; its orphan cleanup must wait for that write.
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        llm = scripted_llm(
+            [("Acme Corp", "Organization", "v1")],
+            [("Globex", "Organization", "v2")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=None, ontology=_ontology(ORGS))
+        await rag.ingest(text="Acme Corp was audited.", document_id="edited")
+
+        running = 0
+        writing = asyncio.Event()
+        seen_by_updates: list[int] = []
+        original_run = StructuredIngestionPipeline.run
+        original_update = rag._update
+
+        async def slow_run(self_pipeline, *args, **kwargs):
+            nonlocal running
+            running += 1
+            writing.set()
+            try:
+                await asyncio.sleep(0.3)
+                return await original_run(self_pipeline, *args, **kwargs)
+            finally:
+                running -= 1
+
+        async def watched_update(*args, **kwargs):
+            seen_by_updates.append(running)
+            return await original_update(*args, **kwargs)
+
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(rag, "_update", watched_update)
+
+        async def replace():
+            await writing.wait()
+            await rag.ingest(text="Globex was audited.", document_id="edited")
+
+        await asyncio.gather(rag.ingest(orgs_csv), replace())
+
+        assert seen_by_updates == [0], "the replacement must wait for the table write"
+        rows = await _rows(rag, "MATCH (o:Organization {name: 'Acme Corp'}) RETURN count(o)")
+        assert rows == [[1]]
+
+    async def test_table_ingest_that_waited_for_an_update_resyncs(
+        self, real_falkordb_rag_factory, scripted_llm, orgs_csv, monkeypatch
+    ):
+        # The ingest finds no document and waits while an update writes the
+        # table; it must then re-sync rather than write the table a second time.
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        rag = real_falkordb_rag_factory(llm=scripted_llm(), resolver=None, ontology=_ontology(ORGS))
+        writing = asyncio.Event()
+        runs = 0
+        original_run = StructuredIngestionPipeline.run
+
+        async def slow_run(self_pipeline, *args, **kwargs):
+            nonlocal runs
+            runs += 1
+            writing.set()
+            await asyncio.sleep(0.3)
+            return await original_run(self_pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", slow_run)
+
+        async def late_ingest():
+            await writing.wait()
+            return await rag.ingest(orgs_csv)
+
+        await asyncio.gather(rag.update(orgs_csv, if_missing="ingest"), late_ingest())
+
+        assert runs == 1, "the waiting ingest must not write the table again"
+        rows = await _rows(rag, "MATCH (o:Organization {name: 'Acme Corp'}) RETURN count(o)")
+        assert rows == [[1]]
+
+    async def test_table_ingest_that_waited_for_a_failed_update_recovers_it_first(
+        self, real_falkordb_rag_factory, scripted_llm, orgs_csv, tmp_path, monkeypatch
+    ):
+        # The ingest finds nothing to recover and no document: an update has
+        # committed v2 and deleted the live Document, then fails to promote.
+        # Written as a first write beside the committed pending, the ingest's
+        # rows would be replaced by v2 at the next recovery.
+        from graphrag_sdk.core.exceptions import DatabaseError
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        rag = real_falkordb_rag_factory(llm=scripted_llm(), resolver=None, ontology=_ontology(ORGS))
+        await rag.ingest(orgs_csv)
+        doc_id = rag._table_document_id(ORGS)
+        v2_dir = tmp_path / "v2"
+        v2_dir.mkdir()
+        v2 = v2_dir / "orgs.csv"
+        v2.write_text(
+            "org_id,org_name,hq_country,employee_count\nORG-42,Acme Corp,FR,1200\n",
+            encoding="utf-8",
+        )
+        checked = asyncio.Event()
+        deleted = asyncio.Event()
+        store = rag._graph_store
+        original_run = StructuredIngestionPipeline.run
+        original_recover = rag._recover_before_ingest
+        original_cutover = store.rollforward_cutover
+        failed: list[str] = []
+
+        async def held_run(self_pipeline, *args, **kwargs):
+            if "__pending__" in (kwargs.get("document_id") or ""):
+                await checked.wait()
+            return await original_run(self_pipeline, *args, **kwargs)
+
+        async def recover_then_wait(*args, **kwargs):
+            await original_recover(*args, **kwargs)
+            if not checked.is_set():
+                checked.set()
+                await deleted.wait()
+
+        async def failing_cutover(**kwargs):
+            if not failed:
+                failed.append(kwargs["pending_id"])
+                await store.delete_document_chunks_and_node(kwargs["real_id"])
+                deleted.set()
+                raise DatabaseError("connection lost")
+            return await original_cutover(**kwargs)
+
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", held_run)
+        monkeypatch.setattr(rag, "_recover_before_ingest", recover_then_wait)
+        monkeypatch.setattr(store, "rollforward_cutover", failing_cutover)
+
+        outcomes = await asyncio.gather(
+            rag.update(str(v2), document_id=doc_id), rag.ingest(orgs_csv), return_exceptions=True
+        )
+
+        assert isinstance(outcomes[0], DatabaseError) and failed
+        assert not isinstance(outcomes[1], BaseException), outcomes[1]
+        assert await store.find_pending(doc_id) is None
+        rows = await _rows(rag, "MATCH (o:Organization) RETURN o.name ORDER BY o.name")
+        assert rows == [["Acme Corp"], ["Globex"]]
 
 
 class TestDistinctKeysStayDistinctInTheGraph:

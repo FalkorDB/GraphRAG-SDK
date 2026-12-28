@@ -46,6 +46,7 @@ from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import (
     LLMExtractor,
     _build_spans,
     _json_text,
+    _json_type_name,
     _strip_markdown_fences,
     compute_entity_id,
     is_valid_entity_name,
@@ -904,9 +905,19 @@ class GraphExtraction(ExtractionStrategy):
             for item in step2_results:
                 chunk_idx = step2_indices[item.index]
                 chunk = active_chunks[chunk_idx]
-                if not item.ok:
+                data: dict[str, Any] | None = None
+                error: object = item.error
+                if item.ok:
+                    assert item.response is not None
+                    try:
+                        data = self._load_step2_json(item.response.content)
+                    except ValueError as exc:
+                        # Malformed or cut off: as lost as a failed call, not
+                        # a chunk with no relations.
+                        error = f"unusable reply, {exc}"
+                if data is None:
                     ctx.log(
-                        f"Step 2 verify+rels failed for chunk {chunk.index}: {item.error}",
+                        f"Step 2 verify+rels failed for chunk {chunk.index}: {error}",
                         logging.WARNING,
                     )
                     # Step 1 entities survive but this chunk's relations are
@@ -927,16 +938,21 @@ class GraphExtraction(ExtractionStrategy):
                     all_entities.extend(chunk_entities[chunk_idx])
                     continue
 
-                assert item.response is not None
-                verified_ents, rels, step2_malformed = self._parse_step2(
-                    item.response.content, entity_types, chunk.uid, ontology
+                verified_ents, rels, step2_malformed = self._parse_step2_data(
+                    data, entity_types, chunk.uid, ontology
                 )
                 if step2_malformed:
                     # The valid field's records are kept below. The broken one
                     # is reported, not read as a valid empty array. A chunk
                     # that already failed step 1 is not double-counted.
+                    bad = "; ".join(
+                        f'"{key}" is a JSON {_json_type_name(data[key])}, not an array'
+                        for key in ("entities", "relationships")
+                        if key in data and not isinstance(data[key], list)
+                    )
                     ctx.log(
-                        f"Step 2 verify+rels returned a malformed field for chunk {chunk.index}",
+                        f"Step 2 verify+rels returned a malformed field for chunk "
+                        f"{chunk.index}: {bad}",
                         logging.WARNING,
                     )
                     if chunk.uid not in failed_chunk_uids:
@@ -1123,6 +1139,25 @@ class GraphExtraction(ExtractionStrategy):
     # ── Step 2 Response Parsing ──────────────────────────────────
 
     @staticmethod
+    def _load_step2_json(content: str) -> dict[str, Any]:
+        """The step 2 reply as a JSON object.
+
+        Raises ``ValueError`` when it is not one: malformed, cut off at the
+        output limit (no provider reports why a reply ended, and a cut-off
+        object does not parse), or another JSON type. Such a reply is lost; it
+        does not mean the chunk has no entities or relations. An object whose
+        ``entities`` or ``relationships`` is not an array is returned: its
+        other field still counts (see :meth:`_parse_step2_data`).
+        """
+        try:
+            data = json.loads(_strip_markdown_fences(content))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON ({exc.msg} at char {exc.pos})") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"a JSON {_json_type_name(data)}, not an object")
+        return data
+
+    @staticmethod
     def _parse_step2_response(
         content: str,
         entity_types: list[str],
@@ -1131,10 +1166,18 @@ class GraphExtraction(ExtractionStrategy):
     ) -> tuple[list[ExtractedEntity], list[ExtractedRelation]]:
         """Parse the step 2 LLM response (verified entities + relationships).
 
-        See :meth:`_parse_step2` for the same parse with a malformed-field flag.
+        An unusable reply gives ``([], [])``. ``extract()`` does not use this:
+        it tells such a reply apart (:meth:`_load_step2_json`) and reports the
+        chunk in ``relation_failed_chunks``, as it does one whose ``entities``
+        or ``relationships`` is not an array (see :meth:`_parse_step2_data`).
         """
-        entities, relations, _ = GraphExtraction._parse_step2(
-            content, entity_types, source_chunk_id, ontology
+        try:
+            data = GraphExtraction._load_step2_json(content)
+        except ValueError as exc:
+            logger.warning("Step 2 returned %s for chunk %s", exc, source_chunk_id)
+            return [], []
+        entities, relations, _ = GraphExtraction._parse_step2_data(
+            data, entity_types, source_chunk_id, ontology
         )
         return entities, relations
 
@@ -1145,7 +1188,24 @@ class GraphExtraction(ExtractionStrategy):
         source_chunk_id: str,
         ontology: Ontology | None = None,
     ) -> tuple[list[ExtractedEntity], list[ExtractedRelation], bool]:
-        """Parse the step 2 LLM response (verified entities + relationships).
+        """:meth:`_parse_step2_response` with :meth:`_parse_step2_data`'s
+        malformed-field flag. A reply that is not a JSON object gives
+        ``([], [], False)``."""
+        try:
+            data = GraphExtraction._load_step2_json(content)
+        except ValueError as exc:
+            logger.warning("Step 2 returned %s for chunk %s", exc, source_chunk_id)
+            return [], [], False
+        return GraphExtraction._parse_step2_data(data, entity_types, source_chunk_id, ontology)
+
+    @staticmethod
+    def _parse_step2_data(
+        data: dict[str, Any],
+        entity_types: list[str],
+        source_chunk_id: str,
+        ontology: Ontology | None = None,
+    ) -> tuple[list[ExtractedEntity], list[ExtractedRelation], bool]:
+        """Read the verified entities and relationships out of a step 2 reply.
 
         The third element is ``True`` when ``entities`` or ``relationships``
         is present but not a JSON array (``null``, a number, a string). The
@@ -1159,17 +1219,6 @@ class GraphExtraction(ExtractionStrategy):
         are never dropped — downstream storage strips ``None`` so the graph
         sees "key missing" for the unfilled slots.
         """
-        text = _strip_markdown_fences(content)
-
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            logger.warning("Step 2 returned invalid JSON for chunk %s", source_chunk_id)
-            return [], [], False
-
-        if not isinstance(data, dict):
-            return [], [], False
-
         ent_props_by_label: dict[str, dict[str, Attribute]] = {}
         rel_props_by_label: dict[str, dict[str, Attribute]] = {}
         if ontology is not None:

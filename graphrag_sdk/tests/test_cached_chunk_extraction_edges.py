@@ -590,12 +590,12 @@ class TestChunkCacheEdges:
         assert "cache_stats" not in result.metadata
         assert ex.seen_chunk_texts[before:] == []
 
-    async def test_incomplete_reingest_clears_previous_hash(self, make_rag):
-        """An incomplete ingest of changed text must not keep the old hash.
+    async def test_incomplete_reingest_leaves_nothing_for_the_cache_to_trust(self, make_rag):
+        """An ingest of changed text that fails a chunk replaces nothing.
 
-        The old hash certified chunks that are no longer the only ones
-        stored, and a cached update would trust it and copy the failed
-        chunk's empty extraction as complete.
+        The stored version and the hash certifying it stay, so a cached
+        update reuses only the chunks of that complete version and extracts
+        the failed chunk rather than copying its empty extraction.
         """
         rag = make_rag()
         await rag.ingest(
@@ -605,18 +605,20 @@ class TestChunkCacheEdges:
             extractor=ScriptedExtractor(),
             resolver=ExactMatchResolution(),
         )
-        assert (await rag._graph_store.get_document_record("doc")).content_hash
+        stored_hash = (await rag._graph_store.get_document_record("doc")).content_hash
+        assert stored_hash
 
         text = SEP.join([C_ALICE, C_CAROL])
-        first = await rag.ingest(
-            text=text,
-            document_id="doc",
-            chunker=SepChunking(),
-            extractor=_FailAliceExtractor(),
-            resolver=ExactMatchResolution(),
-        )
-        assert first.metadata.get("incomplete_writes")
-        assert not (await rag._graph_store.get_document_record("doc")).content_hash
+        with pytest.raises(ExtractionError):
+            await rag.ingest(
+                text=text,
+                document_id="doc",
+                chunker=SepChunking(),
+                extractor=_FailAliceExtractor(),
+                resolver=ExactMatchResolution(),
+            )
+        record = await rag._graph_store.get_document_record("doc")
+        assert record.content_hash == stored_hash
 
         ex = ScriptedExtractor()
         result = await rag.update(
@@ -628,7 +630,7 @@ class TestChunkCacheEdges:
             cache_unchanged_chunks=True,
         )
         assert C_ALICE in ex.seen_chunk_texts
-        assert result.metadata["cache_stats"]["cached_chunks"] == 0
+        assert result.metadata["cache_stats"]["cached_chunks"] == 1
         assert {"Alice", "Acme"} <= {e[0] for e in (await _snapshot(rag))["entities"]}
         assert (await rag._graph_store.get_document_record("doc")).content_hash
         await _assert_no_dangling_provenance(rag)
