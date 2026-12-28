@@ -396,8 +396,9 @@ SAID_VERSION = 1
 
 #: On a RELATES edge, what each document's write said: four parallel lists,
 #: one entry per source chunk of each write that carried a fact or a
-#: description -- the chunk, and the fact (``''`` for
-#: none), description and description piece count (0 for none) it wrote. The edge's own
+#: description -- the chunk, and the fact (``false`` for none, ``''`` for one
+#: it emptied), description (likewise) and description piece count (0 for
+#: none) it wrote. The edge's own
 #: ``fact`` and ``description`` are the last write's; when a delete or an
 #: update removes a document's chunks, its entries go and text only they
 #: supported is rebuilt from the entries left

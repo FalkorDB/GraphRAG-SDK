@@ -13,7 +13,15 @@ from uuid import uuid4
 import pytest
 
 from graphrag_sdk.core.connection import ConnectionConfig, FalkorDBConnection
-from graphrag_sdk.core.models import ExtractedRelation, GraphNode, GraphRelationship
+from graphrag_sdk.core.models import (
+    ExtractedRelation,
+    GraphData,
+    GraphNode,
+    GraphRelationship,
+)
+from graphrag_sdk.ingestion.extraction_strategies.cached_chunk_extraction import (
+    CachedChunkExtraction,
+)
 from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
 from graphrag_sdk.ingestion.resolution_strategies.base import remap_relationships
 from graphrag_sdk.storage.graph_store import GraphStore
@@ -508,6 +516,58 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         await people.delete_stale_relationships(["alice"], ["c2"])
 
         assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
+    async def test_a_write_without_a_fact_does_not_vouch_for_an_emptied_one(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "", "d-engineer")])
+        partial = _works_at("c3", "unused", "d-other")
+        del partial.properties["fact"]
+        await people.upsert_relationships([partial])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-other", ["c1", "c3"], True]]
+
+    async def test_a_write_without_a_description_does_not_vouch_for_an_emptied_one(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "CEO", "")])
+        bare = _works_at("c3", "CEO", "unused")
+        del bare.properties["description"]
+        await people.upsert_relationships([bare])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["CEO", "d-engineer", ["c1", "c3"], True]]
+
+    async def test_a_folded_partial_write_keeps_its_chunks_new_fact(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        fresh = _works_at("c1", "CEO", "unused")
+        del fresh.properties["description"]
+        partial = _works_at("c1", "unused", "d-CEO")
+        del partial.properties["fact"]
+        (merged,) = CachedChunkExtraction._merge(
+            [GraphData(relationships=[fresh]), GraphData(relationships=[partial])]
+        ).relationships
+        await people.upsert_relationships([merged])
+        await people.upsert_relationships([_works_at("c2", "manager", "d-manager")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["CEO", "d-CEO", ["c1"], True]]
+
+    async def test_a_fact_built_under_an_alias_goes_with_its_description(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        for chunk, text, name in (("c2", "d-one", "Alice"), ("c3", "d-two", "Ali")):
+            partial = _works_at(chunk, "unused", text)
+            del partial.properties["fact"]
+            partial.properties["src_name"] = name
+            await people.upsert_relationships([partial])
+            if chunk == "c2":
+                await people.delete_stale_relationships(["alice"], ["c1"])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["(Ali, WORKS_AT, Acme): d-two", "d-two", ["c3"], True]]
 
 
 class TestChangedFactDropsItsEmbedding:

@@ -215,8 +215,9 @@ def _relates_said(said: str) -> tuple[str, str]:
     nothing.
 
     A write without a fact records the one its chunk's earlier entry said,
-    or none (``''``): the fact the edge kept may be another document's, which
-    a description-only write does not support. Likewise a write without a
+    or none (``false``, which no fact is: ``''`` is a write that emptied it):
+    the fact the edge kept may be another document's, which a
+    description-only write does not support. Likewise a write without a
     description.
     """
     c, f, d, n = RELATES_SAID_KEYS
@@ -231,8 +232,8 @@ def _relates_said(said: str) -> tuple[str, str]:
 
     new = {
         c: f"{said}.c",
-        f: f"[{each} | coalesce({said}.f[i], {earlier(f)}, '')]",
-        d: f"[{each} | coalesce({said}.d[i], {earlier(d)}, '')]",
+        f: f"[{each} | coalesce({said}.f[i], {earlier(f)}, false)]",
+        d: f"[{each} | coalesce({said}.d[i], {earlier(d)}, false)]",
         n: (
             f"[{each} | CASE WHEN {said}.d[i] IS NOT NULL THEN {said}.n[i] "
             f"ELSE coalesce({earlier(n)}, 0) END]"
@@ -254,13 +255,16 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
     vouched for that text.
 
     A later write from the same chunk replaces an earlier one, keeping its
-    fact and description when it has none of its own. A write without a
-    fact records null under ``f``, for ``_relates_said`` to fill in from its
-    chunk's stored entry, else none. A write that carries ``SAID_ENTRY_KEY``
-    (cached chunks replaying the edge's text) records those entries instead
-    of its text, and nothing for a chunk without one: the text it replays
-    may be another document's. A write without source chunks, or with
-    neither a fact nor a description, records nothing.
+    fact and description when it has none of its own; so does each of a
+    chunk's ``SAID_ENTRY_KEY`` entries (several writes folded into one) after
+    the one before it, which goes when it said nothing the later one does
+    not. A write without a fact records null under ``f``, for
+    ``_relates_said`` to fill in from its chunk's stored entry, else none. A
+    write that carries ``SAID_ENTRY_KEY`` (cached chunks replaying the edge's
+    text) records those entries instead of its text, and nothing for a chunk
+    without one: the text it replays may be another document's. A write
+    without source chunks, or with neither a fact nor a description, records
+    nothing.
     """
     by_chunk: dict[str, list[tuple[Any, Any, int]]] = {}
     for props in writes:
@@ -268,7 +272,18 @@ def _said_records(writes: list[dict[str, Any]]) -> dict[str, list[Any]]:
         if entries is not None:
             replayed: dict[str, list[tuple[Any, Any, int]]] = {}
             for cid, fact, description, count in entries:
-                replayed.setdefault(cid, []).append((fact, description, count or 0))
+                said = replayed.setdefault(cid, [])
+                before = said[-1] if said else (by_chunk.get(cid) or [None])[-1]
+                if fact is None and before:
+                    fact = before[0]
+                if description is None and before:
+                    description, count = before[1], before[2]
+                if said and all(
+                    v is None or v == w
+                    for v, w in zip(said[-1][:2], (fact, description), strict=True)
+                ):
+                    said.pop()
+                said.append((fact, description, count or 0))
             for cid, said in replayed.items():
                 by_chunk.pop(cid, None)
                 by_chunk[cid] = said
@@ -2400,19 +2415,22 @@ class GraphStore:
     def _said_by_chunk(lists: Any) -> dict[str, list[list[Any]]]:
         """Each chunk's entries in an edge's ``RELATES_SAID_KEYS`` lists, in
         order, each as ``[fact, description, piece count]`` (a dedup merge can
-        leave a chunk several); none for lists an earlier version or a
-        tampered edge left uneven."""
+        leave a chunk several), with None for a fact or description the write
+        left out; none for lists an earlier version or a tampered edge left
+        uneven."""
         lists = list(lists)[:4] + [None] * (4 - len(lists))
         chunks, facts, descriptions, counts = (v if isinstance(v, list) else [] for v in lists)
         if not len(chunks) == len(facts) == len(descriptions) == len(counts):
             return {}
         said: dict[str, list[list[Any]]] = {}
         for cid, fact, description, count in zip(chunks, facts, descriptions, counts, strict=True):
-            if isinstance(cid, str) and isinstance(fact, str) and isinstance(description, str):
+            if isinstance(cid, str) and all(
+                isinstance(v, str) or v is False for v in (fact, description)
+            ):
                 said.setdefault(cid, []).append(
                     [
-                        fact,
-                        description,
+                        None if fact is False else fact,
+                        None if description is False else description,
                         count if isinstance(count, int) and not isinstance(count, bool) else 0,
                     ]
                 )
@@ -2710,7 +2728,7 @@ class GraphStore:
 
         def pieces(indexes: str) -> str:
             entries = (
-                f"[i IN {indexes} | {{description: sd[i], "
+                f"[i IN {indexes} WHERE sd[i] <> false | {{description: sd[i], "
                 f"{DESCRIPTION_COUNT_KEY}: CASE WHEN coalesce(sn[i], 0) > 1 "
                 "THEN sn[i] ELSE null END}]"
             )
@@ -2720,16 +2738,28 @@ class GraphStore:
             "'(' + coalesce(r.src_name, a.name, a.id) + ', ' + coalesce(r.rel_type, '') "
             "+ ', ' + coalesce(r.tgt_name, b.name, b.id) + ')'"
         )
-        # A fact written as the bare form plus a description (one a dedup
-        # merge joined, or one rebuilt here) that holds a piece only removed
-        # entries said: a later description-only write left it in place.
-        # Each candidate is read as a piece, as the pieces it is matched to
-        # are (a whole description's ``|`` is stored there as ``¦``).
-        tail = f"substring(coalesce(r.fact, ''), size({bare}) + 2)"
+        # A fact written as a ``(source, TYPE, target)`` head plus a
+        # description (one a dedup merge joined, or one rebuilt here) that
+        # holds a piece only removed entries said: a later description-only
+        # write left it in place. The head may name the endpoints as an
+        # earlier write did (a later one can rename them), so the description
+        # is found after the head's ``TYPE`` as well as after the current
+        # bare form. Each candidate is read as a piece, as the pieces it is
+        # matched to are (a whole description's ``|`` is stored there as ``¦``).
+        fact = "coalesce(r.fact, '')"
+        mid = "(', ' + coalesce(r.rel_type, '') + ', ')"
+        after = f"substring({fact}, size(head(split({fact}, {mid}))) + size({mid}))"
+        tails = (
+            f"[t IN [[{fact} STARTS WITH ({bare} + ': '), "
+            f"substring({fact}, size({bare}) + 2)], "
+            f"[{fact} STARTS WITH '(' AND size(split({fact}, {mid})) > 1 "
+            f"AND size(split({after}, '): ')) > 1, "
+            f"substring({after}, size(head(split({after}, '): '))) + 3)]] WHERE t[0] = true | t[1]]"
+        )
         built_gone = (
-            f"(coalesce(r.fact, '') STARTS WITH ({bare} + ': ') AND any(p IN "
-            f"[t IN [{tail}] + split({tail}, '{DESCRIPTION_SEPARATOR}') | {_piece('t')}] "
-            "WHERE p IN gone_pieces AND NOT p IN kept_pieces))"
+            f"any(p IN [t IN reduce(acc = [], x IN {tails} | "
+            f"acc + [x] + split(x, '{DESCRIPTION_SEPARATOR}')) | {_piece('t')}] "
+            "WHERE p IN gone_pieces AND NOT p IN kept_pieces)"
         )
         await self._conn.query(
             "UNWIND $ids AS eid "
@@ -2757,14 +2787,16 @@ class GraphStore:
             "AND (r.fact IN gone_facts OR built_gone)) "
             # A fact a removed write emptied: a remaining one's comes back.
             "OR (coalesce(r.fact, '') = '' AND '' IN gone_facts AND NOT '' IN facts "
-            "AND any(x IN facts WHERE x <> '')) AS fact_gone, "
-            "[i IN range(0, size(facts) - 1) WHERE facts[i] <> ''] AS told "
+            "AND any(x IN facts WHERE x <> false AND x <> '')) AS fact_gone, "
+            "[i IN range(0, size(facts) - 1) WHERE facts[i] <> false AND facts[i] <> ''] "
+            "AS told "
             "WITH a, b, r, ids, facts, ds, ns, left, d_changed, fact_gone, told, "
             "CASE WHEN fact_gone AND size(told) > 0 THEN facts[told[size(told) - 1]] "
             "WHEN fact_gone THEN '' ELSE r.fact END AS base_f, "
-            "[i IN range(0, size(ds) - 1) WHERE ds[i] <> ''] AS described "
+            "[i IN range(0, size(ds) - 1) WHERE ds[i] <> false AND ds[i] <> ''] AS described "
             "WITH a, b, r, ids, facts, ds, ns, left, d_changed, fact_gone, told, base_f, "
-            "described, [i IN described WHERE facts[i] = base_f OR facts[i] = ''] AS beside "
+            "described, [i IN described WHERE facts[i] = base_f OR facts[i] = false "
+            "OR facts[i] = ''] AS beside "
             "WITH a, b, r, ids, facts, ds, ns, left, d_changed, fact_gone, told, "
             "CASE WHEN size(beside) > 0 THEN beside[size(beside) - 1] "
             "WHEN size(described) > 0 THEN described[size(described) - 1] "

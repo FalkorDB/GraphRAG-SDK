@@ -302,7 +302,8 @@ class ChunkRelationshipRow(DataModel):
     src_name: str | None = None
     tgt_name: str | None = None
     #: What this chunk's own writes of the edge said -- each as ``[fact,
-    #: description, piece count]`` (``''`` and 0 for none) -- when the edge
+    #: description, piece count]`` (None and 0 for one a write left out;
+    #: ``''`` for one it emptied) -- when the edge
     #: recorded them. The edge's ``fact`` and ``description`` are the last
     #: write's, which may be another document's; a cached replay records
     #: these entries instead.
