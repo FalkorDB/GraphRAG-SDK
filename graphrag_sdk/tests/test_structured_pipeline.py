@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from graphrag_sdk.core.context import Context
-from graphrag_sdk.core.models import DocumentInfo
+from graphrag_sdk.core.models import DocumentInfo, GraphRelationship
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import compute_entity_id
 from graphrag_sdk.ingestion.loaders.record_loader import CsvRecordLoader, RecordBatch
 from graphrag_sdk.ingestion.mapping import (
@@ -31,6 +31,8 @@ from graphrag_sdk.ingestion.mapping import (
 )
 from graphrag_sdk.ingestion.structured_pipeline import (
     StructuredIngestionPipeline,
+    _fact_name,
+    _set_edge_facts,
     record_cells,
     record_chunk_uid,
     records_content_hash,
@@ -315,6 +317,423 @@ class TestStructuredIngest:
         works_at = [r for r in store.relationships if r.properties.get("rel_type") == "WORKS_AT"]
         assert len(works_at) == 2
         assert all(r.type == "RELATES" for r in works_at)
+
+    async def test_each_row_edge_has_its_own_fact(self, tmp_path, ctx: Context):
+        """finalize() embeds ``fact``; alias-built text gave every edge of a link
+        one vector, so a question about one row could not rank its edge first."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\n"
+            "E-1,Alice Smith,ORG-42,Acme Corp\n"
+            "E-2,Bob Jones,ORG-42,Acme Corp\n"
+            "E-3,Carol White,ORG-7,Globex\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = [
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        ]
+        assert sorted(facts) == [
+            "(Alice Smith, WORKS_AT, Acme Corp)",
+            "(Bob Jones, WORKS_AT, Acme Corp)",
+            "(Carol White, WORKS_AT, Globex)",
+        ]
+
+    async def test_same_named_entities_get_distinct_facts(self, tmp_path, ctx: Context):
+        """Two rows sharing a name keep distinct ids; their facts must differ too."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\n"
+            "E-1,John Smith,ORG-42,Acme Corp\n"
+            "E-2,John Smith,ORG-42,Acme Corp\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(John Smith (E-1), WORKS_AT, Acme Corp)",
+            "(John Smith (E-2), WORKS_AT, Acme Corp)",
+        ]
+
+    async def test_a_fact_falls_back_to_the_key_when_a_name_is_missing(
+        self, pipeline, employees_csv, ctx: Context
+    ):
+        """The org has no name column, so its key stands in rather than the alias."""
+        pipe, store = pipeline
+        await pipe.run(str(employees_csv), EMPLOYEES, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(Alice Smith, WORKS_AT, ORG-42)",
+            "(Bob Jones, WORKS_AT, ORG-42)",
+        ]
+
+    async def test_endpoints_sharing_a_name_are_told_apart_by_label(self, tmp_path, ctx: Context):
+        """``(Paris, WORKS_AT, Paris)`` reads as a self loop; the labels say it is not."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\nE-1,Paris,ORG-1,Paris\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = [
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        ]
+        assert facts == ["(Paris (Person), WORKS_AT, Paris (Organization))"]
+
+    async def test_a_name_shared_across_a_rows_edges_is_told_apart_by_label(
+        self, tmp_path, ctx: Context
+    ):
+        """Two edges to an Organization and a Location both called Paris are
+        distinct edges; one fact for both would give them one vector."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name,loc_id,loc_name\n"
+            "E-1,Alice,ORG-1,Paris,LOC-1,Paris\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[
+                    Link("ASSOCIATED_WITH", to="Organization", by="org_id", name="org_name"),
+                    Link("ASSOCIATED_WITH", to="Location", by="loc_id", name="loc_name"),
+                ],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "ASSOCIATED_WITH"
+        )
+        assert facts == [
+            "(Alice, ASSOCIATED_WITH, Paris (Location))",
+            "(Alice, ASSOCIATED_WITH, Paris (Organization))",
+        ]
+
+    async def test_a_name_shared_across_rows_is_told_apart_by_label(self, tmp_path, ctx: Context):
+        """The Organization and the Location called Paris arrive on two rows of
+        one entity; the batch, not the row, decides that the name is shared."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name,loc_id,loc_name\n"
+            "E-1,Alice,ORG-1,Paris,,\n"
+            "E-1,Alice,,,LOC-1,Paris\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[
+                    Link("ASSOCIATED_WITH", to="Organization", by="org_id", name="org_name"),
+                    Link("ASSOCIATED_WITH", to="Location", by="loc_id", name="loc_name"),
+                ],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "ASSOCIATED_WITH"
+        )
+        assert facts == [
+            "(Alice, ASSOCIATED_WITH, Paris (Location))",
+            "(Alice, ASSOCIATED_WITH, Paris (Organization))",
+        ]
+
+    async def test_a_name_that_reads_as_a_qualified_one_is_qualified_too(
+        self, tmp_path, ctx: Context
+    ):
+        """E-1's ambiguous name is written ``John Smith (E-1)``; E-9 is literally
+        called that, and its edge must not share E-1's fact."""
+        path = tmp_path / "e.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\n"
+            "E-1,John Smith,ORG-42,Acme Corp\n"
+            "E-2,John Smith,ORG-42,Acme Corp\n"
+            "E-9,John Smith (E-1),ORG-42,Acme Corp\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="e.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = RecordingGraphStore()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(John Smith (E-1) (E-9), WORKS_AT, Acme Corp)",
+            "(John Smith (E-1), WORKS_AT, Acme Corp)",
+            "(John Smith (E-2), WORKS_AT, Acme Corp)",
+        ]
+
+    @pytest.mark.parametrize(
+        "ends",
+        [
+            # Organization "Paris (Location)" reads as the Location called Paris.
+            [
+                ("Paris", "Organization", "ORG-1"),
+                ("Paris", "Location", "LOC-1"),
+                ("Paris (Location)", "Organization", "ORG-2"),
+            ],
+            # A Location literally called what the Organization Paris becomes.
+            [
+                ("Paris", "Organization", "ORG-1"),
+                ("Paris", "Location", "LOC-1"),
+                ("Paris (Organization)", "Location", "LOC-2"),
+            ],
+            # E-9's key-qualified name is E-5's literal one.
+            [
+                ("John Smith", "Person", "E-1"),
+                ("John Smith", "Person", "E-2"),
+                ("John Smith (E-1)", "Person", "E-9"),
+                ("John Smith (E-1) (E-9)", "Person", "E-5"),
+            ],
+        ],
+    )
+    def test_no_two_endpoints_read_the_same_once_qualified(self, ends):
+        """Qualifying one name can land it on another; the final texts decide."""
+        shared = [(name, label) for name, label, _ in ends]
+        names = {}
+        for name, label, key in ends:
+            # An ambiguous name keeps its entities under their keys, as a row does.
+            unique = shared.count((name, label)) == 1
+            node_id = compute_entity_id(name if unique else key, label)
+            names[node_id] = (_fact_name(node_id, label, name, key), label, key)
+        edges = [
+            GraphRelationship(
+                start_node_id="alice",
+                end_node_id=node_id,
+                type="RELATES",
+                properties={"rel_type": "ASSOCIATED_WITH"},
+            )
+            for node_id in names
+        ]
+        _set_edge_facts(edges, {**names, "alice": ("Alice", "Person", "E-0")})
+        facts = [edge.properties["fact"] for edge in edges]
+        assert len(set(facts)) == len(facts), facts
+
+    def test_only_endpoints_still_clashing_fall_back_to_their_ids(self):
+        """A chain that outlasts qualifying swaps only its own texts for ids;
+        an endpoint whose name never clashed keeps it."""
+        names = {
+            "a": ("X", "Person", ""),
+            "b": ("X", "Person", ""),
+            "c": ("X (a)", "Person", ""),
+            "d": ("X (a) (a)", "Person", ""),
+            "e": ("X (a) (a) (a)", "Person", ""),
+            # Reads as the id "a" falls back to.
+            "z": ("a", "Person", ""),
+            "alice": ("Alice", "Person", ""),
+        }
+        edges = [
+            GraphRelationship(
+                start_node_id="alice",
+                end_node_id=node_id,
+                type="RELATES",
+                properties={"rel_type": "KNOWS"},
+            )
+            for node_id in names
+            if node_id != "alice"
+        ]
+        _set_edge_facts(edges, names)
+        facts = [edge.properties["fact"] for edge in edges]
+        assert len(set(facts)) == len(facts), facts
+        assert all(fact.startswith("(Alice, KNOWS, ") for fact in facts), facts
+        assert "(Alice, KNOWS, a)" in facts and "(Alice, KNOWS, z)" in facts
+
+    async def test_a_reference_fact_names_a_graph_node_kept_under_its_key(
+        self, employees_csv, ctx: Context
+    ):
+        """Acme is ambiguous where it was written, so its node stayed under the
+        id ORG-42 gives -- the id this reference derives too. Same id, but the
+        node is still named."""
+        org = compute_entity_id("ORG-42", "Organization")
+
+        class GraphWithKeyedAcme(RecordingGraphStore):
+            async def resolve_by_entity_key(self, label, keys):
+                return {"ORG-42": [org]} if label == "Organization" else {}
+
+            async def entity_names(self, label, ids):
+                return {org: ("Acme", "ORG-42")} if org in ids else {}
+
+        store = GraphWithKeyedAcme()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(employees_csv), EMPLOYEES, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(Alice Smith, WORKS_AT, Acme (ORG-42))",
+            "(Bob Jones, WORKS_AT, Acme (ORG-42))",
+        ]
+
+    async def test_a_reference_fallback_is_what_its_row_called_the_node(
+        self, tmp_path, ctx: Context
+    ):
+        """ORG-1 and ORG-2 sit unnamed under their keys. A row calls ORG-2 Acme,
+        another calls ORG-1 "ORG-2" -- the id that name derives is ORG-2's node,
+        whose fallback the first reference has just set. ORG-1 must still fall
+        back to what its own row said."""
+        org = {key: compute_entity_id(key, "Organization") for key in ("ORG-1", "ORG-2")}
+
+        class GraphWithUnnamedOrgs(RecordingGraphStore):
+            async def resolve_by_entity_key(self, label, keys):
+                if label != "Organization":
+                    return {}
+                return {key: [org[key]] for key in keys if key in org}
+
+            async def entity_names(self, label, ids):
+                return {}
+
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "employee_id,full_name,org_id,org_name\n"
+            "E-1,Alice Smith,ORG-2,Acme\nE-2,Bob Jones,ORG-1,ORG-2\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="staff.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("WORKS_AT", to="Organization", by="org_id", name="org_name")],
+            )
+        )
+        store = GraphWithUnnamedOrgs()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(path), mapping, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(Alice Smith, WORKS_AT, Acme)",
+            "(Bob Jones, WORKS_AT, ORG-2)",
+        ]
+
+    async def test_a_self_reference_fact_names_the_row_it_resolves_to(
+        self, pipeline, tmp_path, ctx: Context
+    ):
+        """``manager_id`` carries only a key, but the row it points at is named."""
+        path = tmp_path / "staff.csv"
+        path.write_text(
+            "employee_id,full_name,manager_id\nE-1,Alice Smith,\nE-2,Bob Jones,E-1\n",
+            encoding="utf-8",
+        )
+        mapping = record_mapping_for(
+            TableMapping(
+                source="staff.csv",
+                label="Person",
+                key="employee_id",
+                name="full_name",
+                links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+            )
+        )
+        pipe, store = pipeline
+        await pipe.run(str(path), mapping, ctx)
+        facts = [
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "REPORTS_TO"
+        ]
+        assert facts == ["(Bob Jones, REPORTS_TO, Alice Smith)"]
+
+    async def test_a_reference_fact_names_the_node_already_in_the_graph(
+        self, employees_csv, ctx: Context
+    ):
+        """ORG-42 was written by an earlier table as Acme Corp; the edge lands
+        there, so its fact names it rather than the bare key."""
+        acme = compute_entity_id("Acme Corp", "Organization")
+
+        class GraphWithAcme(RecordingGraphStore):
+            async def resolve_by_entity_key(self, label, keys):
+                return {"ORG-42": [acme]} if label == "Organization" else {}
+
+            async def entity_names(self, label, ids):
+                return {acme: ("Acme Corp", "ORG-42")} if acme in ids else {}
+
+        store = GraphWithAcme()
+        pipe = StructuredIngestionPipeline(loader=CsvRecordLoader(), graph_store=store)
+        await pipe.run(str(employees_csv), EMPLOYEES, ctx)
+        facts = sorted(
+            r.properties["fact"]
+            for r in store.relationships
+            if r.properties.get("rel_type") == "WORKS_AT"
+        )
+        assert facts == [
+            "(Alice Smith, WORKS_AT, Acme Corp)",
+            "(Bob Jones, WORKS_AT, Acme Corp)",
+        ]
 
     async def test_every_entity_is_linked_to_its_record(
         self, pipeline, employees_csv, ctx: Context

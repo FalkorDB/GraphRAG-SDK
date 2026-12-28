@@ -589,6 +589,8 @@ def remap_relationships(
     id_remap = flatten_remap(id_remap)
     deduplicated_rels: list[GraphRelationship] = []
     kept: dict[tuple[str, str, str, str], tuple[GraphRelationship, set[Any] | None]] = {}
+    # Each collapsed RELATES key's said entries, extended in place per fold.
+    said: dict[tuple[str, str, str, str], list[list[Any]]] = {}
     for rel in relationships:
         start = id_remap.get(rel.start_node_id, rel.start_node_id)
         end = id_remap.get(rel.end_node_id, rel.end_node_id)
@@ -605,10 +607,13 @@ def remap_relationships(
             continue
         first, seen = kept[rel_key]
         if rel.type == "RELATES":
-            # Read before the chunk ids below grow: the kept text is the
-            # first edge's only.
-            entries = said_entries(first.properties) + said_entries(rel.properties)
-            first.properties = {**first.properties, SAID_ENTRY_KEY: entries}
+            entries = said.get(rel_key)
+            if entries is None:
+                # Read before the chunk ids below grow: the kept text is the
+                # first edge's only.
+                entries = said[rel_key] = said_entries(first.properties)
+                first.properties = {**first.properties, SAID_ENTRY_KEY: entries}
+            entries += said_entries(rel.properties)
         extra = rel.properties.get("source_chunk_ids")
         if not isinstance(extra, list) or not extra:
             continue

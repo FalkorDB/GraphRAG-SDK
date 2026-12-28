@@ -1580,6 +1580,25 @@ class TestRelationshipMergeUnion:
 
         assert _said_records([out.properties])["f"] == ["engineer", "CEO"]
 
+    def test_a_resolver_collapse_of_many_edges_keeps_every_entry_in_linear_time(self):
+        """Copying the collected entries on every fold made n edges
+        collapsing onto one cost O(n²): 5 s for 50,000."""
+        import time
+
+        n = 50_000
+        rels = []
+        for i in range(n):
+            rel = self._rel(f"f{i}", [f"c{i}"])
+            rel.end_node_id = f"acme{i}"
+            rels.append(rel)
+        id_remap = {f"acme{i}": "acme0" for i in range(1, n)}
+
+        start = time.perf_counter()
+        (out,) = remap_relationships(rels, id_remap)
+
+        assert time.perf_counter() - start < 2.0
+        assert [e[1] for e in out.properties["said_entry"]] == [f"f{i}" for i in range(n)]
+
     def test_fresh_description_brings_its_own_piece_count(self):
         """A cached joined description carries its piece count. A fresh
         description replacing it brings its own (none for one piece); kept,

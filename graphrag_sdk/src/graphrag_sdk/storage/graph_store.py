@@ -710,6 +710,24 @@ class GraphStore:
             if row[1]
         }
 
+    async def entity_names(
+        self, label: str, ids: Sequence[str]
+    ) -> dict[str, tuple[str | None, str | None]]:
+        """``id -> (name, entity_key)`` of every node under ``label`` with one of ``ids``.
+
+        What a table edge's ``fact`` calls an endpoint that resolved onto a
+        node another source wrote. One batched query.
+        """
+        if not ids:
+            return {}
+        await self._ensure_label_id_index(label)
+        safe_label = sanitize_cypher_label(label)
+        found = await self.query_raw(
+            f"UNWIND $ids AS i MATCH (n:`{safe_label}` {{id: i}}) RETURN i, n.name, n.entity_key",
+            {"ids": list(dict.fromkeys(ids))},
+        )
+        return {row[0]: (row[1], row[2]) for row in getattr(found, "result_set", None) or []}
+
     async def resolve_by_property(
         self, label: str, property_name: str, keys: Sequence[str]
     ) -> dict[str, list[str]]:
