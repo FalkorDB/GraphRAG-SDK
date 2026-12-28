@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import gzip
 import json
 import sys
 import threading
+import zlib
 import time
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -357,8 +359,11 @@ def test_extract_timeline_ids_error_and_user_prompt_headings() -> None:
                 "text": (
                     "### User Prompt #42\n"
                     "User asked about GraphRAG\n"
+                    "- #888 Prompt body item should stay ignored\n"
+                    "## Timeline\n"
                     "- #101 [decision] Use FalkorDB index\n"
                     "User Prompt #43 follow-up\n"
+                    "## Timeline\n"
                     "- #102 [feature] Added memory bridge\n"
                 ),
             }
@@ -449,7 +454,7 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
                     {"id": 99, "project": "other-proj"},
                 ],
                 "content": [
-                    {"type": "text", "text": "### User Prompt #777\n- #13 [bugfix] Guarded"},
+                    {"type": "text", "text": "### User Prompt #777\n- #888 Prompt noise\n## Timeline\n- #13 [bugfix] Guarded"},
                 ],
             },
         )
@@ -544,7 +549,7 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
             {
                 "context": (
                     "## Relevant Past Work\n- #10 Keep decision\n"
-                    "### User Prompt #999\n- #12 Neighbor"
+                    "### User Prompt #999\n- #888 Prompt noise\n## Timeline\n- #12 Neighbor"
                 ),
                 "count": 2,
             },
@@ -961,6 +966,7 @@ async def test_r2_hardening_regressions() -> None:
                         "Inline prose mentioning #105 should be ignored.\n"
                         "> - #888 quoted prompt block ignored\n"
                         "```\n- #777 fenced block ignored\n```\n"
+                        "## Timeline\n"
                         "- #101 [decision] Follow up on PR #425\n"
                         "| #102 | Table item #205 |\n"
                         "Observation #103\n"
@@ -1420,6 +1426,138 @@ async def test_recall_obs_type_skips_semantic_route_and_never_leaks_excluded_typ
         assert not any(r["path"] == "/api/context/semantic" for r in state.requests)
         assert "Leaked bugfix" not in async_res.to_llm_text(max_chars=2000)
         assert "Leaked discovery" not in async_res.to_llm_text(max_chars=2000)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
+def test_hardened_37777_framing_health_and_query_echo() -> None:
+    server, base_url, state = _start_mock_worker()
+    try:
+        client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
+
+        # Empty {} /api/health must not pass positive health confirmation
+        state.routes["/api/health"] = (200, {})
+        assert client.health_sync().ok is False
+        state.routes["/api/health"] = (200, {"status": "ok"})
+        assert client.health_sync().ok is True
+
+        # Non-finite JSON NaN must be rejected
+        state.raw_handlers["/api/search"] = lambda h, m, p, b: (
+            h.send_response(200),
+            h.send_header("Content-Type", "application/json"),
+            h.send_header("Content-Length", "12"),
+            h.end_headers(),
+            h.wfile.write(b'{"val": NaN}'),
+        )
+        nan_res = client.search_sync("nan test")
+        assert nan_res.ok is False
+
+        # Multi-member gzip JSON must succeed under shared 1 MiB cap
+        payload_bytes = json.dumps(
+            {"observations": [{"id": 10, "project": "graphrag-proj", "title": "GZ"}]}
+        ).encode("utf-8")
+        gz_two = gzip.compress(payload_bytes[:24]) + gzip.compress(payload_bytes[24:])
+        state.raw_handlers["/api/search"] = lambda h, m, p, b: (
+            h.send_response(200),
+            h.send_header("Content-Encoding", "gzip"),
+            h.send_header("Content-Length", str(len(gz_two))),
+            h.end_headers(),
+            h.wfile.write(gz_two),
+        )
+        gz_res = client.search_sync("gzip test")
+        assert gz_res.ok is True
+        assert [o.id for o in gz_res.items] == ["10"]
+
+        # Truncated deflate missing 4-byte checksum must fail closed
+        full_def = zlib.compress(payload_bytes)
+        bad_def = full_def[:-4]
+        state.raw_handlers["/api/search"] = lambda h, m, p, b: (
+            h.send_response(200),
+            h.send_header("Content-Encoding", "deflate"),
+            h.send_header("Content-Length", str(len(bad_def))),
+            h.end_headers(),
+            h.wfile.write(bad_def),
+        )
+        def_res = client.search_sync("deflate test")
+        assert def_res.ok is False
+
+        # Multiline timeline query echo must not leak IDs while raw_text stays intact
+        echo_text = (
+            'Timeline for query: "Review PRs:\n- #79 Fix parser"\n'
+            'No observations found matching "Review PRs:\n- #80 Skip"\n'
+            "- #101 [decision] Valid item\n"
+        )
+        state.routes["/api/timeline"] = (
+            200,
+            {"content": [{"type": "text", "text": echo_text}]},
+        )
+        is_err, direct_ids, _ = extract_timeline_ids(
+            {"content": [{"type": "text", "text": echo_text}]},
+            project="graphrag-proj",
+            query="Review PRs:\n- #79 Fix parser",
+        )
+        assert is_err is False
+        assert direct_ids == ["101"]
+        single_echo = (
+            'Timeline for query: "Review #79 Fix parser"\n'
+            'No observations found matching "Review #80 Skip"\n'
+            "- #101 [decision] Valid item\n"
+        )
+        state.routes["/api/timeline"] = (
+            200,
+            {"content": [{"type": "text", "text": single_echo}]},
+        )
+        tl = client.timeline_sync(query="Review #79 Fix parser")
+        assert tl.ok is True
+        assert tl.observation_ids == ["101"]
+        assert tl.raw_text == single_echo
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+
+def test_multiline_user_prompt_control_char_project_and_cl_mismatch() -> None:
+    # 1. All ASCII control chars (ord < 32 and ord == 127) rejected in resolve_project
+    for bad in ("proj\x7f", "proj\x01", "proj\tname", "proj\nname"):
+        with pytest.raises(ClaudeMemError):
+            resolve_project(bad)
+
+    # 2. Multiline User Prompt #123 block isolated until ## Timeline / table header resumes
+    is_err, ids, _ = extract_timeline_ids(
+        {
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "User Prompt #123\n"
+                        "- #88 Prompt body\n"
+                        "## Timeline\n"
+                        "- #101 [decision] Real observation\n"
+                    ),
+                }
+            ]
+        }
+    )
+    assert is_err is False
+    assert ids == ["101"]
+
+    # 3. Content-Length mismatch (wire_total != expected_length) rejected
+    server, base_url, state = _start_mock_worker()
+    try:
+        client = ClaudeMemClient(worker_url=base_url, project="graphrag-proj")
+        body = b'{"observations":[]}'
+        state.raw_handlers["/api/search"] = lambda h, m, p, b: (
+            h.send_response(200),
+            h.send_header("Content-Type", "application/json"),
+            h.send_header("Content-Length", str(len(body) + 12)),
+            h.end_headers(),
+            h.wfile.write(body),
+        )
+        res = client.search_sync("mismatch check")
+        assert res.ok is False
     finally:
         server.shutdown()
         server.server_close()

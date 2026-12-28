@@ -14,6 +14,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ DEFAULT_WORKER_URL = "http://127.0.0.1:37777"
 USER_AGENT = "claude-mem-graphrag-sdk/0.1.0"
 DEFAULT_TIMEOUT_SECONDS = 5.0
 DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
-MAX_ALLOWED_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_ALLOWED_RESPONSE_BYTES = 1024 * 1024
 MAX_JSON_INT_DIGITS = 4300
 MAX_JSON_DEPTH = 64
 MAX_ID_DIGITS = 20
@@ -67,7 +68,7 @@ CLAUDE_MEM_MCP_PRESETS: dict[str, dict[str, Any]] = {
     "hosted": CLAUDE_MEM_HOSTED_HTTP_MCP,
 }
 
-_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
 _UNCLOSED_PRIVATE_RE = re.compile(r"<private(?=\s|>|$)", re.IGNORECASE)
 _PRIVATE_BACKTRACK_WINDOW = 16
 
@@ -92,6 +93,21 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")
 _PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----")
+
+_POSITIVE_HEALTH_STATUSES = frozenset({"ok", "healthy", "ready"})
+_QUERY_ECHO_PREFIXES = (
+    "Timeline for query: ",
+    "No observations found matching ",
+    "Found observation matching ",
+)
+_SECTION_RESUME_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+.*|\*\*Anchor:\*\*|\*\*Window:\*\*|\|\s*ID\s*\|\s*Time\s*\||\|\s*(?:\*\*|\[)?#\d+\b|\s*\|[-:\s|]+\|?\s*$)",
+    re.IGNORECASE,
+)
+_USER_PROMPT_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*{1,2}|💬\s*)?User\s+Prompt\s*#\d+\b",
+    re.IGNORECASE,
+)
 
 _USER_PROMPT_LINE_RE = re.compile(r"\bUser\s+Prompt\s*#\d+\b", re.IGNORECASE)
 _STRUCTURAL_ID_RE = re.compile(
@@ -707,10 +723,40 @@ def _payload_refusal_error(payload: Any, *, check_saved: bool = False) -> str | 
     return "Worker returned an error payload"
 
 
+def _quote_delta(line: str) -> int:
+    count = 0
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            count += 1
+    return count % 2
+
+
+def _mask_timeline_query_echo(text: str, query: str | None) -> str:
+    if not text or not query:
+        return text
+    masked = text
+    for prefix in _QUERY_ECHO_PREFIXES:
+        quoted = f'{prefix}"{query}"'
+        if quoted in masked:
+            masked = masked.replace(quoted, f'{prefix}""')
+        plain = f"{prefix}{query}"
+        if plain in masked:
+            masked = masked.replace(plain, prefix.rstrip())
+    return masked
+
+
 def extract_timeline_ids(
     payload: Any,
     *,
     project: str | None = None,
+    query: str | None = None,
 ) -> tuple[bool, list[str], str]:
     """Extract observation IDs from /api/timeline responses.
 
@@ -765,15 +811,41 @@ def extract_timeline_ids(
             elif project is None and isinstance(entry, int | str):
                 add_id(entry)
 
-    text_body = _extract_text_blocks(payload)
+    text_body = _mask_timeline_query_echo(_extract_text_blocks(payload), query)
     if text_body:
         in_fence = False
+        in_user_prompt = False
+        in_query_echo = False
+        quote_parity = 0
         for line in text_body.splitlines():
             stripped_line = line.strip()
             if stripped_line.startswith("```"):
                 in_fence = not in_fence
                 continue
-            if in_fence or not stripped_line or stripped_line.startswith(">"):
+            if in_fence:
+                continue
+            if in_query_echo:
+                if _SECTION_RESUME_RE.match(line):
+                    in_query_echo = False
+                    quote_parity = 0
+                else:
+                    quote_parity ^= _quote_delta(line)
+                    if quote_parity == 0:
+                        in_query_echo = False
+                    continue
+            if any(stripped_line.startswith(prefix) for prefix in _QUERY_ECHO_PREFIXES):
+                quote_parity = _quote_delta(line)
+                if quote_parity == 1:
+                    in_query_echo = True
+                continue
+            if _USER_PROMPT_HEADING_RE.match(line):
+                in_user_prompt = True
+                continue
+            if in_user_prompt:
+                if not _SECTION_RESUME_RE.match(line):
+                    continue
+                in_user_prompt = False
+            if not stripped_line or stripped_line.startswith(">"):
                 continue
             if _USER_PROMPT_LINE_RE.search(line):
                 continue
@@ -1404,25 +1476,106 @@ class ClaudeMemClient:
                         f"Response exceeded {max_bytes} byte limit",
                     )
 
-                chunks: list[bytes] = []
-                total = 0
+                raw_enc = (resp.headers.get("Content-Encoding") or "").strip().lower()
+                if raw_enc in {"", "identity"}:
+                    encoding = None
+                elif raw_enc in {"gzip", "x-gzip"}:
+                    encoding = "gzip"
+                elif raw_enc == "deflate":
+                    encoding = "deflate"
+                else:
+                    return False, False, status, None, f"Unsupported Content-Encoding: {raw_enc}"
+
+                wire_total = 0
+                decoded = bytearray()
+                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+                deflate_eof = False
+                gzip_eof = False
+                deflate_buffered = bytearray()
+
                 while True:
-                    chunk = resp.read(min(65536, max_bytes + 1 - total))
+                    chunk = resp.read(min(65536, max_bytes + 1 - wire_total))
                     if not chunk:
                         break
-                    chunks.append(chunk)
-                    total += len(chunk)
-                    if total > max_bytes:
-                        return (
-                            False,
-                            False,
-                            status,
-                            None,
-                            f"Response exceeded {max_bytes} byte limit",
-                        )
-                raw = b"".join(chunks)
-                if expected_length is not None and len(raw) < expected_length:
+                    wire_total += len(chunk)
+                    if wire_total > max_bytes:
+                        return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                    if encoding is None:
+                        decoded.extend(chunk)
+                        if len(decoded) > max_bytes:
+                            return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                    elif encoding == "deflate":
+                        if deflate_eof:
+                            return False, False, status, None, "Trailing data after deflate stream"
+                        if decompressor is None:
+                            deflate_buffered.extend(chunk)
+                            if len(deflate_buffered) < 2:
+                                continue
+                            pending = bytes(deflate_buffered)
+                            deflate_buffered.clear()
+                            try:
+                                decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+                                out = decompressor.decompress(pending, max_bytes - len(decoded) + 1)
+                            except zlib.error:
+                                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                                out = decompressor.decompress(pending, max_bytes - len(decoded) + 1)
+                        else:
+                            out = decompressor.decompress(chunk, max_bytes - len(decoded) + 1)
+                        decoded.extend(out)
+                        if len(decoded) > max_bytes or decompressor.unconsumed_tail:
+                            return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                        if decompressor.eof:
+                            decoded.extend(decompressor.flush(max_bytes - len(decoded) + 1))
+                            if len(decoded) > max_bytes:
+                                return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                            if decompressor.unused_data:
+                                return False, False, status, None, "Trailing data after deflate stream"
+                            deflate_eof = True
+                    else:
+                        pending = chunk
+                        while pending:
+                            if decompressor is None:
+                                decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                                gzip_eof = False
+                            out = decompressor.decompress(pending, max_bytes - len(decoded) + 1)
+                            decoded.extend(out)
+                            if len(decoded) > max_bytes or decompressor.unconsumed_tail:
+                                return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                            if decompressor.eof:
+                                decoded.extend(decompressor.flush(max_bytes - len(decoded) + 1))
+                                if len(decoded) > max_bytes:
+                                    return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                                gzip_eof = True
+                                pending = decompressor.unused_data
+                                decompressor = None
+                            else:
+                                gzip_eof = False
+                                pending = b""
+
+                if expected_length is not None and wire_total != expected_length:
                     return False, True, status, None, "Incomplete response from Claude-Mem worker"
+                if encoding == "deflate":
+                    if deflate_buffered:
+                        pending = bytes(deflate_buffered)
+                        try:
+                            decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+                            out = decompressor.decompress(pending, max_bytes - len(decoded) + 1)
+                        except zlib.error:
+                            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                            out = decompressor.decompress(pending, max_bytes - len(decoded) + 1)
+                        decoded.extend(out)
+                        if len(decoded) > max_bytes or decompressor.unconsumed_tail:
+                            return False, False, status, None, f"Response exceeded {max_bytes} byte limit"
+                        if decompressor.eof:
+                            deflate_eof = True
+                            if decompressor.unused_data:
+                                return False, False, status, None, "Trailing data after deflate stream"
+                    if decompressor is None or not deflate_eof:
+                        return False, False, status, None, "Truncated deflate stream"
+                elif encoding == "gzip":
+                    if decompressor is not None and not gzip_eof:
+                        return False, False, status, None, "Truncated gzip stream"
+                raw = bytes(decoded)
         except urllib.error.HTTPError as exc:
             status = exc.code
             if 300 <= status < 400:
@@ -1432,6 +1585,8 @@ class ClaudeMemClient:
             return False, True, None, None, "Incomplete response from Claude-Mem worker"
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             return False, True, None, None, f"Claude-Mem worker unreachable: {exc}"
+        except zlib.error as exc:
+            return False, False, status, None, f"Invalid compressed response: {exc}"
 
         if status < 200 or status >= 300:
             return False, False, status, None, f"Unexpected HTTP status {status}"
@@ -1440,7 +1595,13 @@ class ClaudeMemClient:
         try:
             text = raw.decode("utf-8")
             _check_json_depth(text)
-            parsed = json.loads(text, parse_int=_bounded_parse_int)
+            def _reject_non_finite(val: str) -> Any:
+                raise ValueError(f"Non-finite JSON constant not permitted: {val}")
+            parsed = json.loads(
+                text,
+                parse_int=_bounded_parse_int,
+                parse_constant=_reject_non_finite,
+            )
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             return False, False, status, None, f"Invalid JSON response: {exc}"
         return True, False, status, parsed, None
@@ -1469,23 +1630,25 @@ class ClaudeMemClient:
                 error="malformed_response: expected JSON object from /api/health",
             )
         details = dict(payload)
-        status_str = str(details.get("status") or "ok")
+        raw_status = details.get("status")
+        status_str = str(raw_status) if isinstance(raw_status, str) and raw_status.strip() else ""
         refusal_err = _payload_refusal_error(payload)
-        if (
-            refusal_err is not None
-            or details.get("healthy") is False
-            or status_str.strip().lower() in {"error", "unhealthy", "failed", "down"}
-        ):
+        positive = (
+            details.get("ok") is True
+            or details.get("healthy") is True
+            or status_str.strip().lower() in _POSITIVE_HEALTH_STATUSES
+        )
+        if refusal_err is not None or details.get("healthy") is False or not positive:
             return ClaudeMemHealth(
                 ok=False,
-                status=status_str if status_str != "ok" else "error",
+                status=status_str or "error",
                 offline=False,
-                error=refusal_err or f"Worker health status {status_str!r}",
+                error=refusal_err or "Worker /api/health did not confirm healthy status",
                 details=details,
             )
         return ClaudeMemHealth(
             ok=True,
-            status=status_str,
+            status=status_str or "ok",
             offline=False,
             details=details,
         )
@@ -1666,7 +1829,7 @@ class ClaudeMemClient:
                 context_text = raw_ctx
                 if context_text.strip():
                     _, obs_ids, _ = extract_timeline_ids(
-                        {"content": context_text}, project=resolved_project
+                        {"content": context_text}, project=resolved_project, query=stripped
                     )
         return ClaudeMemSearchResult(
             ok=True,
@@ -1752,7 +1915,7 @@ class ClaudeMemClient:
                 error="malformed_response: expected timeline payload",
             )
 
-        is_error, ids, err_msg = extract_timeline_ids(payload, project=resolved_project)
+        is_error, ids, err_msg = extract_timeline_ids(payload, project=resolved_project, query=query)
         if is_error:
             return ClaudeMemTimelineResult(
                 ok=False,
