@@ -3401,7 +3401,8 @@ class GraphRAG:
             _only_if_absent=True,
         )
         if written is None:
-            # Written by an update while this waited for the lock: re-sync it.
+            # Written by an update while this waited for the lock, or left for
+            # recovery by one that failed: start over, which recovers first.
             return await self._ingest_structured(
                 source,
                 mapping,
@@ -3426,7 +3427,9 @@ class GraphRAG:
         """Ingest a structured source through the deterministic write path.
 
         With ``_only_if_absent``, returns None without writing when the
-        document exists once the write lock is held.
+        document exists once the write lock is held, or when a failed update or
+        delete left recovery work on it (an update that failed its cutover
+        leaves no Document beside a committed pending).
 
         Registers the mapping's ontology first. That is what makes the source
         queryable: the ontology store is what retrieval reads, so declaring that
@@ -3459,7 +3462,9 @@ class GraphRAG:
         # source's signature is stamped on.
         async with self._write_lock().shared():
             if _only_if_absent and document_id is not None:
-                if await self._graph_store.get_document_record(document_id) is not None:
+                if await self._graph_store.get_document_record(
+                    document_id
+                ) is not None or await self._has_recovery_state(document_id):
                     return None
             result = await pipeline.run(
                 source,
