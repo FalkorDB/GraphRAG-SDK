@@ -22,6 +22,7 @@ Skipped unless ``RUN_INTEGRATION=1``.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 
 import pytest
@@ -2802,6 +2803,61 @@ class TestDistinctKeysStayDistinctInTheGraph:
         )
         assert links == [["e3__person", key_entity_id("AB-1", "Person")]]
 
+    async def test_a_link_between_rows_sharing_a_node_survives_its_split(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """As above, but ``ab-1`` reports to ``e1``. Both ends start on the shared
+        ``ab-1__person``; the re-sync moves ``e1``'s node to ``AB-1``'s own id,
+        and the link must not have been dropped as a self loop before it."""
+        directory = TableMapping(
+            source="directory.csv", label="Person", key="person_id", name="name"
+        )
+        staff = TableMapping(
+            source="staff.csv",
+            label="Person",
+            key="person_id",
+            links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+        )
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(directory, staff)
+        )
+        path = tmp_path / "staff.csv"
+        path.write_text("person_id,manager_id\nAB-1,\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        await _rows(rag, "MATCH (p:Person {entity_key: 'AB-1'}) SET p.id = 'ab-1__person'")
+        directory_csv = tmp_path / "directory.csv"
+        directory_csv.write_text("person_id,name\ne1,AB-1\n", encoding="utf-8")
+        await rag.ingest(str(directory_csv))
+        path.write_text("person_id,manager_id\nAB-1,\nab-1,e1\n", encoding="utf-8")
+        await rag.update(str(path))
+        links = await _rows(
+            rag,
+            "MATCH (a:Person)-[:RELATES {rel_type:'REPORTS_TO'}]->(b:Person) "
+            "RETURN a.entity_key, b.id",
+        )
+        assert links == [["ab-1", key_entity_id("AB-1", "Person")]]
+
+    async def test_a_key_only_row_a_reference_reaches_carries_its_claim(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """``e1`` reports to ``e2``, a row of the same key-only table. ``e2``
+        carries ``staff__manager_id``, the property the ontology exposes."""
+        staff = TableMapping(
+            source="staff.csv",
+            label="Person",
+            key="person_id",
+            links=[Link("REPORTS_TO", to="Person", by="manager_id")],
+        )
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(staff))
+        path = tmp_path / "staff.csv"
+        path.write_text("person_id,manager_id\ne1,e2\ne2,\n", encoding="utf-8")
+        await rag.ingest(str(path))
+        rows = await _rows(
+            rag,
+            "MATCH (p:Person {staff__manager_id: 'e2'}) RETURN p.id, p.is_stub",
+        )
+        assert rows == [["e2__person", False]]
+
     async def test_a_row_key_an_ambiguous_name_derives_keeps_its_node(
         self, real_falkordb_rag_factory, llm, resolver, tmp_path
     ):
@@ -2844,6 +2900,93 @@ class TestDistinctKeysStayDistinctInTheGraph:
             links=[Link("REPORTS_TO", to="Person", by="manager_id", name="manager_name")],
         )
         return directory, staff
+
+
+class TestAnEdgeFactFollowsItsRow:
+    """A table edge's ``fact`` names its row's entities, and its vector must say
+    the same thing as the text after a re-sync rewrites it."""
+
+    HEADER = "employee_id,full_name,age,job_title,org_id\n"
+
+    def _write(self, path, name: str) -> str:
+        path.write_text(f"{self.HEADER}E-1,{name},34,Engineer,ORG-42\n", encoding="utf-8")
+        return str(path)
+
+    async def _edge(self, rag):
+        return await _rows(
+            rag,
+            "MATCH (:Person)-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "RETURN r.fact, r.embedding IS NULL",
+        )
+
+    async def test_a_renamed_row_drops_the_vector_of_its_old_fact(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path
+    ):
+        """finalize() only embeds an edge with no embedding, so a vector kept
+        across a rewritten fact would never be replaced."""
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
+        source = tmp_path / "employees.csv"
+        await rag.ingest(self._write(source, "Alice Smith"))
+        await rag.finalize()
+        assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", False]]
+
+        await rag.update(self._write(source, "Alice Jones"))
+
+        assert await self._edge(rag) == [["(Alice Jones, WORKS_AT, ORG-42)", True]]
+        await rag.close()
+
+    async def test_an_unchanged_table_from_before_row_facts_is_rewritten(
+        self, real_falkordb_rag_factory, llm, resolver, tmp_path, monkeypatch
+    ):
+        """A graph written when facts were the mapping aliases holds the hash of
+        the same rows; matching it would keep the alias facts forever."""
+        rag = real_falkordb_rag_factory(llm=llm, resolver=resolver, ontology=_ontology(EMPLOYEES))
+        source = tmp_path / "employees.csv"
+        path = self._write(source, "Alice Smith")
+
+        # Ingested as an SDK that wrote alias facts did: its hash had no fact format.
+        def alias_era_digest(mapping, columns):
+            digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
+            digest.update(structured_pipeline._RECORD_HASH_VERSION)
+            encoded = b"".join(structured_pipeline._encode_cell(column) for column in columns)
+            digest.update(structured_pipeline._frame(b"C", encoded))
+            return digest
+
+        with monkeypatch.context() as patch:
+            patch.setattr(structured_pipeline, "_new_record_digest", alias_era_digest)
+            await rag.ingest(path)
+        await rag.finalize()
+        await _rows(
+            rag,
+            "MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() "
+            "SET r.fact = '(Person, WORKS_AT, Organization)'",
+        )
+
+        result = await rag.update(path)
+
+        assert result.no_op is False
+        assert await self._edge(rag) == [["(Alice Smith, WORKS_AT, ORG-42)", True]]
+        await rag.close()
+
+    async def test_a_reference_fact_names_the_node_another_table_wrote(
+        self, real_falkordb_rag_factory, llm, resolver, orgs_csv, employees_csv
+    ):
+        """employees.csv carries only ORG-42; orgs.csv already named it."""
+        rag = real_falkordb_rag_factory(
+            llm=llm, resolver=resolver, ontology=_ontology(ORGS, EMPLOYEES)
+        )
+        await rag.ingest(orgs_csv)
+        await rag.ingest(employees_csv)
+
+        facts = await _rows(
+            rag, "MATCH ()-[r:RELATES {rel_type:'WORKS_AT'}]->() RETURN r.fact ORDER BY r.fact"
+        )
+        assert facts == [
+            ["(Alice Smith, WORKS_AT, Acme Corp)"],
+            ["(Bob Jones, WORKS_AT, Acme Corp)"],
+            ["(Carol White, WORKS_AT, Globex)"],
+        ]
+        await rag.close()
 
 
 # ── Renaming or dropping a mapped attribute (issue #434) ──────────

@@ -93,6 +93,12 @@ def key_entity_id(key: str, label: str, *, distinct: bool = False) -> str:
     return f"{node_id}#{digest[:16]}"
 
 
+# Bumped when the edge ``fact`` text a row produces changes. Folded into the
+# content hash, so a table written under the old text is re-synced rather than
+# skipped as unchanged. 2: facts name the row's entities, not mapping aliases.
+_FACT_FORMAT = "2"
+
+
 def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._Hash:
     """Seed a digest with everything about a source other than its rows.
 
@@ -103,6 +109,7 @@ def _new_record_digest(mapping: RecordMapping, columns: list[str]) -> hashlib._H
     digest = hashlib.sha256(mapping.fingerprint.encode("utf-8"))
     digest.update(_RECORD_HASH_VERSION)
     digest.update(_frame(b"C", b"".join(_encode_cell(column) for column in columns)))
+    digest.update(_frame(b"X", _FACT_FORMAT.encode("utf-8")))
     return digest
 
 
@@ -341,6 +348,81 @@ def _unique_references(references: list[ReferenceNode]) -> list[ReferenceNode]:
 
 def _reference_key(reference: ReferenceNode) -> tuple[str, str]:
     return reference.label, str(reference.properties.get("entity_key", ""))
+
+
+def _fact_name(node_id: str, label: str, name: str | None, key: str) -> str:
+    """What an entity is called in an edge's ``fact``: its name, or its key
+    when it has none. An entity keyed rather than named shares its name with
+    another, so the key is added to tell the two apart. A name that is the
+    key, as a placeholder's is, already says it."""
+    if not name:
+        return key or node_id
+    if key and name != key and compute_entity_id(name, label) != node_id:
+        return f"{name} ({key})"
+    return name
+
+
+def _clashing(texts: dict[str, str]) -> list[str]:
+    """The node ids whose text another node id also reads as."""
+    readers: dict[str, list[str]] = {}
+    for node_id, text in texts.items():
+        readers.setdefault(text, []).append(node_id)
+    return [node_id for ids in readers.values() if len(ids) > 1 for node_id in ids]
+
+
+def _set_edge_facts(edges: list[GraphRelationship], names: dict[str, tuple[str, str, str]]) -> None:
+    """Write each table edge's ``fact`` from the entities it ends up joining.
+
+    Run once every endpoint is final, so a link resolved onto a row of this
+    batch or a node already in the graph is named by that entity, not by the
+    key the row carried. ``names`` is ``node_id -> (fact name, label, key)``.
+
+    Two endpoints in the batch must not read the same, or their edges would
+    share one text and one vector. A name given to entities of two labels — an
+    Organization and a Location both called Paris — is qualified by label; a
+    literal name that reads as another entity's key-qualified one — a person
+    called ``John Smith (E-1)`` beside the ambiguous John Smith keyed E-1 — is
+    qualified by its own key. Qualifying can still land one endpoint on
+    another's text, so the final texts are checked: each clash is qualified by
+    key, then by node id, and node ids stand in for the endpoints of any clash
+    that outlasts that, so an endpoint that never clashed keeps its name.
+    """
+    relates = [edge for edge in edges if edge.type == "RELATES"]
+    ends = {
+        node_id: names.get(node_id, (node_id, "", ""))
+        for edge in relates
+        for node_id in (edge.start_node_id, edge.end_node_id)
+    }
+    labels: dict[str, set[str]] = {}
+    holders: dict[tuple[str, str], int] = {}
+    for name, label, _ in ends.values():
+        labels.setdefault(name, set()).add(label)
+        holders[(name, label)] = holders.get((name, label), 0) + 1
+    texts: dict[str, str] = {}
+    for node_id, (name, label, key) in ends.items():
+        text = name
+        if holders[(name, label)] > 1 and key and compute_entity_id(name, label) == node_id:
+            text = f"{text} ({key})"
+        texts[node_id] = f"{text} ({label})" if len(labels[name]) > 1 else text
+    used: dict[str, int] = {}
+    rounds = 0
+    while clashes := _clashing(texts):
+        # Node ids are unique, so a clash that outlasts qualifying swaps only
+        # its own texts for ids; one that lands on a kept text swaps that too.
+        for node_id in clashes:
+            if rounds >= 3:
+                texts[node_id] = node_id
+                continue
+            key = ends[node_id][2]
+            tag = key if key and not used.get(node_id) else node_id
+            used[node_id] = used.get(node_id, 0) + 1
+            texts[node_id] = f"{texts[node_id]} ({tag})"
+        rounds += 1
+    for edge in relates:
+        edge.properties["fact"] = (
+            f"({texts[edge.start_node_id]}, {edge.properties['rel_type']}, "
+            f"{texts[edge.end_node_id]})"
+        )
 
 
 def _walk_records(
@@ -1031,9 +1113,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         key_ids = await self._key_ids_in_graph(batch, mapping)
         joining = await self._references_joining_documents(batch, mapping)
         resolved = await self._resolve_references(batch, mapping, result, source)
-        nodes, references, edges, keyed, found = self._map_records(
+        nodes, references, edges, keyed, found, names = self._map_records(
             batch, mapping, doc_info, result, key_ids, joining, resolved
         )
+        await self._name_resolved(resolved, names)
 
         # The other direction: a placeholder this source's rows now name, or a row
         # whose name changed since the last export. Both carry the key; both are
@@ -1043,7 +1126,15 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 await self.graph_store.reconcile_keyed_identity(label, signed_key, rows)
             )
         result.entities_moved = len(result.identity_moved)
-        references, edges = self._follow_moves(references, edges, found, resolved, result)
+        references = self._follow_moves(references, found, resolved, result)
+        # A self loop means both ends landed on one entity, which is a fact about
+        # the data, not an edge worth writing. Dropped only now that every end is
+        # final: two ends sharing a node the reconciliation then splits apart were
+        # dropped before it, and the link was lost.
+        kept = [edge for edge in edges if edge.start_node_id != edge.end_node_id]
+        result.edges -= len(edges) - len(kept)
+        edges = kept
+        _set_edge_facts(edges, names)
 
         # The content hash is what a later ingest of this file short-circuits
         # on, so it is the last thing written, and only when every write before
@@ -1093,11 +1184,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
     @staticmethod
     def _follow_moves(
         references: list[ReferenceNode],
-        edges: list[GraphRelationship],
         found: list[tuple[GraphRelationship, bool, tuple[str, str]]],
         resolved: dict[tuple[str, str], str],
         result: StructuredIngestionResult,
-    ) -> tuple[list[ReferenceNode], list[GraphRelationship]]:
+    ) -> list[ReferenceNode]:
         """Point references found in the graph at where the reconciliation left them.
 
         A foreign key can resolve to a node this table's own row then moves: a
@@ -1113,7 +1203,7 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
             if node_id in result.identity_moved
         }
         if not moved:
-            return references, edges
+            return references
         references = [
             reference._replace(id=moved.get(_reference_key(reference), reference.id))
             for reference in references
@@ -1123,9 +1213,28 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 edge.start_node_id = moved[key]
             elif key in moved:
                 edge.end_node_id = moved[key]
-        kept = [edge for edge in edges if edge.start_node_id != edge.end_node_id]
-        result.edges -= len(edges) - len(kept)
-        return references, kept
+        return references
+
+    async def _name_resolved(
+        self,
+        resolved: dict[tuple[str, str], str],
+        names: dict[str, tuple[str, str, str]],
+    ) -> None:
+        """Name each node a foreign key resolved to as the graph calls it.
+
+        An edge's ``fact`` names the node it lands on; what the row called it
+        stays the fallback for a node with no name.
+        """
+        by_label: dict[str, dict[str, str]] = {}
+        for (label, key), node_id in resolved.items():
+            by_label.setdefault(label, {})[node_id] = key
+        for label, targets in by_label.items():
+            found = await self.graph_store.entity_names(label, list(targets))
+            for target, reference_key in targets.items():
+                name, key = found.get(target, (None, None))
+                if name:
+                    key = key or reference_key
+                    names[target] = (_fact_name(target, label, name, key), label, key)
 
     async def _resolve_references(
         self,
@@ -1452,8 +1561,13 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         list[GraphRelationship],
         dict[tuple[str, str], list[tuple[str, str]]],
         list[tuple[GraphRelationship, bool, tuple[str, str]]],
+        dict[str, tuple[str, str, str]],
     ]:
         """Second pass: declared columns become nodes and edges.
+
+        Edge ``fact`` texts are left to the caller: an endpoint may still move
+        onto a node already in the graph. The last item names every endpoint,
+        ``node_id -> (fact name, label, key)``, for ``_set_edge_facts``.
 
         This is why RecordBatch hands over a factory. A one-shot iterator is
         empty by the time this pass runs, and nothing raises.
@@ -1471,6 +1585,9 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         # node, so run() can point placeholders and renamed rows at the id the
         # name now gives them — and only rows this table wrote.
         keyed: dict[tuple[str, str], list[tuple[str, str]]] = {}
+        # node_id -> (rank, fact name, label, key). A row names its entity better
+        # than a reference does, and a named reference better than a bare key.
+        names: dict[str, tuple[int, str, str, str]] = {}
 
         # An entity's id comes from its NAME — the same derivation a prose mention
         # gets — so a row and a document describing one thing land on one node
@@ -1561,30 +1678,39 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 if not raw_key:
                     continue
                 key = (node.label, raw_key)
+                display = cell_text(record, node.name)
                 if node.reference:
                     node_id = reference_ids[key]
                 else:
-                    node_id = name_id(node.label, cell_text(record, node.name)) or key_id(
-                        node.label, raw_key, False
-                    )
+                    node_id = name_id(node.label, display) or key_id(node.label, raw_key, False)
                 if not node_id:
                     continue
                 ids[node.handle] = node_id
                 if node.reference and key in resolved:
                     ends[node.handle] = key
-                if node.reference and key in rows:
-                    result.references += 1
-                elif node.reference:
+                rank = 0 if not node.reference else 1 if display else 2
+                if rank < names.get(node_id, (3,))[0]:
+                    # A node found in the graph is named as the row named it,
+                    # not qualified for sitting at an id the name did not derive.
+                    said = name_id(node.label, display) if key in resolved else ""
+                    names[node_id] = (
+                        rank,
+                        _fact_name(said or node_id, node.label, display, raw_key),
+                        node.label,
+                        raw_key,
+                    )
+                if node.reference:
                     # A record that denormalises the referenced entity's name
                     # ("org_id" plus "org_name") can label the stub properly.
                     # Falling back to the raw key would name a node "ORG-42",
                     # which then resolves against nothing and reads as a real
-                    # name to whoever queries it.
+                    # name to whoever queries it. A reference to a row of
+                    # this batch lands on the row, and still writes its claim.
                     references.append(
                         ReferenceNode(
                             id=node_id,
                             label=node.label,
-                            name=named[key] or raw_key,
+                            name=named.get(key) or raw_key,
                             properties={
                                 node.signed(node.key_property): raw_key,
                                 # Unsigned and SDK-owned, like is_stub: the value
@@ -1622,13 +1748,10 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
 
             for edge in mapping.edges:
                 start, end = ids.get(edge.source), ids.get(edge.target)
-                if not start or not end or start == end:
-                    # A self loop means both aliases resolved to the same entity,
-                    # which is a fact about the data, not an edge worth writing.
-                    continue
+                if not start or not end:
+                    continue  # a self loop is dropped in run(), once every end is final
                 properties: dict[str, Any] = {
                     "rel_type": edge.type,
-                    "fact": f"({edge.source}, {edge.type}, {edge.target})",
                     "source_chunk_ids": [chunk_uid],
                 }
                 for prop, column in edge_columns[(edge.type, edge.source, edge.target)].items():
@@ -1652,7 +1775,14 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
                 if edge.target in ends:
                     found.append((edges[-1], False, ends[edge.target]))
 
-        return nodes, references, edges, keyed, found
+        return (
+            nodes,
+            references,
+            edges,
+            keyed,
+            found,
+            {node_id: (name, label, key) for node_id, (_, name, label, key) in names.items()},
+        )
 
     @staticmethod
     def _node_properties(
