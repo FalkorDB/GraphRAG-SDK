@@ -17,6 +17,7 @@ from graphrag_sdk.core.descriptions import description_piece, set_description
 from graphrag_sdk.core.exceptions import ModelLoadError
 from graphrag_sdk.core.models import (
     _SDK_MANAGED_ATTRIBUTE_NAMES,
+    SAID_ENTRY_KEY,
     Attribute,
     EntityMention,
     ExtractedEntity,
@@ -1348,6 +1349,13 @@ class GraphExtraction(ExtractionStrategy):
                         existing.source_chunk_ids.append(cid)
                 if len(rel.description) > len(existing.description):
                     existing.description = rel.description
+                # Per chunk, the longer description it said: the edge keeps
+                # one chunk's text, but each chunk records its own.
+                held = getattr(existing, "chunk_descriptions", None) or {}
+                for cid in rel.source_chunk_ids:
+                    if cid not in held or len(rel.description) > len(held[cid]):
+                        held[cid] = rel.description
+                existing.chunk_descriptions = held  # type: ignore[attr-defined]
                 # Merge spans
                 rel_spans = getattr(rel, "spans", None) or {}
                 if rel_spans:
@@ -1369,6 +1377,9 @@ class GraphExtraction(ExtractionStrategy):
                     attributes=dict(rel.attributes),
                     **_optional_extras(rel),
                 )
+                seen[key].chunk_descriptions = {  # type: ignore[attr-defined]
+                    cid: rel.description for cid in rel.source_chunk_ids
+                }
         return list(seen.values())
 
     # ── GraphData Conversion ─────────────────────────────────────
@@ -1427,11 +1438,8 @@ class GraphExtraction(ExtractionStrategy):
         entity_type_map = entity_type_map or {}
         relationships: list[GraphRelationship] = []
         for rel in relations:
-            fact = (
-                f"({rel.source}, {rel.type}, {rel.target}): {rel.description}"
-                if rel.description
-                else f"({rel.source}, {rel.type}, {rel.target})"
-            )
+            head = f"({rel.source}, {rel.type}, {rel.target})"
+            fact = f"{head}: {rel.description}" if rel.description else head
             src_type = entity_type_map.get(rel.source.strip().lower(), "")
             tgt_type = entity_type_map.get(rel.target.strip().lower(), "")
             props: dict[str, Any] = {
@@ -1442,6 +1450,15 @@ class GraphExtraction(ExtractionStrategy):
                 "src_name": rel.source,
                 "tgt_name": rel.target,
             }
+            # Chunks that said different text each record their own: the
+            # edge keeps the longest, which a delete of its chunk takes off.
+            chunk_descriptions = getattr(rel, "chunk_descriptions", None) or {}
+            if len(set(chunk_descriptions.values())) > 1:
+                props[SAID_ENTRY_KEY] = [
+                    [cid, f"{head}: {text}" if text else head, text, 0]
+                    for cid in rel.source_chunk_ids
+                    for text in (chunk_descriptions.get(cid, rel.description),)
+                ]
             spans = getattr(rel, "spans", None)
             if spans:
                 props["spans"] = spans

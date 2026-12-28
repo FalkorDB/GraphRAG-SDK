@@ -1402,8 +1402,14 @@ class GraphStore:
             for rel, sid, eid in cleaned_group:
                 props = self._clean_properties(rel.properties)
                 props.pop(SAID_ENTRY_KEY, None)
-                # Read before cleaning, which drops an empty list.
+                # Read before cleaning, which drops an empty list; its text
+                # cleaned as the stored text is, for cleanup to match it.
                 entry = (rel.properties or {}).get(SAID_ENTRY_KEY)
+                if entry is not None:
+                    entry = [
+                        [self._sanitize_string(v) if isinstance(v, str) else v for v in e]
+                        for e in entry
+                    ]
                 # A blank signed property (a relationship table's empty cell,
                 # or a LIST cell with no items, which ``_clean_properties``
                 # drops) is sent as null, which ``SET r += ...`` removes;
@@ -2747,8 +2753,11 @@ class GraphStore:
             "[p IN held WHERE NOT p IN dropped] AS left, "
             "size(dropped) > 0 OR (size(held) = 0 AND '' IN gone_ds AND NOT '' IN ds) "
             "AS d_changed, "
-            "coalesce(r.fact, '') <> '' AND NOT r.fact IN facts "
-            "AND (r.fact IN gone_facts OR built_gone) AS fact_gone, "
+            "(coalesce(r.fact, '') <> '' AND NOT r.fact IN facts "
+            "AND (r.fact IN gone_facts OR built_gone)) "
+            # A fact a removed write emptied: a remaining one's comes back.
+            "OR (coalesce(r.fact, '') = '' AND '' IN gone_facts AND NOT '' IN facts "
+            "AND any(x IN facts WHERE x <> '')) AS fact_gone, "
             "[i IN range(0, size(facts) - 1) WHERE facts[i] <> ''] AS told "
             "WITH a, b, r, ids, facts, ds, ns, left, d_changed, fact_gone, told, "
             "CASE WHEN fact_gone AND size(told) > 0 THEN facts[told[size(told) - 1]] "
@@ -3082,9 +3091,16 @@ class GraphStore:
         return int(rows[0][0] or 0), int(rows[0][1] or 0)
 
     async def drop_node_property(
-        self, label: str, prop: str, *, ids: Sequence[str] | None = None
+        self,
+        label: str,
+        prop: str,
+        *,
+        ids: Sequence[str] | None = None,
+        having: str | None = None,
     ) -> int:
         """Remove ``prop`` from every node carrying ``label``, or from ``ids`` only.
+
+        ``having`` also restricts it to the nodes that hold that property.
 
         Returns the number of nodes touched.
         """
@@ -3093,6 +3109,8 @@ class GraphStore:
         if ids is not None and not ids:
             return 0
         scope, params = self._id_scope(ids)
+        if having is not None:
+            scope += f" AND n.`{sanitize_cypher_label(having)}` IS NOT NULL"
         r = await self._conn.query(
             f"MATCH (n:`{safe_label}`) WHERE n.`{safe_prop}` IS NOT NULL{scope} "
             f"REMOVE n.`{safe_prop}` "
@@ -3100,6 +3118,15 @@ class GraphStore:
             params,
         )
         return r.result_set[0][0] if r.result_set else 0
+
+    async def has_node_property(self, label: str, prop: str) -> bool:
+        """Whether any node carrying ``label`` holds ``prop``."""
+        safe_label = sanitize_cypher_label(label)
+        safe_prop = sanitize_cypher_label(prop)
+        r = await self._conn.query(
+            f"MATCH (n:`{safe_label}`) WHERE n.`{safe_prop}` IS NOT NULL RETURN n.id LIMIT 1"
+        )
+        return bool(r.result_set)
 
     @staticmethod
     def _id_scope(ids: Sequence[str] | None) -> tuple[str, dict[str, Any] | None]:

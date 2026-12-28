@@ -475,6 +475,7 @@ Link("WORKS_AT", to="Organization", by="org_id",
 | `standalone`| Says out loud that a new label genuinely relates to nothing, so an unconnected island is something you declared rather than something a typo produced. Only meaningful when the label is new and there are no links. |
 | `derived`   | Set by the SDK on a mapping it proposed for a table nobody declared (see [A table with no declared mapping](#a-table-with-no-declared-mapping)); `finalize()` reports those under `proposed_mappings`. Leave it `False` in a declaration. |
 | `description` | **Optional.** Prose carried into the ontology entry the mapping generates. `Column` and `Link` take a `description` too. |
+| `stored_as` | **Optional.** `{property_name: graph_property}`, for a property written under that exact name instead of `<signature>__<property_name>`. `rename_attribute()` records the new name here, and a declaration without it keeps the stored rename. The target must be an identifier the SDK does not own, not already used by the key or another property of the table, and may contain `__` only after the table's own prefix. |
 
 A mapping needs `name=` or `key=`; with neither it raises `MappingError`. A table
 that introduces a label the ontology does not have, has no `links` and is not

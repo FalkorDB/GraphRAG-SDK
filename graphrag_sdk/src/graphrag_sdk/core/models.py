@@ -275,8 +275,9 @@ class ChunkEntityRow(DataModel):
 #: On a RELATES write, never stored: the ``ChunkRelationshipRow.said``
 #: entries of the cached chunks that replay the edge's current text, each as
 #: ``[chunk, fact, description, piece count]``, plus, merged with a fresh
-#: write, the fresh chunks' own text. The write records those entries, not
-#: the text, which may be another document's.
+#: write, the fresh chunks' own text; or, from extraction, each chunk's own
+#: text when the chunks it aggregated said different things. The write
+#: records those entries, not the text, which may be another document's.
 SAID_ENTRY_KEY = "said_entry"
 
 

@@ -13,7 +13,9 @@ from uuid import uuid4
 import pytest
 
 from graphrag_sdk.core.connection import ConnectionConfig, FalkorDBConnection
-from graphrag_sdk.core.models import GraphNode, GraphRelationship
+from graphrag_sdk.core.models import ExtractedRelation, GraphNode, GraphRelationship
+from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
+from graphrag_sdk.ingestion.resolution_strategies.base import remap_relationships
 from graphrag_sdk.storage.graph_store import GraphStore
 
 from .conftest import falkordb_test_server
@@ -294,9 +296,7 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         )
         assert result.result_set == [["A | B", 2]]
 
-    async def test_a_table_link_does_not_vouch_for_another_documents_description(
-        self, people
-    ):
+    async def test_a_table_link_does_not_vouch_for_another_documents_description(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         link = _works_at("c2", "(Alice, WORKS_AT, Acme)", "unused")
         del link.properties["description"]
@@ -316,9 +316,7 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
 
         assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
 
-    async def test_a_description_only_writer_does_not_keep_the_removed_writers_fact(
-        self, people
-    ):
+    async def test_a_description_only_writer_does_not_keep_the_removed_writers_fact(self, people):
         await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
         partial = _works_at("c2", "unused", "d-other")
         del partial.properties["fact"]
@@ -331,9 +329,7 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
             ["(Alice, WORKS_AT, Acme): d-other", "d-other", ["c2"], True]
         ]
 
-    async def test_a_replayed_description_only_write_keeps_the_fact_it_recorded(
-        self, people
-    ):
+    async def test_a_replayed_description_only_write_keeps_the_fact_it_recorded(self, people):
         await people.upsert_relationships([_works_at("c0", "engineer", "d-engineer")])
         partial = _works_at("c1", "unused", "d-partial")
         del partial.properties["fact"]
@@ -468,6 +464,50 @@ class TestRemovingAChunkTakesItsTextOffASharedRelationship:
         await people.delete_stale_relationships(["alice"], ["c2"])
 
         assert await self._edge(people) == [["CEO", "d-CEO", ["c1"], True]]
+
+    async def test_chunks_aggregated_by_extraction_each_keep_their_text(self, people):
+        said = [("c1", "engineer"), ("c2", "appointed CEO")]
+        relations = GraphExtraction._aggregate_relations(
+            [
+                ExtractedRelation(
+                    source="Alice",
+                    target="Acme",
+                    type="WORKS_AT",
+                    description=text,
+                    source_chunk_ids=[chunk],
+                )
+                for chunk, text in said
+            ]
+        )
+        (rel,) = GraphExtraction._relations_to_relationships(relations)
+        rel.start_node_id, rel.end_node_id = "alice", "acme"
+        await people.upsert_relationships([rel])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [
+            ["(Alice, WORKS_AT, Acme): engineer", "engineer", ["c1"], True]
+        ]
+
+    async def test_folded_text_is_recorded_as_it_is_stored(self, people):
+        await people.upsert_relationships(
+            remap_relationships(
+                [_works_at("c2", "C\fEO", "d-C\fEO"), _works_at("c1", "engineer", "d-engineer")],
+                {},
+            )
+        )
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
+
+    async def test_a_fact_the_removed_writer_emptied_comes_back(self, people):
+        await people.upsert_relationships([_works_at("c1", "engineer", "d-engineer")])
+        await people.upsert_relationships([_works_at("c2", "", "d-engineer")])
+
+        await people.delete_stale_relationships(["alice"], ["c2"])
+
+        assert await self._edge(people) == [["engineer", "d-engineer", ["c1"], True]]
 
 
 class TestChangedFactDropsItsEmbedding:
