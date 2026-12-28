@@ -72,8 +72,13 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        # The cache keeps only the wheels uv built from source (hnswlib), a
+        # few MB. Unpruned it would hold torch and CUDA, ~2.8 GB per Python
+        # version, slower to restore than to download, and enough to evict
+        # Auryn's graph from the repository's 10 GB of Actions cache.
         with:
           enable-cache: true
+          prune-cache: true
           cache-dependency-glob: graphrag_sdk/pyproject.toml
       - run: uv pip install --system -e ".[dev]"
       - name: Download Auryn's selection
@@ -231,8 +236,13 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        # The cache keeps only the wheels uv built from source (hnswlib), a
+        # few MB. Unpruned it would hold torch and CUDA, ~2.8 GB per Python
+        # version, slower to restore than to download, and enough to evict
+        # Auryn's graph from the repository's 10 GB of Actions cache.
         with:
           enable-cache: true
+          prune-cache: true
           cache-dependency-glob: graphrag_sdk/pyproject.toml
       - run: uv pip install --system -e ".[dev]"
         working-directory: graphrag_sdk
@@ -292,8 +302,13 @@ jobs:
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        # The cache keeps only the wheels uv built from source (hnswlib), a
+        # few MB. Unpruned it would hold torch and CUDA, ~2.8 GB per Python
+        # version, slower to restore than to download, and enough to evict
+        # Auryn's graph from the repository's 10 GB of Actions cache.
         with:
           enable-cache: true
+          prune-cache: true
           cache-dependency-glob: graphrag_sdk/pyproject.toml
       - run: uv pip install --system -e ".[dev]"
       - name: Download Auryn's selection
