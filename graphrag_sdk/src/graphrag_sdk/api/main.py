@@ -2625,13 +2625,17 @@ class GraphRAG:
                         "edges, not a Document. Pass the table's source as document_id, "
                         "or none."
                     )
-                return await self._write_relationship_source(
-                    source,
-                    mapping,
-                    record_loader=record_loader,
-                    strict=strict_mapping,
-                    ctx=ctx,
-                )
+                # One ingest of the table at a time: a run that took its snapshot
+                # first but writes last would leave its edges behind, since the
+                # newer run's cleanup is already over.
+                async with self._document_locks().hold(mapping.source):
+                    return await self._write_relationship_source(
+                        source,
+                        mapping,
+                        record_loader=record_loader,
+                        strict=strict_mapping,
+                        ctx=ctx,
+                    )
             return await self._ingest_structured(
                 source,
                 mapping,
@@ -3299,6 +3303,11 @@ class GraphRAG:
         table would both find no document and write their rows side by side.
         A table loaded under an id of its own is a separate Document, whether
         or not the calls overlap, so those do not wait for each other.
+
+        The document's lock comes before the write lock. A caller holding the
+        write lock alone must not come through here: it could wait for an
+        ingest that is waiting for it (:meth:`_ingest_single` checks for that,
+        as an update falls through to it).
         """
         async with self._document_locks().hold(document_id or self._table_document_id(mapping)):
             return await self._ingest_table(source, mapping, document_id=document_id, **kwargs)
