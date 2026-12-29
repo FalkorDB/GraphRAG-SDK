@@ -114,9 +114,10 @@ _FRONT_MATTER_OPEN = re.compile(r"---[ \t]*")
 _FRONT_MATTER_CLOSE = re.compile(r"(?:---|\.\.\.)[ \t]*")
 #: A ``key:`` or ``key: value`` line of front matter.
 _FRONT_MATTER_KEY = re.compile(r"[^\s#-].*?:(?:\s|$)")
-#: What else may start at the margin below a key: a list item, or the end of a
-#: ``[...]`` or ``{...}`` value.
-_FRONT_MATTER_VALUE = re.compile(r"-(?:\s|$)|[\]}]")
+#: A key without a value on its line (a comment, anchor or tag is none), so a
+#: list may follow at the margin.
+_FRONT_MATTER_LIST_KEY = re.compile(r".*:[ \t]*(?:[#&!].*)?")
+_FRONT_MATTER_ITEM = re.compile(r"-(?:\s|$)")
 
 
 def _front_matter_lines(lines: list[str]) -> int:
@@ -128,7 +129,7 @@ def _front_matter_lines(lines: list[str]) -> int:
     """
     if not _FRONT_MATTER_OPEN.fullmatch(lines[0]):
         return 0
-    has_key = False
+    has_key = takes_list = False
     for i in range(1, len(lines)):
         line = lines[i]
         if _FRONT_MATTER_CLOSE.fullmatch(line):
@@ -137,7 +138,11 @@ def _front_matter_lines(lines: list[str]) -> int:
             continue
         if _FRONT_MATTER_KEY.match(line):
             has_key = True
-        elif not (has_key and _FRONT_MATTER_VALUE.match(line)):
+            takes_list = _FRONT_MATTER_LIST_KEY.fullmatch(line) is not None
+        elif _FRONT_MATTER_ITEM.match(line):
+            if not takes_list:
+                return 0
+        elif not (has_key and line[0] in "]}"):  # the end of a [...] or {...} value
             return 0
     return 0
 

@@ -1098,6 +1098,7 @@ class TestMarkdownFrontMatter:
             "---\n# a comment\ntitle: A\n\ndate: 2026-01-02\n---",
             "---\ntags:\n- one\n- two\nauthors:\n  - name: Dana\n---",
             "---\ntags: [\n  one,\n]\nog:title: A\n---",
+            "---\ntags: # all of them\n\n- one\n# not this\n- two\n---",
             "---\ntext: |\n  one\n  ---\n  # two\n---",
         ],
     )
@@ -1122,6 +1123,16 @@ class TestMarkdownFrontMatter:
             (
                 "---\nStatus: draft\n\nAsk Dana first.\n\n---\n",
                 [("paragraph", "Status: draft", []), ("paragraph", "Ask Dana first.", [])],
+            ),
+            # A list cannot follow a key that already has a value
+            (
+                "---\nNeeds: Install these first.\n\n# Setup\n- Python\n\n---\n### Run\n",
+                [
+                    ("paragraph", "Needs: Install these first.", []),
+                    ("header", "Setup", ["Setup"]),
+                    ("list", "- Python", ["Setup"]),
+                    ("header", "Run", ["Setup", "Run"]),
+                ],
             ),
             # A heading underlined with ---
             ("---\nSetup\n---\n", [("header", "Setup", ["Setup"])]),
