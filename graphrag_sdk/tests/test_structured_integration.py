@@ -2198,6 +2198,7 @@ class TestFirstTableWriteAndAReplacement:
         # Two exports of a table not stored yet arrive together. The second must
         # re-sync over the first, not write its rows beside the first one's.
         # Naming the table as the document_id is the same Document.
+        from graphrag_sdk.core.write_lock import DocumentLocks
         from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
 
         exports = {
@@ -2212,13 +2213,27 @@ class TestFirstTableWriteAndAReplacement:
             path.parent.mkdir()
             path.write_text(content, encoding="utf-8")
             paths.append(str(path))
-        original_run = StructuredIngestionPipeline.run
+        # The first write waits until the other ingest is at the lock or, without
+        # one, about to write too. No delay to tune: they meet on any machine.
+        arrived, both = set(), asyncio.Event()
+        original_run, original_hold = StructuredIngestionPipeline.run, DocumentLocks.hold
 
-        async def slow_run(self_pipeline, *args, **kwargs):
-            await asyncio.sleep(0.3)
+        def arrive():
+            arrived.add(asyncio.current_task())
+            if len(arrived) == 2:
+                both.set()
+
+        def hold(self_locks, *args):
+            arrive()
+            return original_hold(self_locks, *args)
+
+        async def run_once_both_arrived(self_pipeline, *args, **kwargs):
+            arrive()
+            await asyncio.wait_for(both.wait(), timeout=60)
             return await original_run(self_pipeline, *args, **kwargs)
 
-        monkeypatch.setattr(StructuredIngestionPipeline, "run", slow_run)
+        monkeypatch.setattr(DocumentLocks, "hold", hold)
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", run_once_both_arrived)
 
         await asyncio.gather(rag.ingest(paths[0]), rag.ingest(paths[1], document_id=second_id))
 
@@ -2250,7 +2265,7 @@ class TestFirstTableWriteAndAReplacement:
             running += 1
             if running == 2:
                 both.set()
-            await asyncio.wait_for(both.wait(), timeout=10)
+            await asyncio.wait_for(both.wait(), timeout=60)
             return await original_run(self_pipeline, *args, **kwargs)
 
         monkeypatch.setattr(StructuredIngestionPipeline, "run", run_beside_the_other)
