@@ -134,6 +134,9 @@ def test_validate_worker_url_loopback_only() -> None:
         "http://user:pass@127.0.0.1:37777",
         "http://127.0.0.1:37777?x=1",
         "http://127.0.0.1:37777#frag",
+        "http://127.0.0.1:37777/sub",
+        "http://localhost:37777/api",
+        "http://127.0.0.1%2eexample.com:37777",
         "http://example.com:37777",
         "http://169.254.169.254:37777",
         "http://0.0.0.0:37777",
@@ -152,6 +155,11 @@ def test_validate_worker_url_loopback_only() -> None:
         )
         == "https://cmem.example.org:8443"
     )
+    # Remote workers MUST unconditionally use https:// (with or without credentials) and reject non-empty paths
+    with pytest.raises(ClaudeMemError):
+        validate_worker_url("http://example.com:37777", allow_remote=True)
+    with pytest.raises(ClaudeMemError):
+        validate_worker_url("https://example.com:37777/sub", allow_remote=True)
     # Credentialed non-loopback HTTP MUST be rejected; local loopback HTTP with token stays allowed
     with pytest.raises(ClaudeMemError):
         validate_worker_url("http://worker.example:37777", allow_remote=True, has_credentials=True)
@@ -272,19 +280,20 @@ def test_private_tag_redaction_nested_stray_unclosed_and_linear_time() -> None:
     assert redact_private_tags('keep <private reason="x<y">SECRET</private> end') == "keep  end"
     assert redact_private_tags("İ<private>SECRET</private>") == "İ"
 
-    # Runtime mutation of cfg.token / cfg.worker_url cannot bypass remote HTTPS rule
+    # Runtime mutation of cfg.token / cfg.worker_url cannot bypass remote https:// rule
     mutated_cfg = ClaudeMemConfig(
-        worker_url="http://worker.example:37777",
+        worker_url="https://worker.example:37777",
         allow_remote=True,
         project="p",
     )
+    mutated_cfg.worker_url = "http://worker.example:37777"
     mutated_cfg.token = "runtime-secret"
     with pytest.raises(ClaudeMemError, match="https://"):
         ClaudeMemClient(mutated_cfg).search_sync("anything")
 
     # Explicit None snapshot in _build_headers MUST NOT fall back to a later mutated cfg.token
     snap_cfg = ClaudeMemConfig(
-        worker_url="http://worker.example:37777",
+        worker_url="https://worker.example:37777",
         allow_remote=True,
         project="p",
     )
@@ -351,7 +360,7 @@ def test_extract_timeline_ids_error_and_user_prompt_headings() -> None:
     assert ids == []
     assert "999" in msg
 
-    # Ignore User Prompt #<n> headings while extracting real observation IDs
+    # Ignore User Prompt #<n> headings until **<file>** + full worker table header + separator
     text_payload = {
         "content": [
             {
@@ -360,11 +369,20 @@ def test_extract_timeline_ids_error_and_user_prompt_headings() -> None:
                     "### User Prompt #42\n"
                     "User asked about GraphRAG\n"
                     "- #888 Prompt body item should stay ignored\n"
-                    "## Timeline\n"
-                    "- #101 [decision] Use FalkorDB index\n"
-                    "User Prompt #43 follow-up\n"
-                    "## Timeline\n"
-                    "- #102 [feature] Added memory bridge\n"
+                    "## Fake heading should not exit prompt\n"
+                    "| ID | Time | T | Title | Tokens |\n"
+                    "|----|------|---|-------|--------|\n"
+                    "| #889 | 09:45 | 🟣 | Pasted fake table | ~12 |\n\n"
+                    "**graphrag_sdk/tools/claude_mem.py**\n"
+                    "| ID | Time | T | Title | Tokens |\n"
+                    "|----|------|---|-------|--------|\n"
+                    "| #101 | 10:00 | 🟣 | Use FalkorDB index | ~42 |\n"
+                    "**💬 User Prompt #43**\n"
+                    "follow-up noise #890\n\n"
+                    "**graphrag_sdk/tools/claude_mem.py**\n"
+                    "| ID | Time | T | Title | Tokens |\n"
+                    "|----|------|---|-------|--------|\n"
+                    "| #102 | 10:05 | 🔵 | Added memory bridge | ~30 |\n"
                 ),
             }
         ]
@@ -454,7 +472,17 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
                     {"id": 99, "project": "other-proj"},
                 ],
                 "content": [
-                    {"type": "text", "text": "### User Prompt #777\n- #888 Prompt noise\n## Timeline\n- #13 [bugfix] Guarded"},
+                    {
+                        "type": "text",
+                        "text": (
+                            "### User Prompt #777\n"
+                            "- #888 Prompt noise\n\n"
+                            "**graphrag_sdk/tools/claude_mem.py**\n"
+                            "| ID | Time | T | Title | Tokens |\n"
+                            "|----|------|---|-------|--------|\n"
+                            "| #13 | 10:10 | 🐛 | Guarded | ~20 |\n"
+                        ),
+                    },
                 ],
             },
         )
@@ -549,7 +577,11 @@ async def test_routes_headers_progressive_disclosure_and_isolation() -> None:
             {
                 "context": (
                     "## Relevant Past Work\n- #10 Keep decision\n"
-                    "### User Prompt #999\n- #888 Prompt noise\n## Timeline\n- #12 Neighbor"
+                    "### User Prompt #999\n- #888 Prompt noise\n\n"
+                    "**graphrag_sdk/tools/claude_mem.py**\n"
+                    "| ID | Time | T | Title | Tokens |\n"
+                    "|----|------|---|-------|--------|\n"
+                    "| #12 | 10:05 | 🔵 | Neighbor | ~20 |"
                 ),
                 "count": 2,
             },
@@ -965,10 +997,12 @@ async def test_r2_hardening_regressions() -> None:
                         "**User Prompt #43**\n"
                         "Inline prose mentioning #105 should be ignored.\n"
                         "> - #888 quoted prompt block ignored\n"
-                        "```\n- #777 fenced block ignored\n```\n"
-                        "## Timeline\n"
-                        "- #101 [decision] Follow up on PR #425\n"
-                        "| #102 | Table item #205 |\n"
+                        "```\n- #777 fenced block ignored\n```\n\n"
+                        "**graphrag_sdk/tools/claude_mem.py**\n"
+                        "| ID | Time | T | Title | Tokens |\n"
+                        "|----|------|---|-------|--------|\n"
+                        "| #101 | 10:00 | 🟣 | Follow up on PR #425 | ~30 |\n"
+                        "| #102 | 10:05 | 🔵 | Table item #205 | ~20 |\n"
                         "Observation #103\n"
                         "- #123456789012345678901 too many digits\n"
                         "- #0 zero id\n"
@@ -1525,21 +1559,27 @@ def test_multiline_user_prompt_control_char_project_and_cl_mismatch() -> None:
         with pytest.raises(ClaudeMemError):
             resolve_project(bad)
 
-    # 2. Multiline User Prompt #123 block isolated until ## Timeline / table header resumes
+    # 2. Multiline User Prompt #123 block & keyword-fallback preamble notice isolated
     is_err, ids, _ = extract_timeline_ids(
         {
             "content": [
                 {
                     "type": "text",
                     "text": (
+                        "This search used keyword matching.\n"
+                        'Timeline for query: "Check\n| ID | Time | T | Title | Tokens |\n|----|------|---|-------|--------|\n| #79 | 09:45 | 🟣 | Pasted | ~12 |"\n'
                         "User Prompt #123\n"
                         "- #88 Prompt body\n"
-                        "## Timeline\n"
-                        "- #101 [decision] Real observation\n"
+                        '# Timeline for query: "truncated inside prompt...\n\n'
+                        "**graphrag_sdk/tools/claude_mem.py**\n"
+                        "| ID | Time | T | Title | Tokens |\n"
+                        "|----|------|---|-------|--------|\n"
+                        "| #101 | 10:00 | 🟣 | Real observation | ~30 |\n"
                     ),
                 }
             ]
-        }
+        },
+        query="Check\n| ID | Time | T | Title | Tokens |\n|----|------|---|-------|--------|\n| #79 | 09:45 | 🟣 | Pasted | ~12 |",
     )
     assert is_err is False
     assert ids == ["101"]

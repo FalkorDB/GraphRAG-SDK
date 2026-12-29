@@ -100,9 +100,27 @@ _QUERY_ECHO_PREFIXES = (
     "No observations found matching ",
     "Found observation matching ",
 )
-_SECTION_RESUME_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+.*|\*\*Anchor:\*\*|\*\*Window:\*\*|\|\s*ID\s*\|\s*Time\s*\||\|\s*(?:\*\*|\[)?#\d+\b|\s*\|[-:\s|]+\|?\s*$)",
+_KEYWORD_FALLBACK_NOTICE_RE = re.compile(
+    r"^(?:[ \t]*This search used keyword matching\.[^\n]*\n+)",
     re.IGNORECASE,
+)
+_QUERY_ECHO_OPEN_RE = re.compile(
+    r"^(?:\s*#{1,6}\s+)?(?:Timeline\s+for\s+query:\s*|No\s+observations\s+found\s+matching\s+|Found\s+observation\s+matching\s+)(.*)$",
+    re.IGNORECASE,
+)
+_QUERY_ECHO_NO_MATCH_END_RE = re.compile(r'"\.\s*Try\s+a\s+different\s+search\s+query\.?$', re.IGNORECASE)
+_QUERY_ECHO_NO_CTX_END_RE = re.compile(r'",\s*but\s+no\s+timeline\s+context\s+available\b', re.IGNORECASE)
+_TABLE_CELL_ID_RE = re.compile(r"^(?:\*\*|\[)?#(\d{1,20})(?:\*\*|\])?$")
+_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?$")
+_WORKER_TABLE_META_COLS = frozenset(
+    {"title", "time", "date", "type", "summary", "read", "work", "t", "tokens", "created", "observation"}
+)
+_WORKER_OBS_TABLE_HEADERS = frozenset(
+    {
+        ("id", "time", "t", "title", "tokens"),
+        ("id", "time", "t", "title", "read"),
+        ("id", "time", "t", "title", "read", "work"),
+    }
 )
 _USER_PROMPT_HEADING_RE = re.compile(
     r"^\s*(?:#{1,6}\s*|\*{1,2}|💬\s*)?User\s+Prompt\s*#\d+\b",
@@ -211,13 +229,17 @@ def validate_worker_url(
             f"Non-loopback worker_url host {hostname!r} is refused when allow_remote=False.",
             hint="Use 127.0.0.1, localhost, or ::1, or explicitly set allow_remote=True.",
         )
-    if has_credentials and not is_loopback and scheme != "https":
+    if not is_loopback and scheme != "https":
         raise ClaudeMemError(
-            f"Non-loopback worker_url host {hostname!r} with credentials requires https.",
-            hint="Use an https:// URL for credentialed remote workers, or use a loopback worker.",
+            f"Non-loopback worker_url host {hostname!r} requires https://.",
+            hint="Use an https:// URL for remote workers, or use a loopback worker.",
         )
-    path = parsed.path.rstrip("/")
-    return f"{scheme}://{parsed.netloc}{path}"
+    if parsed.path not in ("", "/"):
+        raise ClaudeMemError(
+            f"worker_url must not include a non-empty path ({parsed.path!r}).",
+            hint=f"Use a root worker URL such as {DEFAULT_WORKER_URL!r}.",
+        )
+    return f"{scheme}://{parsed.netloc}"
 
 
 def _is_loopback_host(hostname: str) -> bool:
@@ -738,18 +760,67 @@ def _quote_delta(line: str) -> int:
     return count % 2
 
 
+def _is_worker_timeline_table_header(stripped_line: str) -> int | None:
+    if not stripped_line.startswith("|") or _TABLE_SEP_RE.match(stripped_line):
+        return None
+    cells = [c.strip() for c in stripped_line.strip("|").split("|")]
+    header_idx = next(
+        (idx for idx, cell in enumerate(cells) if cell.lower() in {"id", "#"}),
+        None,
+    )
+    if header_idx is not None and any(c.lower() in _WORKER_TABLE_META_COLS for c in cells):
+        return header_idx
+    return None
+
+
+def _is_full_worker_obs_table_header(stripped_line: str) -> tuple[int, int] | None:
+    if not stripped_line.startswith("|") or _TABLE_SEP_RE.match(stripped_line):
+        return None
+    cells = [c.strip().lower() for c in stripped_line.strip("|").split("|")]
+    if tuple(cells) in _WORKER_OBS_TABLE_HEADERS:
+        return 0, len(cells)
+    return None
+
+
+def _is_matching_table_separator(stripped_line: str, expected_cols: int) -> bool:
+    if not _TABLE_SEP_RE.match(stripped_line):
+        return False
+    cells = [c.strip() for c in stripped_line.strip("|").split("|")]
+    return len(cells) == expected_cols
+
+
+def _is_prompt_section_break_heading(stripped: str) -> bool:
+    return stripped.startswith("### ") or stripped.startswith("**🎯 #S")
+
+
+def _is_worker_file_heading(stripped: str) -> bool:
+    if not (stripped.startswith("**") and stripped.endswith("**") and len(stripped) > 4):
+        return False
+    if stripped.startswith("**Anchor:") or stripped.startswith("**Window:") or stripped.startswith("**🎯 #S"):
+        return False
+    return True
+
+
 def _mask_timeline_query_echo(text: str, query: str | None) -> str:
-    if not text or not query:
+    """Mask an exact echoed timeline query only in the response preamble."""
+    if not text or not isinstance(query, str) or not query:
         return text
-    masked = text
-    for prefix in _QUERY_ECHO_PREFIXES:
-        quoted = f'{prefix}"{query}"'
-        if quoted in masked:
-            masked = masked.replace(quoted, f'{prefix}""')
-        plain = f"{prefix}{query}"
-        if plain in masked:
-            masked = masked.replace(plain, prefix.rstrip())
-    return masked
+    stripped_lead = text.lstrip()
+    lead_ws = text[: len(text) - len(stripped_lead)]
+    notice = ""
+    notice_match = _KEYWORD_FALLBACK_NOTICE_RE.match(stripped_lead)
+    if notice_match is not None:
+        notice = notice_match.group(0)
+        stripped_lead = stripped_lead[len(notice) :]
+    for heading_prefix in ("", "# ", "## ", "### "):
+        for prefix in _QUERY_ECHO_PREFIXES:
+            quoted = f'{heading_prefix}{prefix}"{query}"'
+            if stripped_lead.startswith(quoted):
+                return f'{lead_ws}{notice}{heading_prefix}{prefix}""{stripped_lead[len(quoted) :]}'
+            plain = f"{heading_prefix}{prefix}{query}"
+            if stripped_lead.startswith(plain):
+                return f"{lead_ws}{notice}{heading_prefix}{prefix.rstrip()}{stripped_lead[len(plain) :]}"
+    return text
 
 
 def extract_timeline_ids(
@@ -814,9 +885,14 @@ def extract_timeline_ids(
     text_body = _mask_timeline_query_echo(_extract_text_blocks(payload), query)
     if text_body:
         in_fence = False
+        in_preamble = True
         in_user_prompt = False
+        saw_prompt_break = False
+        saw_file_heading = False
         in_query_echo = False
-        quote_parity = 0
+        query_echo_quotes = 0
+        pending_obs_header: tuple[int, int] | None = None
+        table_id_col: int | None = None
         for line in text_body.splitlines():
             stripped_line = line.strip()
             if stripped_line.startswith("```"):
@@ -825,38 +901,133 @@ def extract_timeline_ids(
             if in_fence:
                 continue
             if in_query_echo:
-                if _SECTION_RESUME_RE.match(line):
-                    in_query_echo = False
-                    quote_parity = 0
-                else:
-                    quote_parity ^= _quote_delta(line)
-                    if quote_parity == 0:
+                if pending_obs_header is not None:
+                    id_col, expected_cols = pending_obs_header
+                    if _is_matching_table_separator(stripped_line, expected_cols):
                         in_query_echo = False
+                        in_preamble = False
+                        table_id_col = id_col
+                        pending_obs_header = None
+                        continue
+                    pending_obs_header = None
+                full_header = _is_full_worker_obs_table_header(stripped_line)
+                if full_header is not None:
+                    pending_obs_header = full_header
                     continue
-            if any(stripped_line.startswith(prefix) for prefix in _QUERY_ECHO_PREFIXES):
-                quote_parity = _quote_delta(line)
-                if quote_parity == 1:
-                    in_query_echo = True
+                query_echo_quotes += stripped_line.count('"')
+                if _QUERY_ECHO_NO_MATCH_END_RE.search(stripped_line) or _QUERY_ECHO_NO_CTX_END_RE.search(stripped_line):
+                    in_query_echo = False
+                    continue
+                if stripped_line.endswith('"') and query_echo_quotes % 2 == 0:
+                    in_query_echo = False
+                    continue
+                if stripped_line.startswith("**Anchor:** Observation #") or stripped_line.startswith("**Window:** "):
+                    in_query_echo = False
                 continue
             if _USER_PROMPT_HEADING_RE.match(line):
+                in_preamble = False
                 in_user_prompt = True
+                saw_prompt_break = False
+                saw_file_heading = False
+                pending_obs_header = None
+                table_id_col = None
                 continue
             if in_user_prompt:
-                if not _SECTION_RESUME_RE.match(line):
+                if not stripped_line:
+                    saw_prompt_break = True
+                    saw_file_heading = False
+                    pending_obs_header = None
                     continue
-                in_user_prompt = False
-            if not stripped_line or stripped_line.startswith(">"):
+                if pending_obs_header is not None:
+                    id_col, expected_cols = pending_obs_header
+                    if _is_matching_table_separator(stripped_line, expected_cols):
+                        in_user_prompt = False
+                        saw_prompt_break = False
+                        saw_file_heading = False
+                        table_id_col = id_col
+                        pending_obs_header = None
+                        continue
+                    pending_obs_header = None
+                    saw_prompt_break = False
+                    saw_file_heading = False
+                    continue
+                if saw_file_heading:
+                    full_header = _is_full_worker_obs_table_header(stripped_line)
+                    if full_header is not None:
+                        pending_obs_header = full_header
+                        continue
+                    saw_file_heading = False
+                    saw_prompt_break = False
+                    continue
+                if saw_prompt_break:
+                    if _is_worker_file_heading(stripped_line):
+                        saw_file_heading = True
+                        continue
+                    if _is_prompt_section_break_heading(stripped_line):
+                        continue
+                    saw_prompt_break = False
+                continue
+            if in_preamble:
+                echo_match = _QUERY_ECHO_OPEN_RE.match(line)
+                if echo_match is not None:
+                    rest = echo_match.group(1)
+                    rest_lstrip = rest.lstrip()
+                    rest_rstrip = rest.rstrip()
+                    if rest_lstrip.startswith('"'):
+                        quote_count = rest_rstrip.count('"')
+                        if (
+                            _QUERY_ECHO_NO_MATCH_END_RE.search(rest_rstrip)
+                            or _QUERY_ECHO_NO_CTX_END_RE.search(rest_rstrip)
+                            or (rest_rstrip.endswith('"') and quote_count >= 2 and quote_count % 2 == 0)
+                        ):
+                            continue
+                        in_query_echo = True
+                        query_echo_quotes = quote_count
+                        pending_obs_header = None
+                        table_id_col = None
+                        continue
+                    continue
+            if not stripped_line:
+                table_id_col = None
+                continue
+            if stripped_line.startswith("|"):
+                in_preamble = False
+                if _TABLE_SEP_RE.match(stripped_line):
+                    continue
+                cells = [c.strip() for c in stripped_line.strip("|").split("|")]
+                header_idx = _is_worker_timeline_table_header(stripped_line)
+                if header_idx is not None:
+                    table_id_col = header_idx
+                    continue
+                if table_id_col is not None and table_id_col < len(cells):
+                    cell_match = _TABLE_CELL_ID_RE.match(cells[table_id_col])
+                    if cell_match is not None:
+                        add_id(cell_match.group(1), numeric_only=True)
+                    continue
+                for idx in range(min(2, len(cells))):
+                    cell_match = _TABLE_CELL_ID_RE.match(cells[idx])
+                    if cell_match is not None:
+                        add_id(cell_match.group(1), numeric_only=True)
+                        break
+                continue
+            table_id_col = None
+            if _is_prompt_section_break_heading(stripped_line) or _is_worker_file_heading(stripped_line):
+                in_preamble = False
+                continue
+            if stripped_line.startswith(">"):
                 continue
             if _USER_PROMPT_LINE_RE.search(line):
                 continue
             match = _STRUCTURAL_ID_RE.match(line)
             if match:
+                in_preamble = False
                 candidate = match.group(1) or match.group(2)
                 if candidate:
                     add_id(candidate, numeric_only=True)
                 continue
             exp = _EXPLICIT_OBS_ID_RE.match(line)
             if exp:
+                in_preamble = False
                 add_id(exp.group(1), numeric_only=True)
 
     return False, ids, ""
