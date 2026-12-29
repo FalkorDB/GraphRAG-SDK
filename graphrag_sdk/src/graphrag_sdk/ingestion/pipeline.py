@@ -463,7 +463,14 @@ class IngestionPipeline(LexicalGraphWriter):
             # A re-run would drop those identically, so counting them would
             # withhold ``content_hash`` for this document forever rather than
             # flag something the next ingest can repair.
-            await self.graph_store.upsert_nodes(resolved.nodes)
+            #
+            # Each entity goes in one query with its MENTIONED_IN edges: an
+            # entity without one is what another client's orphan cleanup
+            # deletes. Step 8 writes the mentions left over (an edge that
+            # existed, an entity not among these nodes).
+            left = await self._write_entities(
+                resolved.nodes, self._mention_relationships(graph_data)
+            )
             rels_written = await self.graph_store.upsert_relationships(resolved.relationships)
             if _reported_short(rels_written, len(resolved.relationships)):
                 incomplete_writes.append(
@@ -479,7 +486,8 @@ class IngestionPipeline(LexicalGraphWriter):
             # independent), but the gather() MUST complete before run()
             # returns. v1.1.0's update()/delete_document() orphan-cleanup
             # is race-free under concurrent updates only because the new
-            # MENTIONED_IN edges produced in step 8 are persisted to the
+            # MENTIONED_IN edges (written with their entities in step 7, the
+            # ones left over in step 8) are persisted to the
             # graph before pipeline.run() returns — and therefore before
             # the caller's cutover begins. Concurrent updates A and B
             # sharing an entity ``e1`` will then always observe ``e1`` to
@@ -498,7 +506,7 @@ class IngestionPipeline(LexicalGraphWriter):
             #     test_concurrent_updates_preserve_shared_entity
             async def _step_mentions() -> tuple[int, str | None]:
                 ctx.log("Step 8/9: Writing mentions (uncapped)")
-                return await self._write_mentions(graph_data, ctx)
+                return await self._write_mentions(graph_data, ctx, left=left)
 
             async def _step_index_chunks() -> Any:
                 ctx.log("Step 9/9: Embedding & indexing chunks")

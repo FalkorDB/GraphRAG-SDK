@@ -67,6 +67,7 @@ from graphrag_sdk.core.descriptions import (
 )
 from graphrag_sdk.core.exceptions import DatabaseUnavailableError, LatencyBudgetExceededError
 from graphrag_sdk.core.models import (
+    SAID_ENTRY_KEY,
     EntityMention,
     GraphData,
     GraphNode,
@@ -76,7 +77,7 @@ from graphrag_sdk.core.models import (
     TextChunks,
 )
 from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
-from graphrag_sdk.ingestion.resolution_strategies.base import description_list
+from graphrag_sdk.ingestion.resolution_strategies.base import description_list, said_entries
 from graphrag_sdk.utils.cypher import merge_key_value
 
 if TYPE_CHECKING:
@@ -354,7 +355,7 @@ class CachedChunkExtraction(ExtractionStrategy):
                     continue
                 rel_props = rel_by_pair.get(key)
                 if rel_props is None:
-                    rel_props = {"source_chunk_ids": []}
+                    rel_props = {"source_chunk_ids": [], SAID_ENTRY_KEY: []}
                     if rel.rel_type:
                         rel_props["rel_type"] = rel.rel_type
                     if rel.description:
@@ -371,6 +372,12 @@ class CachedChunkExtraction(ExtractionStrategy):
                     if rel.tgt_name:
                         rel_props["tgt_name"] = rel.tgt_name
                     rel_by_pair[key] = rel_props
+                # The edge's text is the last write's, perhaps another
+                # document's; the write records what each chunk said, and
+                # nothing for a chunk the edge holds no entry of.
+                rel_props[SAID_ENTRY_KEY] += [
+                    [new_uid, *entry] for new_uid in new_uids for entry in rel.said or []
+                ]
                 for new_uid in new_uids:
                     if new_uid not in rel_props["source_chunk_ids"]:
                         rel_props["source_chunk_ids"].append(new_uid)
@@ -457,6 +464,13 @@ class CachedChunkExtraction(ExtractionStrategy):
                     # A later part's description brings its own piece count
                     # (none for one piece): the earlier part's, kept, would
                     # split the later text at ``|``.
+                    # A later part's own text is what the document now says,
+                    # but only for its own chunks: a cached chunk's entries
+                    # stay, and the other write's chunks record its text.
+                    if rel.type == "RELATES":
+                        merged[SAID_ENTRY_KEY] = said_entries(
+                            current.properties or {}
+                        ) + said_entries(rel.properties or {})
                     if "description" in (rel.properties or {}):
                         merged.pop(DESCRIPTION_COUNT_KEY, None)
                         if (rel.properties or {}).get(DESCRIPTION_COUNT_KEY) is not None:

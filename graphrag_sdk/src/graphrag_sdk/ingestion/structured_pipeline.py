@@ -1161,13 +1161,26 @@ class StructuredIngestionPipeline(LexicalGraphWriter):
         )
         if lexical_shortfall:
             result.incomplete_writes.append(lexical_shortfall)
-        await self.graph_store.upsert_nodes(nodes)
+        # Rows and references go in one query with their MENTIONED_IN edges, as
+        # the prose path writes its entities (_write_entities): another
+        # client's orphan cleanup deletes an entity it finds without one.
+        mentions = [edge for edge in edges if edge.type == "MENTIONED_IN"]
+        left = await self._write_entities(nodes, mentions)
         await self._retract_blank_cells(nodes)
         # One entry per row arrives here, but a foreign key repeats: 25k rows
         # pointing at 50 organizations produced 25k MERGEs for 50 nodes. They are
         # idempotent, so every repeat after the first is pure waste.
-        await self.graph_store.upsert_reference_nodes(_unique_references(references))
-        edges_written = await self.graph_store.upsert_relationships(edges)
+        unique = _unique_references(references)
+        together = getattr(self.graph_store, "upsert_reference_nodes_with_mentions", None)
+        if together is None or not left:
+            await self.graph_store.upsert_reference_nodes(unique)
+        else:
+            left = await together(unique, left)
+        edges_written = await self.graph_store.upsert_relationships(
+            [*left, *(edge for edge in edges if edge.type != "MENTIONED_IN")]
+        )
+        if isinstance(edges_written, int) and not isinstance(edges_written, bool):
+            edges_written += len(mentions) - len(left)
         if _reported_short(edges_written, len(edges)):
             result.incomplete_writes.append(f"edges {edges_written}/{len(edges)}")
 

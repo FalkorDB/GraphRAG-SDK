@@ -39,7 +39,8 @@ from graphrag_sdk.ingestion.extraction_strategies.base import ExtractionStrategy
 from graphrag_sdk.ingestion.extraction_strategies.cached_chunk_extraction import (
     CachedChunkExtraction,
 )
-from graphrag_sdk.storage.graph_store import GraphStore
+from graphrag_sdk.ingestion.resolution_strategies.base import remap_relationships
+from graphrag_sdk.storage.graph_store import GraphStore, _said_records
 
 from .conftest import MockLLM
 
@@ -1535,6 +1536,68 @@ class TestRelationshipMergeUnion:
         props = merged.relationships[0].properties
         assert props["fact"] == "corrected fact", "fresh extraction must win on properties"
         assert props["source_chunk_ids"] == ["newA", "newB"], "both provenances must survive"
+
+    def test_a_fresh_write_keeps_the_cached_chunks_said_entries(self):
+        """A cached write records its chunks' own entries, not the text it
+        replays. Merged with a fresh write, the cached chunks keep their
+        entries and the fresh chunk records the fresh text."""
+        cached = self._rel("edge text", ["newA"])
+        cached.properties["said_entry"] = [["newA", "own text", "", 0]]
+        fresh = GraphData(nodes=[], relationships=[self._rel("fresh text", ["newB"])])
+
+        (merged,) = CachedChunkExtraction._merge(
+            [GraphData(nodes=[], relationships=[cached]), fresh]
+        ).relationships
+
+        assert merged.properties["said_entry"] == [
+            ["newA", "own text", "", 0],
+            ["newB", "fresh text", None, 0],
+        ]
+
+    def test_fresh_writes_folded_together_each_keep_their_chunks_text(self):
+        """Two fresh writes of one edge fold into the later one's text; each
+        chunk still records what its own write said."""
+        fresh = GraphData(
+            nodes=[],
+            relationships=[self._rel("engineer", ["c1"]), self._rel("CEO", ["c2"])],
+        )
+
+        (merged,) = CachedChunkExtraction._merge([GraphData(nodes=[]), fresh]).relationships
+
+        assert _said_records([merged.properties])["f"] == ["engineer", "CEO"]
+
+    def test_a_resolver_collapse_keeps_each_cached_chunks_entries(self):
+        """Resolution collapsing two cached edges onto one keeps the second
+        edge's chunk entries, not only its chunk ids."""
+        rels = []
+        for target, chunk, text in (("acme", "c1", "engineer"), ("acme_corp", "c2", "CEO")):
+            rel = self._rel("edge text", [chunk])
+            rel.end_node_id = target
+            rel.properties["said_entry"] = [[chunk, text, "", 0]]
+            rels.append(rel)
+
+        (out,) = remap_relationships(rels, {"acme_corp": "acme"})
+
+        assert _said_records([out.properties])["f"] == ["engineer", "CEO"]
+
+    def test_a_resolver_collapse_of_many_edges_keeps_every_entry_in_linear_time(self):
+        """Copying the collected entries on every fold made n edges
+        collapsing onto one cost O(n²): 5 s for 50,000."""
+        import time
+
+        n = 50_000
+        rels = []
+        for i in range(n):
+            rel = self._rel(f"f{i}", [f"c{i}"])
+            rel.end_node_id = f"acme{i}"
+            rels.append(rel)
+        id_remap = {f"acme{i}": "acme0" for i in range(1, n)}
+
+        start = time.perf_counter()
+        (out,) = remap_relationships(rels, id_remap)
+
+        assert time.perf_counter() - start < 2.0
+        assert [e[1] for e in out.properties["said_entry"]] == [f"f{i}" for i in range(n)]
 
     def test_fresh_description_brings_its_own_piece_count(self):
         """A cached joined description carries its piece count. A fresh

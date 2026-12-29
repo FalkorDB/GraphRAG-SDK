@@ -58,6 +58,14 @@ class RecordingGraphStore:
         self.references.extend(references)
         return len(references)
 
+    async def upsert_nodes_with_mentions(self, nodes, mentions):
+        await self.upsert_nodes(nodes)
+        return mentions
+
+    async def upsert_reference_nodes_with_mentions(self, references, mentions):
+        await self.upsert_reference_nodes(references)
+        return mentions
+
     async def upsert_relationships(self, relationships):
         self.relationships.extend(relationships)
         return len(relationships)

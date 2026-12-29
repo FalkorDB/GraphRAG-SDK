@@ -272,6 +272,15 @@ class ChunkEntityRow(DataModel):
     recorded: bool = True
 
 
+#: On a RELATES write, never stored: the ``ChunkRelationshipRow.said``
+#: entries of the cached chunks that replay the edge's current text, each as
+#: ``[chunk, fact, description, piece count]``, plus, merged with a fresh
+#: write, the fresh chunks' own text; or, from extraction, each chunk's own
+#: text when the chunks it aggregated said different things. The write
+#: records those entries, not the text, which may be another document's.
+SAID_ENTRY_KEY = "said_entry"
+
+
 class ChunkRelationshipRow(DataModel):
     """One RELATES edge whose provenance includes a specific chunk.
 
@@ -292,6 +301,13 @@ class ChunkRelationshipRow(DataModel):
     fact: str | None = None
     src_name: str | None = None
     tgt_name: str | None = None
+    #: What this chunk's own writes of the edge said -- each as ``[fact,
+    #: description, piece count]`` (None and 0 for one a write left out;
+    #: ``''`` for one it emptied) -- when the edge
+    #: recorded them. The edge's ``fact`` and ``description`` are the last
+    #: write's, which may be another document's; a cached replay records
+    #: these entries instead.
+    said: list[list[Any]] | None = None
 
 
 # ── Schema Types ─────────────────────────────────────────────────
@@ -323,6 +339,12 @@ _RESERVED_ATTRIBUTE_NAMES: frozenset[str] = frozenset(
         # earlier version's list of the pieces.
         "description_piece_count",
         "descriptions",
+        # What each document's write of a relationship said.
+        "said_chunk_ids",
+        "said_facts",
+        "said_descriptions",
+        "said_description_piece_counts",
+        "said_entry",
     }
 )
 

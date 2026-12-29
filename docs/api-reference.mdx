@@ -113,7 +113,7 @@ Re-ingesting a document whose text is byte-identical to what the graph already h
 | `max_concurrency` | `int` | `3` | Max parallel ingestions (list input only) |
 | `ctx` | `Context \| None` | `None` | Execution context |
 
-**Returns:** `IngestionResult` for a single document, `StructuredIngestionResult` for an entity table, `RelationshipIngestionResult` for a relationship-only table, `list[IngestionResult | Exception]` (aligned by index) for a list of sources. Failures in a list are also logged at WARNING.
+**Returns:** `IngestionResult` for a single document (its subclass `UpdateResult` when changed content replaced a stored one), `StructuredIngestionResult` for an entity table, `RelationshipIngestionResult` for a relationship-only table, `list[IngestionResult | Exception]` (aligned by index) for a list of sources. Failures in a list are also logged at WARNING.
 
 <Note>
   Text mode with no `document_id` derives the id from the text, so two calls with the same text are one Document and the second is a no-op. Pass a distinct `document_id` per call to keep identical texts as separate documents.

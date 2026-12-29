@@ -199,8 +199,37 @@ class LexicalGraphWriter:
             [GraphNode(id=doc_uid, label="Document", properties={"content_hash": content_hash})]
         )
 
-    async def _write_mentions(self, graph_data: GraphData, ctx: Context) -> tuple[int, str | None]:
+    async def _write_entities(
+        self, nodes: list[GraphNode], mentions: list[GraphRelationship]
+    ) -> list[GraphRelationship]:
+        """Write entities, each in one query with its MENTIONED_IN edges.
+
+        Between an entity's write and its first edge, another client's orphan
+        cleanup (``update()``, ``delete_document()``, a crash recovery) sees an
+        entity no chunk mentions and deletes it, and no lock of this process
+        stops that. Written together, there is no such moment.
+
+        Returns the mentions left for :meth:`_write_mentions`: all of them when
+        the store (duck-typed) cannot write the two together.
+        """
+        together = getattr(self.graph_store, "upsert_nodes_with_mentions", None)
+        if together is None or not mentions:
+            await self.graph_store.upsert_nodes(nodes)
+            return mentions
+        left: list[GraphRelationship] = await together(nodes, mentions)
+        return left
+
+    async def _write_mentions(
+        self,
+        graph_data: GraphData,
+        ctx: Context,
+        *,
+        left: list[GraphRelationship] | None = None,
+    ) -> tuple[int, str | None]:
         """Write MENTIONED_IN edges linking entities to their source chunks.
+
+        ``left`` are those :meth:`_write_entities` did not write; without it,
+        all are written here. The counts are of all of them.
 
         Every entity connects to every chunk it was extracted from (uncapped).
         With global dedup controlling entity cardinality, uncapped mentions
@@ -211,11 +240,29 @@ class LexicalGraphWriter:
         nothing, as ``_reported_short`` does), and ``shortfall`` is ``None``
         when the store reported every edge written.
         """
-        mentions: list[EntityMention] = graph_data.mentions or []
-
-        if not mentions:
+        attempted = len(merge_mentions(graph_data.mentions or []))
+        if not attempted:
             return 0, None
+        if left is None:
+            left = self._mention_relationships(graph_data)
+        written = await self.graph_store.upsert_relationships(left) if left else 0
+        ctx.log(f"Wrote {attempted} MENTIONED_IN edges (uncapped)")
+        # Count what the store reported, as step 7 does for entity
+        # relationships: a store that drops a mention edge returns a short
+        # count, and the shortfall is already recorded in
+        # ``incomplete_writes``. Reporting the attempted count here made the
+        # run's relationship total disagree with its own shortfall.
+        if not isinstance(written, int) or isinstance(written, bool):
+            written = len(left)
+        written += attempted - len(left)
+        if written < attempted:
+            return written, f"mentions {written}/{attempted}"
+        return written, None
 
+    @staticmethod
+    def _mention_relationships(graph_data: GraphData) -> list[GraphRelationship]:
+        """The MENTIONED_IN edges of ``graph_data``'s mentions."""
+        mentions: list[EntityMention] = graph_data.mentions or []
         mention_rels: list[GraphRelationship] = []
         for m in merge_mentions(mentions):
             props: dict = {}
@@ -235,18 +282,4 @@ class LexicalGraphWriter:
                     properties=props,
                 )
             )
-        written = await self.graph_store.upsert_relationships(mention_rels)
-        ctx.log(f"Wrote {len(mention_rels)} MENTIONED_IN edges (uncapped)")
-        # Count what the store reported, as step 7 does for entity
-        # relationships: a store that drops a mention edge returns a short
-        # count, and the shortfall is already recorded in
-        # ``incomplete_writes``. Reporting the attempted count here made the
-        # run's relationship total disagree with its own shortfall.
-        reported = (
-            written
-            if isinstance(written, int) and not isinstance(written, bool)
-            else len(mention_rels)
-        )
-        if _reported_short(written, len(mention_rels)):
-            return reported, f"mentions {written}/{len(mention_rels)}"
-        return reported, None
+        return mention_rels
