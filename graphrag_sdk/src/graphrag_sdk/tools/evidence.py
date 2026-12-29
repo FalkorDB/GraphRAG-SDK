@@ -466,7 +466,7 @@ def _normalise_evidence(content: str) -> str:
     """Evidence text as :func:`_in_evidence` reads it: lower-case, straight
     quotes, no thousands separators, no trailing zeros on decimals."""
     text = content.lower().translate(_QUOTES)
-    return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}\b)", "", text))
+    return _drop_trailing_zeros(re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text))
 
 
 def _in_evidence(term: str, text: str) -> bool:
