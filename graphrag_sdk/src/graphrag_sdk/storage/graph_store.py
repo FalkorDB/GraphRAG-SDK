@@ -19,6 +19,7 @@ from graphrag_sdk.core.descriptions import (
     DESCRIPTION_COUNT_KEY,
     DESCRIPTION_SEPARATOR,
     LEGACY_LIST_KEY,
+    PIECE_BREAK,
     description_count,
     description_piece,
     description_pieces,
@@ -46,6 +47,7 @@ from graphrag_sdk.storage.merge_query import (
     SAID_VERSION_KEY,
     _described_fact_head,
     _piece,
+    _tidy,
     combined_descriptions,
     copy_on_server,
     description_count_of,
@@ -2862,13 +2864,15 @@ class GraphStore:
         """
         c, f, d, n = RELATES_SAID_KEYS
 
+        # Built up over WITH steps rather than nested: see description_members
+        # on what each level of nesting costs the C engine.
         def pieces(indexes: str) -> str:
-            entries = (
-                f"[i IN {indexes} WHERE sd[i] <> false | {{description: sd[i], "
-                f"{DESCRIPTION_COUNT_KEY}: CASE WHEN coalesce(sn[i], 0) > 1 "
-                "THEN sn[i] ELSE null END}]"
+            """The pieces of those entries' descriptions; may hold blanks."""
+            return (
+                f"reduce(acc = [], i IN {indexes} | acc "
+                f"+ [t IN split(sd[i], '{PIECE_BREAK}') WHERE sn[i] > 1 | {_tidy('t')}] "
+                f"+ [t IN [sd[i]] WHERE NOT coalesce(sn[i] > 1, false) | {_piece('t')}])"
             )
-            return f"reduce(acc = [], m IN {entries} | acc + {description_members('m')})"
 
         bare = (
             "'(' + coalesce(r.src_name, a.name, a.id) + ', ' + coalesce(r.rel_type, '') "
@@ -2889,14 +2893,15 @@ class GraphStore:
             f"[t IN [[{fact} STARTS WITH ({bare} + ': '), "
             f"substring({fact}, size({bare}) + 2)], "
             f"[{fact} STARTS WITH '(' AND size(split({fact}, {mid})) > 1 "
-            f"AND size(split({after}, '): ')) > 1, "
-            f"substring({after}, size(head(split({after}, '): '))) + 3)]] WHERE t[0] = true | t[1]]"
+            "AND size(split(after, '): ')) > 1, "
+            "substring(after, size(head(split(after, '): '))) + 3)]] WHERE t[0] = true | t[1]]"
         )
-        built_gone = (
-            f"any(p IN [t IN reduce(acc = [], x IN {tails} | "
-            f"acc + [x] + split(x, '{DESCRIPTION_SEPARATOR}')) | {_piece('t')}] "
-            "WHERE p IN gone_pieces AND NOT p IN kept_pieces)"
+        # Each tail whole, and the pieces it is joined from.
+        tail_pieces = (
+            f"reduce(acc = [], x IN tails | acc + [{_piece('x')}] "
+            f"+ [t IN split(x, '{DESCRIPTION_SEPARATOR}') | {_piece('t')}])"
         )
+        built_gone = "any(p IN tail_ps WHERE p <> '' AND p IN gone_pieces AND NOT p IN kept_pieces)"
         await self._conn.query(
             "UNWIND $ids AS eid "
             "MATCH (e:__Entity__ {id: eid})-[r:RELATES]-(:__Entity__) "
@@ -2909,8 +2914,14 @@ class GraphStore:
             "WITH a, b, r, sf, sd, sn, sc, "
             "[i IN range(0, size(sc) - 1) WHERE NOT sc[i] IN $old_chunks] AS kept, "
             "[i IN range(0, size(sc) - 1) WHERE sc[i] IN $old_chunks] AS gone "
-            f"WITH a, b, r, sf, sd, sn, sc, kept, gone, {pieces('kept')} AS kept_pieces, "
-            f"{pieces('gone')} AS gone_pieces, {description_members('r')} AS held "
+            # false marks an entry that said no description.
+            "WITH a, b, r, sf, sd, sn, sc, kept, gone, [i IN kept WHERE sd[i] <> false] AS kept_d, "
+            f"[i IN gone WHERE sd[i] <> false] AS gone_d, {after} AS after "
+            f"WITH a, b, r, sf, sd, sn, sc, kept, gone, {pieces('kept_d')} AS kept_pieces, "
+            f"{pieces('gone_d')} AS gone_pieces, {description_members('r')} AS held, "
+            f"{tails} AS tails "
+            "WITH a, b, r, sf, sd, sn, sc, kept, gone, kept_pieces, gone_pieces, held, "
+            f"{tail_pieces} AS tail_ps "
             "WITH a, b, r, [i IN kept | sc[i]] AS ids, [i IN kept | sf[i]] AS facts, "
             "[i IN kept | sd[i]] AS ds, [i IN kept | coalesce(sn[i], 0)] AS ns, "
             "[i IN gone | sf[i]] AS gone_facts, [i IN gone | sd[i]] AS gone_ds, held, "

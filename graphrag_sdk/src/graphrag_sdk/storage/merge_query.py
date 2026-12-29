@@ -435,39 +435,42 @@ def _piece(text: str) -> str:
     )
 
 
-def description_members(holder: str) -> str:
+def description_members(holder: str, seen: str = "[]") -> str:
     """Cypher: the description pieces ``holder`` (a node, an edge or a map)
     holds, as a list, each kept once in order, blanks left out. With a
     ``description_piece_count``: ``description`` split at ``|``. Without one, the
     text read whole, as an earlier version or a single piece left it: an
-    earlier version's ``descriptions`` items (where the list has text) and
-    what the string holds beyond them, or else the whole string, each made
-    one piece. The Python rule is ``core.descriptions.description_pieces``."""
-    # Every part null-safe: the C engine (4.x) evaluates CASE branches it
-    # does not take, and a null where substring() wants a number fails.
+    earlier version's ``descriptions`` items and what the string holds beyond
+    them (where the list has text), or else the whole string, each made one
+    piece. They follow the pieces in ``seen`` (a list in scope), which are not
+    repeated. The Python rule is ``core.descriptions.description_pieces``.
+
+    Kept shallow on purpose: the C engine (4.x) takes about twice as long to
+    parse a query for every bracket, call or CASE an expression sits in, and
+    its cache of parsed queries (25 by default) is smaller than one update."""
+    # Every part null-safe: the C engine evaluates CASE branches it does not
+    # take, and a null where substring() wants a number fails.
     h = holder
     text = f"coalesce({h}.description, '')"
     items = f"coalesce({h}.descriptions, [])"
-    split_new = f"[dt IN split({text}, '{PIECE_BREAK}') | {_tidy('dt')}]"
-    joined = f"reduce(dj = coalesce(head({items}), ''), dw IN tail({items}) | dj + ' | ' + dw)"
-    prefix = f"({joined} + '{DESCRIPTION_SEPARATOR}')"
+    counted = f"{h}.{DESCRIPTION_COUNT_KEY} IS NOT NULL"
+    sep = f"'{DESCRIPTION_SEPARATOR}'"
+    # The items joined, with a separator before the first one too: as long as
+    # what the string starts with when it holds them and more.
+    joined = f"reduce(dj = '', dw IN {items} | dj + {sep} + coalesce(dw, ''))"
     beyond = (
-        f"CASE WHEN {h}.description IS NULL OR {text} = {joined} THEN [] "
-        f"WHEN {text} STARTS WITH {prefix} "
-        f"THEN [substring({text}, size({prefix}), size({text}))] "
-        f"ELSE [{text}] END"
+        f"CASE WHEN NOT any(dz IN {items} WHERE {_tidy('dz')} <> '') THEN {text} "
+        f"WHEN {sep} + {text} = {joined} THEN '' "
+        f"WHEN left({sep} + {text}, size({joined}) + {len(DESCRIPTION_SEPARATOR)}) "
+        f"= {joined} + {sep} THEN substring({text}, size({joined}), size({text})) "
+        f"ELSE {text} END"
     )
-    has_list = f"any(dz IN {items} WHERE {_tidy('dz')} <> '')"
-    earlier = (
-        f"CASE WHEN {has_list} THEN {items} + {beyond} "
-        f"WHEN {h}.description IS NULL THEN [] ELSE [{text}] END"
+    return (
+        f"reduce(dseen = {seen}, du IN "
+        f"[dt IN split({text}, '{PIECE_BREAK}') WHERE {counted} | {_tidy('dt')}] "
+        f"+ [dt IN {items} + [{beyond}] WHERE NOT {counted} | {_piece('dt')}] "
+        "| CASE WHEN du <> '' AND NOT du IN dseen THEN dseen + [du] ELSE dseen END)"
     )
-    pieces = (
-        f"CASE WHEN {h}.{DESCRIPTION_COUNT_KEY} IS NOT NULL THEN {split_new} "
-        f"ELSE [dt IN {earlier} | {_piece('dt')}] END"
-    )
-    once = "CASE WHEN du IN dseen THEN dseen ELSE dseen + [du] END"
-    return f"reduce(dseen = [], du IN [dx IN {pieces} WHERE dx <> ''] | {once})"
 
 
 def description_count_of(pieces: str) -> str:
@@ -491,12 +494,12 @@ def combined_descriptions(old: str, new: str, *, cap: bool = True) -> str:
     up to ``MAX_DESCRIPTION_MEMBERS`` and never fewer than ``old`` holds, or,
     without ``cap`` (a merge, which must keep what both edges recorded), all
     of them."""
-    added = f"({old} + [x IN {description_members(new)} WHERE NOT x IN {old}])"
+    added = description_members(new, seen=old)
     if not cap:
         return added
     return (
-        f"CASE WHEN size({old}) >= {MAX_DESCRIPTION_MEMBERS} THEN {old} "
-        f"ELSE {added}[..{MAX_DESCRIPTION_MEMBERS}] END"
+        f"{added}[..CASE WHEN size({old}) > {MAX_DESCRIPTION_MEMBERS} "
+        f"THEN size({old}) ELSE {MAX_DESCRIPTION_MEMBERS} END]"
     )
 
 

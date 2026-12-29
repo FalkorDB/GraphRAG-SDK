@@ -2095,3 +2095,45 @@ class TestNewIndexIsReadyBeforeItsFirstQuery:
         )
         creates = [step for step in self._steps(mock_connection) if "CREATE" in step]
         assert len(creates) == 3, "bounded retries"
+
+
+def _nesting(cypher: str) -> int:
+    """How deep the query's brackets, calls and CASEs go, outside quoted text."""
+    depth = deepest = 0
+    bare = re.sub(r"'(?:\\.|[^'\\])*'|`[^`]*`", "", cypher)
+    for token in re.findall(r"[(\[{]|[)\]}]|\bCASE\b|\bEND\b", bare):
+        depth += 1 if token in ("(", "[", "{", "CASE") else -1
+        deepest = max(deepest, depth)
+    assert depth == 0, "unbalanced query"
+    return deepest
+
+
+class TestQueriesStayShallow:
+    """FalkorDB 4.x takes about twice as long to parse a query for every level
+    of nesting, and one update sends more distinct queries than its default
+    cache holds, so it pays that on every update. In 1.10.0 these were 15 to 18
+    levels deep: the cleanup query took 0.7 s to parse, the writes 0.2 to 0.5 s."""
+
+    LIMIT = 12
+
+    async def _sent(self, graph_store, mock_connection, call) -> int:
+        mock_connection.query.reset_mock()
+        await call
+        return max(_nesting(c.args[0]) for c in mock_connection.query.await_args_list)
+
+    async def test_cleanup_after_an_update(self, graph_store, mock_connection):
+        call = graph_store.delete_stale_relationships(["e1"], ["c1"])
+        assert await self._sent(graph_store, mock_connection, call) <= self.LIMIT
+
+    async def test_entity_write(self, graph_store, mock_connection):
+        node = GraphNode(id="a", label="Person", properties={"name": "A", "description": "x"})
+        call = graph_store.upsert_nodes([node])
+        assert await self._sent(graph_store, mock_connection, call) <= self.LIMIT
+
+    @pytest.mark.parametrize("rel_type", ["RELATES", "MENTIONED_IN"])
+    async def test_relationship_write(self, graph_store, mock_connection, rel_type):
+        rel = GraphRelationship(
+            start_node_id="a", end_node_id="b", type=rel_type, properties={"description": "x"}
+        )
+        call = graph_store.upsert_relationships([rel])
+        assert await self._sent(graph_store, mock_connection, call) <= self.LIMIT
