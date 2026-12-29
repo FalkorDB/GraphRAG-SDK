@@ -617,7 +617,9 @@ class GraphStore:
         self, mentions: list[GraphRelationship]
     ) -> dict[str, list[dict[str, Any]]]:
         """``mentions`` as the ``links`` rows of an entity write, by entity, one
-        per chunk (folded as :meth:`upsert_relationships` folds them)."""
+        per chunk (folded as :meth:`upsert_relationships` folds them), each
+        with at most ``MAX_DESCRIPTION_MEMBERS`` descriptions, as that leaves
+        on a new edge."""
         links: dict[str, dict[str, dict[str, Any]]] = {}
         for mention in mentions:
             eid, cid = self._mention_key(mention)
@@ -632,6 +634,11 @@ class GraphStore:
                     union_spans=True,
                 )
             rows[cid] = {"chunk": cid, "properties": props}
+        for rows in links.values():
+            for row in rows.values():
+                pieces = description_pieces(row["properties"])
+                if len(pieces) > MAX_DESCRIPTION_MEMBERS:
+                    set_description(row["properties"], pieces[:MAX_DESCRIPTION_MEMBERS])
         return {eid: list(rows.values()) for eid, rows in links.items()}
 
     def _batches(self, rows: list[Any], size: Callable[[Any], int]) -> Iterator[list[Any]]:

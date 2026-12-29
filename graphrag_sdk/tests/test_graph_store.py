@@ -457,6 +457,78 @@ class TestUpsertReferenceNodes:
         mock_connection.query.assert_not_called()
 
 
+_SAID = [f"d{i:02d}" for i in range(28)]
+
+
+def _pieces(texts):
+    return {"description": " | ".join(texts), "description_piece_count": len(texts)}
+
+
+class TestANewMentionEdgeKeepsTheDescriptionLimit:
+    """A mention edge written with its entity holds as many descriptions as
+    :meth:`GraphStore.upsert_relationships` would leave on a new one."""
+
+    @pytest.mark.parametrize("kind", ["entities", "references"])
+    @pytest.mark.parametrize(
+        ("said", "stored"),
+        [
+            pytest.param([{"spans": [0, 3]}], {"spans": [0, 3]}, id="no description"),
+            pytest.param([{"description": d} for d in _SAID[:20]], _pieces(_SAID[:20]), id="20"),
+            pytest.param([{"description": d} for d in _SAID[:21]], _pieces(_SAID[:20]), id="21"),
+            pytest.param([{"description": d} for d in _SAID], _pieces(_SAID[:20]), id="28"),
+            pytest.param([_pieces(_SAID)], _pieces(_SAID[:20]), id="28 on one mention"),
+            pytest.param(
+                [_pieces(_SAID[:14]), _pieces(_SAID[14:])],
+                _pieces(_SAID[:20]),
+                id="past 20 only together",
+            ),
+            pytest.param(
+                [{"description": _SAID[i % 5]} for i in range(28)],
+                _pieces(_SAID[:5]),
+                id="repeats",
+            ),
+            pytest.param(
+                [{"descriptions": _SAID[:20]}],
+                {"descriptions": _SAID[:20]},
+                id="old list of 20 untouched",
+            ),
+            pytest.param([{"descriptions": _SAID}], _pieces(_SAID[:20]), id="old list of 28"),
+            pytest.param(
+                [
+                    {"description": d, "spans": [i, i + 1], "kept": "yes"}
+                    for i, d in enumerate(_SAID)
+                ]
+                + [{"spans": [90, 91]}],
+                _pieces(_SAID[:20])
+                | {"spans": [x for i in range(28) for x in (i, i + 1)] + [90, 91], "kept": "yes"},
+                id="spans and other properties",
+            ),
+        ],
+    )
+    async def test_the_row_holds_the_first_20(
+        self, graph_store, mock_connection, kind, said, stored
+    ):
+        mentions = [
+            GraphRelationship(
+                start_node_id="a", end_node_id="c0", type="MENTIONED_IN", properties=props
+            )
+            for props in said
+        ]
+        before = [m.model_copy(deep=True) for m in mentions]
+        if kind == "entities":
+            node = GraphNode(id="a", label="Person", properties={})
+            left = await graph_store.upsert_nodes_with_mentions([node], mentions)
+        else:
+            reference = ReferenceNode("a", "Person", "A")
+            left = await graph_store.upsert_reference_nodes_with_mentions([reference], mentions)
+
+        [write] = upsert_calls(mock_connection)
+        assert write.args[1]["batch"][0]["links"] == [{"chunk": "c0", "properties": stored}]
+        # The mock reports no edge created, so every mention is left for
+        # upsert_relationships, which combines it with what the edge holds.
+        assert left == mentions == before
+
+
 class TestStripStaleProvenance:
     async def test_removes_the_deleted_chunks_from_the_candidates(
         self, graph_store, mock_connection

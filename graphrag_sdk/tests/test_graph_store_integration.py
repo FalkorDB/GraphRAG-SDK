@@ -1010,3 +1010,33 @@ async def test_an_entity_write_is_batched_by_its_mentions(store, monkeypatch, ki
         "MATCH (e:__Entity__) OPTIONAL MATCH (e)-[m:MENTIONED_IN]->() RETURN e.id, count(m)"
     )
     assert dict(result.result_set) == per_entity
+
+
+@pytest.mark.parametrize("said", [1, 19, 20, 21, 28])
+async def test_a_new_mention_edge_stores_the_same_by_either_write(store, said):
+    """Written with its entity, with its reference or after them, a new
+    MENTIONED_IN edge stores the same, at most 20 descriptions."""
+
+    def mentions(entity):
+        return [
+            _mention(entity, "c0", description=f"d{i:02d}", spans=[i, i + 1]) for i in range(said)
+        ]
+
+    def person(i):
+        return GraphNode(id=i, label="Person", properties={})
+
+    await _chunks(store, 1)
+    assert await store.upsert_nodes_with_mentions([person("entity")], mentions("entity")) == []
+    reference = ReferenceNode("reference", "Person", "R")
+    left = await store.upsert_reference_nodes_with_mentions([reference], mentions("reference"))
+    assert left == []
+    await store.upsert_nodes([person("later")])
+    assert await store.upsert_relationships(mentions("later")) == said
+
+    result = await store.query_raw(
+        "MATCH (e:__Entity__)-[m:MENTIONED_IN]->() "
+        "RETURN m.description, m.description_piece_count, m.spans, m.said_version ORDER BY e.id"
+    )
+    entity, later, reference_edge = result.result_set
+    assert entity == later == reference_edge
+    assert entity[0].split(" | ") == [f"d{i:02d}" for i in range(min(said, 20))]
