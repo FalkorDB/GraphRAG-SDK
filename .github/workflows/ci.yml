@@ -161,7 +161,7 @@ jobs:
         with:
           fetch-depth: 2   # the merge commit and the base branch's tip, to diff
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@8db9dd5e09e2cfce41d301788cd1cf07f606e45c # v1.15.1
+        uses: FalkorDB/auryn-test-impact@b228455b275f8d3b633ebbea9312012f9f3be0e5 # v1.16.0
         # A failure here runs the whole suite (`run-all` below), never fewer tests.
         continue-on-error: true
         with:
@@ -245,7 +245,7 @@ jobs:
       # Runs the suite (found from graphrag_sdk/pyproject.toml) with this
       # Python, recording what each test executes. A push re-records only the
       # tests it affects; the nightly run re-records every test.
-      - uses: FalkorDB/auryn-test-impact@8db9dd5e09e2cfce41d301788cd1cf07f606e45c # v1.15.1
+      - uses: FalkorDB/auryn-test-impact@b228455b275f8d3b633ebbea9312012f9f3be0e5 # v1.16.0
         with:
           auryn-version: 1.15.2
           # a push changing only CI, lockfiles or manifests (no code needing every
@@ -359,6 +359,32 @@ jobs:
         # ontology-evolution suites) runs here against the live service. The
         # unit job skips them, so this is the only place they run at all.
         run: ../.github/scripts/run-tests.sh -q
+
+  # Telemetry (opt-in, beta): the run's test-job times, after the unit and
+  # integration jobs, so the dashboard measures the CI time saved from the jobs
+  # as they ran (https://tia-telemetry.falkordb.com). It lists this run
+  # attempt's jobs with GitHub's API and sends only the test jobs' families,
+  # split, times and conclusions, never a test name. A push runs every test:
+  # its times are the baseline a pull request's are compared with. Not on the
+  # nightly or manual runs, which test other FalkorDB versions. It never fails
+  # the run: no permission or an API failure sends nothing.
+  report-job-times:
+    name: Report job times (Auryn)
+    needs: [test, integration]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'push') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read     # list this run's jobs
+      id-token: write   # telemetry: an OIDC token proves the repository and run
+    steps:
+      - uses: FalkorDB/auryn-test-impact/report@b228455b275f8d3b633ebbea9312012f9f3be0e5 # v1.16.0
+        continue-on-error: true
+        with:
+          telemetry: dashboard
+          telemetry-public: "true"
+          # the unit jobs, test (3.x), and Integration (FalkorDB C/Rust)
+          test-jobs: '^(test|Integration)'
 
   # A cron job has nobody watching it: GitHub only emails whoever last touched
   # the cron line, so a red nightly would otherwise go unnoticed. The reporter
