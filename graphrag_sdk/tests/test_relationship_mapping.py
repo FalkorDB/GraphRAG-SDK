@@ -460,13 +460,15 @@ async def test_two_exports_of_one_table_at_once_do_not_mix_on_real_falkordb(
     for month, row in exports.items():
         (tmp_path / month).mkdir()
         paths.append(str(write_csv(tmp_path / month, [row])))
-    store, cleaned, runs = rag._graph_store, asyncio.Event(), 0
+    store, cleaned = rag._graph_store, asyncio.Event()
+    running = most_at_once = 0  # runs between their snapshot and the end of their cleanup
     take_snapshot, clean_up = store.next_relationship_snapshot, store.finalize_relationship_snapshot
 
     async def overtaken(*args):
-        nonlocal runs
-        runs += 1
-        first = runs == 1
+        nonlocal running, most_at_once
+        first = most_at_once == 0
+        running += 1
+        most_at_once = max(most_at_once, running)
         token = await take_snapshot(*args)
         if first:
             # Give the other run the chance to write and clean up meanwhile.
@@ -475,7 +477,9 @@ async def test_two_exports_of_one_table_at_once_do_not_mix_on_real_falkordb(
         return token
 
     async def cleaning(*args):
+        nonlocal running
         deleted = await clean_up(*args)
+        running -= 1
         cleaned.set()
         return deleted
 
@@ -485,6 +489,8 @@ async def test_two_exports_of_one_table_at_once_do_not_mix_on_real_falkordb(
     results = await asyncio.gather(*(rag.ingest(path) for path in paths))
 
     assert [r.incomplete_writes for r in results] == [[], []]
+    # The edges alone could come out right if a slow cleanup missed the wait above.
+    assert most_at_once == 1, "the two runs overlapped"
     edges = await store.query_raw(
         "MATCH (u:Unit)-[r:RELATES {rel_type:'CONSUMED_BATCH'}]->(:Batch) "
         "RETURN u.unit__unit_id, r.consumed_batch__consumed_on"
