@@ -592,15 +592,34 @@ class GraphStore:
 
         The chunks must already be written.
 
+        A subclass that overrides :meth:`upsert_nodes` or
+        :meth:`upsert_relationships`, and not this method in the same class or
+        one below it, is still called: the entities go to :meth:`upsert_nodes`
+        and every mention is returned. Another client's cleanup can then delete
+        an entity before its edges are written; override this method too to
+        write them together.
+
         Returns:
             The mentions left for :meth:`upsert_relationships`: those whose
             edge existed, whose chunk does not, whose entity is not among
             ``nodes``, or whose entity id another entity has too.
         """
+        if self._must_write_apart("upsert_nodes_with_mentions", "upsert_nodes"):
+            await self.upsert_nodes(nodes)
+            return list(mentions)
         links = self._links_by_entity(mentions)
         written: set[tuple[str, str]] = set()
         await self._upsert_nodes(nodes, links, written)
         return self._not_written(mentions, written)
+
+    def _must_write_apart(self, together: str, entity_write: str) -> bool:
+        """Whether the combined write ``together`` would skip a subclass's
+        override of ``entity_write`` or of ``upsert_relationships``: in the
+        class order, one of those comes before any ``together``."""
+        names = (together, entity_write, "upsert_relationships")
+        # GraphStore defines all three, so the search ends there at the latest.
+        first = next(c for c in type(self).__mro__ if any(n in vars(c) for n in names))
+        return together not in vars(first)
 
     def _mention_key(self, mention: GraphRelationship) -> tuple[str, str]:
         return (
@@ -1222,7 +1241,17 @@ class GraphStore:
     ) -> list[GraphRelationship]:
         """:meth:`upsert_reference_nodes`, each reference in one query with its new
         ``MENTIONED_IN`` edges, as :meth:`upsert_nodes_with_mentions` does.
-        Returns the mentions left, likewise."""
+        Returns the mentions left, likewise.
+
+        A subclass that overrides :meth:`upsert_reference_nodes` or
+        :meth:`upsert_relationships`, and not this method in the same class or
+        one below it, is still called: the references go to
+        :meth:`upsert_reference_nodes` and every mention is returned. Another
+        client's cleanup can then delete a referenced entity before its edges
+        are written; override this method too to write them together."""
+        if self._must_write_apart("upsert_reference_nodes_with_mentions", "upsert_reference_nodes"):
+            await self.upsert_reference_nodes(references)
+            return list(mentions)
         written: set[tuple[str, str]] = set()
         await self._upsert_reference_nodes(references, self._links_by_entity(mentions), written)
         return self._not_written(mentions, written)
