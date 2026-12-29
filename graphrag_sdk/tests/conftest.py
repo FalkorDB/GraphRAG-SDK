@@ -283,6 +283,13 @@ def mock_graph_store(mock_connection: MagicMock) -> MagicMock:
     # the Document's content_hash.
     store.upsert_nodes = AsyncMock(side_effect=len)
     store.upsert_relationships = AsyncMock(side_effect=len)
+
+    # Leaves every mention to upsert_relationships, so one mock sees them all.
+    async def upsert_nodes_with_mentions(nodes, mentions):
+        await store.upsert_nodes(nodes)
+        return mentions
+
+    store.upsert_nodes_with_mentions = AsyncMock(side_effect=upsert_nodes_with_mentions)
     store.get_connected_entities = AsyncMock(return_value=[])
     store.query_raw = AsyncMock(return_value=MagicMock(result_set=[]))
     store.delete_all = AsyncMock()

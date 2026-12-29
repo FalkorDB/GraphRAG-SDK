@@ -673,17 +673,17 @@ class TestAnIncompleteLoadIsNotCertified:
 
     @staticmethod
     def _failing_node_write(store, label: str):
-        """``upsert_nodes`` that raises when handed a node of ``label``."""
+        """The entity write, raising when handed a node of ``label``."""
         from graphrag_sdk.core.exceptions import DatabaseError
 
-        real = store.upsert_nodes
+        real = store.upsert_nodes_with_mentions
 
-        async def upsert_nodes(nodes):
+        async def upsert_nodes_with_mentions(nodes, mentions):
             if any(node.label == label for node in nodes):
                 raise DatabaseError(f"injected: {label} write failed")
-            return await real(nodes)
+            return await real(nodes, mentions)
 
-        return upsert_nodes
+        return upsert_nodes_with_mentions
 
     @staticmethod
     def _short_edge_write(store, rel_type: str):
@@ -742,7 +742,9 @@ class TestAnIncompleteLoadIsNotCertified:
         path.write_text(self.ROW)
         store = rag._graph_store
 
-        monkeypatch.setattr(store, "upsert_nodes", self._failing_node_write(store, "Person"))
+        monkeypatch.setattr(
+            store, "upsert_nodes_with_mentions", self._failing_node_write(store, "Person")
+        )
         with pytest.raises(DatabaseError, match="injected"):
             await rag.ingest(str(path))
         assert await self._count(rag, "(:Person)") == 0

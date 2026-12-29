@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, NamedTuple
 
 from graphrag_sdk.core.connection import FalkorDBConnection
@@ -169,6 +169,41 @@ def _mention_union(props: str, carry: str = "") -> str:
         f"{combined_descriptions('old_ds', 'props')} AS all_ds "
         f"SET r += props SET {mention_update('r', 'props')}"
     )
+
+
+def _link_entity(links: str, carry: str = "") -> str:
+    """Appended to an entity write that holds the entity as ``n``: create its
+    ``MENTIONED_IN`` edges in the same query. ``links`` are
+    :meth:`GraphStore._links_by_entity` rows; the reply is read by
+    :func:`_add_linked`.
+
+    An edge that exists is left out: it already keeps the entity, and joining
+    its texts takes an expression (:func:`_mention_union`) the C engine needs
+    most of a second to compile, here once per entity label. The reply says if
+    another entity has the same id, under another label: its edge may exist."""
+    keep = f", {carry}" if carry else ""
+    return (
+        f" WITH n{keep} UNWIND {links} AS link "
+        "MATCH (c:Chunk {id: link.chunk}) WHERE NOT (n)-[:MENTIONED_IN]->(c) "
+        "CREATE (n)-[r:MENTIONED_IN]->(c) "
+        f"SET r += link.properties, r.{SAID_VERSION_KEY} = {SAID_VERSION} "
+        "WITH n, collect(c.id) AS linked OPTIONAL MATCH (o:__Entity__ {id: n.id}) "
+        "RETURN n.id, linked, sum(CASE WHEN o IS NULL OR o = n THEN 0 ELSE 1 END)"
+    )
+
+
+def _add_linked(written: set[tuple[str, str]], result: Any) -> None:
+    """Add to ``written`` the (entity, chunk) pairs a :func:`_link_entity` write
+    reports. One row per entity: a row per edge would be cut at the server's
+    result limit (10,000 by default), and the edges past it written a second
+    time. A pair names every entity with that id, so with another one it is
+    taken out: :meth:`GraphStore.upsert_relationships` writes all their edges."""
+    for entity, chunks, others in getattr(result, "result_set", None) or []:
+        pairs = {(entity, chunk) for chunk in chunks}
+        if others:
+            written -= pairs
+        else:
+            written |= pairs
 
 
 #: A node with more descriptions than this is summarised into one by finalize().
@@ -541,8 +576,93 @@ class GraphStore:
         Returns:
             Number of nodes upserted.
         """
+        return await self._upsert_nodes(nodes, {}, set())
+
+    async def upsert_nodes_with_mentions(
+        self, nodes: list[GraphNode], mentions: list[GraphRelationship]
+    ) -> list[GraphRelationship]:
+        """Upsert entities, each in one query with its new ``MENTIONED_IN`` edges.
+
+        A cleanup deletes an entity no chunk mentions
+        (:meth:`delete_orphan_entities`), and one run by another client can
+        fall between any two queries. FalkorDB applies one write query whole
+        and one at a time per graph, so an entity written here is never in the
+        graph without its edges, and what its description gained from a chunk
+        is never there without the edge that records it.
+
+        The chunks must already be written.
+
+        Returns:
+            The mentions left for :meth:`upsert_relationships`: those whose
+            edge existed, whose chunk does not, whose entity is not among
+            ``nodes``, or whose entity id another entity has too.
+        """
+        links = self._links_by_entity(mentions)
+        written: set[tuple[str, str]] = set()
+        await self._upsert_nodes(nodes, links, written)
+        return self._not_written(mentions, written)
+
+    def _mention_key(self, mention: GraphRelationship) -> tuple[str, str]:
+        return (
+            self._clean_identifier(mention.start_node_id),
+            self._clean_identifier(mention.end_node_id),
+        )
+
+    def _not_written(
+        self, mentions: list[GraphRelationship], written: set[tuple[str, str]]
+    ) -> list[GraphRelationship]:
+        return [m for m in mentions if self._mention_key(m) not in written]
+
+    def _links_by_entity(
+        self, mentions: list[GraphRelationship]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """``mentions`` as the ``links`` rows of an entity write, by entity, one
+        per chunk (folded as :meth:`upsert_relationships` folds them)."""
+        links: dict[str, dict[str, dict[str, Any]]] = {}
+        for mention in mentions:
+            eid, cid = self._mention_key(mention)
+            props = self._clean_properties(mention.properties)
+            rows = links.setdefault(eid, {})
+            if cid in rows:
+                props, _ = self._fold_properties(
+                    rows[cid]["properties"],
+                    props,
+                    union_provenance=False,
+                    join_descriptions=True,
+                    union_spans=True,
+                )
+            rows[cid] = {"chunk": cid, "properties": props}
+        return {eid: list(rows.values()) for eid, rows in links.items()}
+
+    def _batches(self, rows: list[Any], size: Callable[[Any], int]) -> Iterator[list[Any]]:
+        """``rows`` in batches of at most ``_BATCH_SIZE`` rows, and of at most
+        that many links unless one row alone has more: an entity's links are
+        never split from it."""
+        batch: list[Any] = []
+        total = 0
+        for row in rows:
+            n = size(row)
+            if batch and (len(batch) >= self._BATCH_SIZE or total + n > self._BATCH_SIZE):
+                yield batch
+                batch, total = [], 0
+            batch.append(row)
+            total += n
+        if batch:
+            yield batch
+
+    async def _upsert_nodes(
+        self,
+        nodes: list[GraphNode],
+        links: dict[str, list[dict[str, Any]]],
+        written: set[tuple[str, str]],
+    ) -> int:
+        """:meth:`upsert_nodes`, with ``links`` (:meth:`_links_by_entity`) in the
+        same queries; the edges created are added to ``written``."""
         if not nodes:
             return 0
+        if links:
+            await self._ensure_label_id_index("Chunk")
+            await self._ensure_label_id_index("__Entity__")
 
         # Group nodes by label
         by_label: dict[str, list[GraphNode]] = {}
@@ -596,9 +716,12 @@ class GraphStore:
                     folded[cid] = (n, props, 1, None)
             rows = [(n, cid, props, weight) for cid, (n, props, weight, _) in folded.items()]
             # Process in batches
-            for start in range(0, len(rows), self._BATCH_SIZE):
-                batch = rows[start : start + self._BATCH_SIZE]
+            has_links = is_entity and any(cid in links for _, cid, _, _ in rows)
+            for batch in self._batches(rows, lambda row: len(links.get(row[1], ()))):
                 batch_data = [{"id": cid, "properties": props} for _, cid, props, _ in batch]
+                if has_links:
+                    for item in batch_data:
+                        item["links"] = links.get(item["id"], [])
                 query = f"UNWIND $batch AS item MERGE (n:`{safe_label}` {{id: item.id}}) "
                 if is_entity:
                     # Nothing marks a new entity for dedup: it has no name
@@ -613,13 +736,17 @@ class GraphStore:
                         f"{_JOIN_DESCRIPTION} "
                         "SET n:__Entity__"
                     )
+                    if has_links:
+                        query += _link_entity("item.links", "item")
                 else:
                     query += "SET n += item.properties"
                 try:
-                    await self._conn.query(
+                    result = await self._conn.query(
                         query, {"batch": batch_data, "cap": MAX_DESCRIPTION_MEMBERS}
                     )
                     count += sum(weight for *_, weight in batch)
+                    if has_links:
+                        _add_linked(written, result)
                 except Exception as exc:
                     logger.warning(
                         f"Batch upsert failed for {safe_label} ({len(batch)} nodes), "
@@ -644,9 +771,14 @@ class GraphStore:
                         else:
                             q += "SET n += $properties"
                         params = {"id": cid, "properties": props, "cap": MAX_DESCRIPTION_MEMBERS}
+                        if has_links:
+                            q += _link_entity("$links")
+                            params["links"] = links.get(cid, [])
                         try:
-                            await self._conn.query(q, params)
+                            result = await self._conn.query(q, params)
                             count += weight
+                            if has_links:
+                                _add_linked(written, result)
                         except Exception as inner_exc:
                             logger.warning(
                                 f"Failed to upsert node {cid} "
@@ -1076,8 +1208,29 @@ class GraphStore:
         Returns:
             Number of references written.
         """
+        return await self._upsert_reference_nodes(references, {}, set())
+
+    async def upsert_reference_nodes_with_mentions(
+        self, references: Sequence[ReferenceNode], mentions: list[GraphRelationship]
+    ) -> list[GraphRelationship]:
+        """:meth:`upsert_reference_nodes`, each reference in one query with its new
+        ``MENTIONED_IN`` edges, as :meth:`upsert_nodes_with_mentions` does.
+        Returns the mentions left, likewise."""
+        written: set[tuple[str, str]] = set()
+        await self._upsert_reference_nodes(references, self._links_by_entity(mentions), written)
+        return self._not_written(mentions, written)
+
+    async def _upsert_reference_nodes(
+        self,
+        references: Sequence[ReferenceNode],
+        links: dict[str, list[dict[str, Any]]],
+        written: set[tuple[str, str]],
+    ) -> int:
         if not references:
             return 0
+        if links:
+            await self._ensure_label_id_index("Chunk")
+            await self._ensure_label_id_index("__Entity__")
         by_label: dict[str, list[dict[str, Any]]] = {}
         for reference in references:
             node_id, label, fallback, properties = ReferenceNode(*reference)
@@ -1108,8 +1261,10 @@ class GraphStore:
         for label, batch_all in by_label.items():
             await self._ensure_label_id_index(label)
             safe_label = sanitize_cypher_label(label)
-            for start in range(0, len(batch_all), self._BATCH_SIZE):
-                batch = batch_all[start : start + self._BATCH_SIZE]
+            if links:
+                for item in batch_all:
+                    item["links"] = links.get(item["id"], [])
+            for batch in self._batches(batch_all, lambda item: len(item.get("links", ()))):
                 query = (
                     f"UNWIND $batch AS item "
                     f"MERGE (n:`{safe_label}` {{id: item.id}}) "
@@ -1120,9 +1275,13 @@ class GraphStore:
                     f"n.is_stub = coalesce(n.is_stub, true) "
                     f"SET n:__Entity__"
                 )
+                if links:
+                    query += _link_entity("item.links", "item")
                 try:
-                    await self._conn.query(query, {"batch": batch})
+                    result = await self._conn.query(query, {"batch": batch})
                     count += len(batch)
+                    if links:
+                        _add_linked(written, result)
                 except Exception as exc:
                     logger.warning(
                         f"Reference upsert failed for [{safe_label}] ({len(batch)} refs): {exc}"
@@ -1150,11 +1309,19 @@ class GraphStore:
         return props
 
     async def _write_description(
-        self, eid: str, old: str, members: list[str], *, summarised: bool | None = None
+        self,
+        eid: str,
+        old: str,
+        members: list[str],
+        *,
+        summarised: bool | None = None,
+        taken: Sequence[str] = (),
     ) -> int:
         """Set an entity's description to ``members`` — only if it still reads
         ``old``, so a write made meanwhile is never lost. ``summarised`` sets
-        (True) or clears (False) the summary marker; ``None`` leaves it."""
+        (True) or clears (False) the summary marker; ``None`` leaves it.
+        ``taken``: only if no mention edge says any of these. A write that adds
+        a text the description already holds leaves it reading ``old``."""
         pieces = split_description(join_description(members))
         desc, count = join_description(pieces), description_count(pieces)
         marker = ""
@@ -1162,10 +1329,18 @@ class GraphStore:
             marker = f", e.{SUMMARISED_KEY} = " + ("true" if summarised else "null")
         r = await self._conn.query(
             "MATCH (e:__Entity__ {id: $id}) WHERE coalesce(e.description, '') = $old "
-            f"SET e.description = $desc, e.{DESCRIPTION_COUNT_KEY} = $count, "
+            + (
+                "OPTIONAL MATCH (e)-[m:MENTIONED_IN]->(:Chunk) WHERE m.description IS NOT NULL "
+                f"AND any(d IN {description_members('m')} WHERE d IN $taken) "
+                "WITH e, count(m) AS saying WHERE saying = 0 "
+                if taken
+                else ""
+            )
+            + f"SET e.description = $desc, e.{DESCRIPTION_COUNT_KEY} = $count, "
             "e.descriptions = null" + marker + " RETURN count(e)",
             # A summary is one piece: join_description replaces a "|" in it.
-            {"id": eid, "old": old, "desc": desc or None, "count": count},
+            {"id": eid, "old": old, "desc": desc or None, "count": count}
+            | ({"taken": list(taken)} if taken else {}),
         )
         return r.result_set[0][0] if r.result_set else 0
 
@@ -1375,9 +1550,11 @@ class GraphStore:
             if rebuild:
                 # An update removes unchanged chunks too, whose new copies say
                 # the same: a summary nothing was taken from stays.
-                if set(await self._remaining_said(eid, among=list(gone))) >= gone:
+                still = await self._remaining_said(eid, among=list(gone))
+                if set(still) >= gone:
                     continue
                 kept = await self._remaining_said(eid, limit=MAX_DESCRIPTION_MEMBERS)
+                taken = gone.difference(still)
             else:
                 dropped = [m for m in members if m in gone]
                 if not dropped:
@@ -1389,6 +1566,7 @@ class GraphStore:
                     # and an edge that records nothing may have said the other.
                     still += shared_earlier_pieces(self._held_props(current, held))
                 kept = [m for m in members if m not in gone or m in still]
+                taken = set(dropped).difference(still)
                 # Not beside a kept summary, which may already cover them.
                 if not summarised and len(members) >= MAX_DESCRIPTION_MEMBERS > len(kept):
                     kept += await self._remaining_said(
@@ -1397,7 +1575,11 @@ class GraphStore:
             if kept == members:
                 continue
             if await self._write_description(
-                eid, current, kept, summarised=False if rebuild else None
+                eid,
+                current,
+                kept,
+                summarised=False if rebuild else None,
+                taken=sorted(taken),
             ):
                 written += 1
             else:
