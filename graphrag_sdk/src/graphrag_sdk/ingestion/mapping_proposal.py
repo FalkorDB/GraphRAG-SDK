@@ -582,7 +582,13 @@ def _mapping_from_proposal(
                 f"{taken[prop.column]}; drop it from properties."
             )
         taken[prop.column] = "property"
-        property_name = safe_property_name(prop.property or prop.column)
+        given_name = prop.property or prop.column
+        property_name = safe_property_name(given_name)
+        if property_name != given_name:
+            # Different names can be stored alike: ``年齢`` and ``部署`` are both
+            # ``col_unnamed``. The model did not pick that name, so a suffix
+            # keeps the columns apart. A name it did pick is sent back below.
+            property_name = unclaimed_property_name(property_name, {key_slot, *properties})
         if property_name in properties:
             raise MappingError(f"two columns are stored as property {property_name!r}")
         if property_name == key_slot:
