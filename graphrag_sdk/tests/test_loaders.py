@@ -1068,6 +1068,92 @@ class TestMarkdownReferenceDefinitions:
         assert "https://example.com/guide" in "\n".join(c.text for c in chunks.chunks)
 
 
+class TestMarkdownFrontMatter:
+    """``title: ...`` above the closing ``---`` is a heading to the Markdown
+    parser, so the front matter was put before every element below it."""
+
+    @staticmethod
+    def _elements(text):
+        return [(e.type, e.content, e.breadcrumbs) for e in MarkdownLoader()._parse_markdown(text)]
+
+    def test_front_matter_is_an_element_of_its_own(self):
+        front_matter = "---\ntitle: Refund policy\nauthor: Dana\n---"
+        text = (
+            f"{front_matter}\n\nRefunds take five days.\n\n"
+            "### Cash\n\nPaid at the desk.\n\n[desk]: https://example.com/desk\n"
+        )
+        assert self._elements(text) == [
+            ("front_matter", front_matter, []),
+            ("paragraph", "Refunds take five days.", []),
+            ("header", "Cash", ["Cash"]),
+            ("paragraph", "Paid at the desk.", ["Cash"]),
+            ("paragraph", "[desk]: https://example.com/desk", ["Cash"]),
+        ]
+
+    @pytest.mark.parametrize(
+        "front_matter",
+        [
+            "---\ntitle: A\n...",
+            "--- \ntitle: A\n---\t",
+            "---\n# a comment\ntitle: A\n\ndate: 2026-01-02\n---",
+            "---\ntags:\n- one\n- two\nauthors:\n  - name: Dana\n---",
+            "---\ntags: [\n  one,\n]\nog:title: A\n---",
+            "---\ntext: |\n  one\n  ---\n  # two\n---",
+        ],
+    )
+    def test_the_whole_block_is_kept_as_written(self, front_matter):
+        assert self._elements(f"{front_matter}\n# Title\n") == [
+            ("front_matter", front_matter, []),
+            ("header", "Title", ["Title"]),
+        ]
+
+    def test_windows_line_endings(self):
+        assert self._elements("---\r\ntitle: A\r\n---\r\n# Title\r\n") == [
+            ("front_matter", "---\ntitle: A\n---", []),
+            ("header", "Title", ["Title"]),
+        ]
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            # Text and lists between two horizontal rules
+            ("---\n\nIntro.\n\n---\n", [("paragraph", "Intro.", [])]),
+            ("---\n- one\n\n---\n", [("list", "- one", [])]),
+            (
+                "---\nStatus: draft\n\nAsk Dana first.\n\n---\n",
+                [("paragraph", "Status: draft", []), ("paragraph", "Ask Dana first.", [])],
+            ),
+            # A heading underlined with ---
+            ("---\nSetup\n---\n", [("header", "Setup", ["Setup"])]),
+            # Nothing inside, never closed, and not at the top of the file
+            ("---\n---\nText.\n", [("paragraph", "Text.", [])]),
+            ("---\ntitle: A\n", [("paragraph", "title: A", [])]),
+            ("\n---\ntitle: A\n---\n", [("header", "title: A", ["title: A"])]),
+        ],
+    )
+    def test_other_text_is_read_as_before(self, text, expected):
+        assert self._elements(text) == expected
+
+    async def test_structural_chunks_hold_it_once(self, ctx, tmp_path):
+        from graphrag_sdk.ingestion.chunking_strategies.structural_chunking import (
+            StructuralChunking,
+        )
+
+        file = tmp_path / "refunds.md"
+        text = "---\ntitle: Refund policy\n---\n\n" + "\n\n".join(
+            f"Rule {i} of the shop." for i in range(40)
+        )
+        file.write_text(text)
+        result = await MarkdownLoader().load(str(file), ctx)
+        assert result.text == text
+
+        chunks = (await StructuralChunking(max_tokens=60).chunk_document(result, ctx)).chunks
+        assert len(chunks) > 1
+        assert [c.text.count("title: Refund policy") for c in chunks] == [1] + [0] * (
+            len(chunks) - 1
+        )
+
+
 class TestMarkdownLimits:
     """A Markdown file is parsed for its structure only within line and
     parser-token budgets; past them it is read as plain text (no elements)."""

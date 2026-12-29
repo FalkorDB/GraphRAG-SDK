@@ -109,6 +109,39 @@ def _bounded_table(table: Any, max_tokens: int) -> Any:
     return rule
 
 
+#: The line that opens YAML front matter, and the ones that can close it.
+_FRONT_MATTER_OPEN = re.compile(r"---[ \t]*")
+_FRONT_MATTER_CLOSE = re.compile(r"(?:---|\.\.\.)[ \t]*")
+#: A ``key:`` or ``key: value`` line of front matter.
+_FRONT_MATTER_KEY = re.compile(r"[^\s#-].*?:(?:\s|$)")
+#: What else may start at the margin below a key: a list item, or the end of a
+#: ``[...]`` or ``{...}`` value.
+_FRONT_MATTER_VALUE = re.compile(r"-(?:\s|$)|[\]}]")
+
+
+def _front_matter_lines(lines: list[str]) -> int:
+    """How many of ``lines`` are the YAML front matter that opens a file, its
+    ``---`` lines included; 0 when there is none.
+
+    ``---`` is also a horizontal rule, so every line up to the closing one has
+    to read as YAML: a line at the margin is a key, or belongs to one.
+    """
+    if not _FRONT_MATTER_OPEN.fullmatch(lines[0]):
+        return 0
+    has_key = False
+    for i in range(1, len(lines)):
+        line = lines[i]
+        if _FRONT_MATTER_CLOSE.fullmatch(line):
+            return i + 1 if has_key else 0
+        if not line.strip() or line[0] in " \t#":
+            continue
+        if _FRONT_MATTER_KEY.match(line):
+            has_key = True
+        elif not (has_key and _FRONT_MATTER_VALUE.match(line)):
+            return 0
+    return 0
+
+
 def _definition_lines(env: dict[str, Any]) -> list[tuple[int, int]]:
     """``(start, end)`` lines of the link reference definitions
     (``[docs]: https://...``) a parse read, in order. The parser makes no token
@@ -124,6 +157,7 @@ class MarkdownLoader(LoaderStrategy):
     a flat list of ``DocumentElement``s. Each element contains ``breadcrumbs``
     representing its header hierarchy, enabling precise structural chunking.
     Link reference definitions (``[docs]: https://...``) are kept as paragraphs.
+    YAML front matter is one ``front_matter`` element, before the first heading.
 
     A file of more than ``max_lines`` lines, or one whose parse would make
     more than ``max_tokens`` parser tokens (each link reference definition
@@ -193,8 +227,8 @@ class MarkdownLoader(LoaderStrategy):
 
         # As the parser does, so lines are counted and sliced as it reads them.
         text = _LINE_ENDINGS.sub("\n", text)
-        lines = text.count("\n") + (not text.endswith("\n"))
-        if self.max_lines is not None and lines > self.max_lines:
+        line_count = text.count("\n") + (not text.endswith("\n"))
+        if self.max_lines is not None and line_count > self.max_lines:
             logger.warning(
                 "Markdown has more than %d lines: read as plain text, without its structure.",
                 self.max_lines,
@@ -214,6 +248,12 @@ class MarkdownLoader(LoaderStrategy):
                 _token_budget(self.max_tokens),
                 {"alt": _BUDGET_ALT},
             )
+        lines = text.split("\n")
+        front_matter = _front_matter_lines(lines)
+        if front_matter:
+            # The parser takes it for a heading. Blank lines in its place keep
+            # the line numbers of everything below.
+            text = "\n" * front_matter + "\n".join(lines[front_matter:])
         env: dict[str, Any] = {}
         try:
             tokens = md.parse(text, env)
@@ -232,7 +272,6 @@ class MarkdownLoader(LoaderStrategy):
                 self.max_tokens,
             )
             return []
-        lines = text.split("\n")
 
         elements: list[DocumentElement] = []
         current_breadcrumbs: list[tuple[int, str]] = []
@@ -271,6 +310,7 @@ class MarkdownLoader(LoaderStrategy):
                     )
                 )
 
+        _emit("front_matter", "\n".join(lines[:front_matter]))
         definitions = deque(definition_lines)
 
         def _emit_definitions(before: int) -> None:
