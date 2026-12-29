@@ -2191,6 +2191,89 @@ class TestFirstTableWriteAndAReplacement:
         rows = await _rows(rag, "MATCH (o:Organization {name: 'Acme Corp'}) RETURN count(o)")
         assert rows == [[1]]
 
+    @pytest.mark.parametrize("second_id", [None, "orgs.csv"], ids=["default id", "id spelled out"])
+    async def test_concurrent_first_ingests_of_one_table_do_not_mix(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch, second_id
+    ):
+        # Two exports of a table not stored yet arrive together. The second must
+        # re-sync over the first, not write its rows beside the first one's.
+        # Naming the table as the document_id is the same Document.
+        from graphrag_sdk.core.write_lock import DocumentLocks
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        exports = {
+            "jan": "org_id,name\n1,Acme Corp\n2,Globex\n",
+            "feb": "org_id,name\n2,Globex\n3,Initech\n",
+        }
+        orgs = TableMapping(source="orgs.csv", label="Organization", key="org_id", name="name")
+        rag = real_falkordb_rag_factory(llm=scripted_llm(), resolver=None, ontology=_ontology(orgs))
+        paths = []
+        for month, content in exports.items():
+            path = tmp_path / month / "orgs.csv"
+            path.parent.mkdir()
+            path.write_text(content, encoding="utf-8")
+            paths.append(str(path))
+        # The first write waits until the other ingest is at the lock or, without
+        # one, about to write too. No delay to tune: they meet on any machine.
+        arrived, both = set(), asyncio.Event()
+        original_run, original_hold = StructuredIngestionPipeline.run, DocumentLocks.hold
+
+        def arrive():
+            arrived.add(asyncio.current_task())
+            if len(arrived) == 2:
+                both.set()
+
+        def hold(self_locks, *args):
+            arrive()
+            return original_hold(self_locks, *args)
+
+        async def run_once_both_arrived(self_pipeline, *args, **kwargs):
+            arrive()
+            await asyncio.wait_for(both.wait(), timeout=60)
+            return await original_run(self_pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(DocumentLocks, "hold", hold)
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", run_once_both_arrived)
+
+        await asyncio.gather(rag.ingest(paths[0]), rag.ingest(paths[1], document_id=second_id))
+
+        rows = await _rows(rag, "MATCH (o:Organization) RETURN o.name ORDER BY o.name")
+        assert rows in ([["Acme Corp"], ["Globex"]], [["Globex"], ["Initech"]]), rows
+        record = await rag._graph_store.get_document_record("orgs.csv")
+        assert record.path == paths[0 if ["Acme Corp"] in rows else 1]
+
+    async def test_first_ingests_of_different_tables_run_side_by_side(
+        self, real_falkordb_rag_factory, scripted_llm, tmp_path, monkeypatch
+    ):
+        from graphrag_sdk.ingestion.structured_pipeline import StructuredIngestionPipeline
+
+        names = ("orgs.csv", "firms.csv")
+        tables = [
+            TableMapping(source=name, label="Organization", key="org_id", name="name")
+            for name in names
+        ]
+        rag = real_falkordb_rag_factory(
+            llm=scripted_llm(), resolver=None, ontology=_ontology(*tables)
+        )
+        for name in names:
+            (tmp_path / name).write_text(f"org_id,name\n1,{name}\n", encoding="utf-8")
+        running, both = 0, asyncio.Event()
+        original_run = StructuredIngestionPipeline.run
+
+        async def run_beside_the_other(self_pipeline, *args, **kwargs):
+            nonlocal running
+            running += 1
+            if running == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), timeout=60)
+            return await original_run(self_pipeline, *args, **kwargs)
+
+        monkeypatch.setattr(StructuredIngestionPipeline, "run", run_beside_the_other)
+
+        await asyncio.gather(*(rag.ingest(str(tmp_path / name)) for name in names))
+
+        assert both.is_set()
+
     async def test_table_ingest_that_waited_for_an_update_resyncs(
         self, real_falkordb_rag_factory, scripted_llm, orgs_csv, monkeypatch
     ):

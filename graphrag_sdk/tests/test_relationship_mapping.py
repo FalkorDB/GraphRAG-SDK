@@ -431,6 +431,74 @@ async def test_two_runs_of_one_file_at_once_keep_every_edge_on_real_falkordb(
 
 
 @pytest.mark.integration
+async def test_two_exports_of_one_table_at_once_do_not_mix_on_real_falkordb(
+    real_falkordb_rag_factory, llm, tmp_path, monkeypatch
+):
+    """The run with the older snapshot writes last, after the newer one's cleanup.
+
+    That cleanup ran before those edges existed, so the edges of both files
+    stayed and both runs reported success.
+    """
+    import asyncio
+    import contextlib
+
+    rag = real_falkordb_rag_factory(
+        llm=llm,
+        resolver=None,
+        ontology=Ontology(
+            entities=[Entity(label="Unit"), Entity(label="Batch")],
+            tables=_unit_and_batch_tables(),
+            relationship_tables=[consumed_mapping()],
+        ),
+    )
+    await _ingest_units_batches_and_edges(rag, tmp_path)
+    exports = {
+        "jan": "U-1,B-1,CONSUMED_BATCH,2026-01-20",
+        "feb": "U-2,B-2,CONSUMED_BATCH,2026-02-20",
+    }
+    paths = []
+    for month, row in exports.items():
+        (tmp_path / month).mkdir()
+        paths.append(str(write_csv(tmp_path / month, [row])))
+    store, cleaned = rag._graph_store, asyncio.Event()
+    running = most_at_once = 0  # runs between their snapshot and the end of their cleanup
+    take_snapshot, clean_up = store.next_relationship_snapshot, store.finalize_relationship_snapshot
+
+    async def overtaken(*args):
+        nonlocal running, most_at_once
+        first = most_at_once == 0
+        running += 1
+        most_at_once = max(most_at_once, running)
+        token = await take_snapshot(*args)
+        if first:
+            # Give the other run the chance to write and clean up meanwhile.
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(cleaned.wait(), timeout=1)
+        return token
+
+    async def cleaning(*args):
+        nonlocal running
+        deleted = await clean_up(*args)
+        running -= 1
+        cleaned.set()
+        return deleted
+
+    monkeypatch.setattr(store, "next_relationship_snapshot", overtaken)
+    monkeypatch.setattr(store, "finalize_relationship_snapshot", cleaning)
+
+    results = await asyncio.gather(*(rag.ingest(path) for path in paths))
+
+    assert [r.incomplete_writes for r in results] == [[], []]
+    # The edges alone could come out right if a slow cleanup missed the wait above.
+    assert most_at_once == 1, "the two runs overlapped"
+    edges = await store.query_raw(
+        "MATCH (u:Unit)-[r:RELATES {rel_type:'CONSUMED_BATCH'}]->(:Batch) "
+        "RETURN u.unit__unit_id, r.consumed_batch__consumed_on"
+    )
+    assert edges.result_set in ([["U-1", "2026-01-20"]], [["U-2", "2026-02-20"]])
+
+
+@pytest.mark.integration
 async def test_rerun_outranks_a_stored_snapshot_ahead_of_the_clock_on_real_falkordb(
     real_falkordb_rag_factory, llm, tmp_path
 ):
