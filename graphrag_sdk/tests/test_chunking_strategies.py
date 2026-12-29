@@ -10,6 +10,8 @@ Strategies under test:
 
 from __future__ import annotations
 
+import re
+
 import pytest
 import tiktoken
 
@@ -132,6 +134,28 @@ class TestSentenceTokenCapChunking:
         result = await chunker.chunk("".join(sentences), ctx)
         assert [c.text for c in result.chunks] == sentences
         assert [c.metadata["sentence_count"] for c in result.chunks] == [1, 1]
+
+    async def test_the_cap_holds_when_unspaced_sentences_merge_into_more_tokens(self, ctx):
+        """Two CJK sentences can encode to more tokens together than apart."""
+        text = "甲！“A。”" * 100
+        enc = tiktoken.get_encoding("cl100k_base")
+        assert len(enc.encode("甲！“A。”")) > len(enc.encode("甲！")) + len(enc.encode("“A。”"))
+
+        result = await SentenceTokenCapChunking(overlap_sentences=0).chunk(text, ctx)
+        assert "".join(c.text for c in result.chunks) == text
+        for chunk in result.chunks:
+            assert len(enc.encode(chunk.text)) == chunk.metadata["token_count"] <= 384
+
+    async def test_max_overlap_fraction_counts_unspaced_sentences_joined(self, ctx):
+        chunker = SentenceTokenCapChunking(
+            max_tokens=60, overlap_sentences=100, max_overlap_fraction=0.5
+        )
+        result = await chunker.chunk("甲！“A。”" * 100, ctx)
+        enc = tiktoken.get_encoding("cl100k_base")
+        for chunk in result.chunks[:-1]:
+            pieces = re.findall("甲！|“A。”", chunk.text)
+            repeated = "".join(pieces[len(pieces) - chunk.metadata["overlap_sentences"] :])
+            assert len(enc.encode(repeated)) <= chunk.metadata["token_count"] * 0.5
 
     async def test_produces_chunks(self, ctx):
         chunker = SentenceTokenCapChunking(max_tokens=100, overlap_sentences=1)

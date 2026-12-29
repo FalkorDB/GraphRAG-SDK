@@ -1,1 +1,0 @@
-The default sentence chunker and mention evidence now recognize CJK sentence endings without spaces, keeping repeated marks and closing quotes or brackets with their sentence, and whitespace-delimited Indic and Arabic punctuation.

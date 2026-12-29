@@ -168,6 +168,14 @@ class SentenceTokenCapChunking(ChunkingStrategy):
             # Report the count of the text as stored, whatever route the
             # running total took to get here.
             buf_tokens = len(enc.encode(chunk_text, disallowed_special=()))
+            # Sentences joined without a space can encode to more tokens
+            # together than apart, which the running total does not see: give
+            # sentences back until the stored text is within the cap.
+            while buf_tokens > self.max_tokens and len(buf) > 1:
+                buf.pop()
+                j -= 1
+                chunk_text = "".join(buf)
+                buf_tokens = len(enc.encode(chunk_text, disallowed_special=()))
             chunks.append(
                 TextChunk(
                     text=chunk_text,
@@ -192,10 +200,10 @@ class SentenceTokenCapChunking(ChunkingStrategy):
             overlap = self.overlap_sentences
             if self.max_overlap_fraction is not None:
                 budget = buf_tokens * self.max_overlap_fraction
-                kept = repeated = 0
+                kept = 0
                 while kept < overlap and j - kept - 1 > start:
-                    repeated += join_token_counts[j - kept - 1]
-                    if repeated > budget:
+                    repeated = "".join(sentences[j - kept - 1 : j])
+                    if len(enc.encode(repeated, disallowed_special=())) > budget:
                         break
                     kept += 1
                 overlap = kept
