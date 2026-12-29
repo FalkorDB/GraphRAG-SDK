@@ -161,11 +161,11 @@ jobs:
         with:
           fetch-depth: 2   # the merge commit and the base branch's tip, to diff
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@73802441b60f94bba402fc6da5930df55cd0af6a # v1.14.1
+        uses: FalkorDB/auryn-test-impact@cada108f69cfa807b8cd21542083f0d8202b2ad9 # v1.15.0
         # A failure here runs the whole suite (`run-all` below), never fewer tests.
         continue-on-error: true
         with:
-          auryn-version: 1.13.0
+          auryn-version: 1.15.2
           comment: "false"   # on by default since v1.6.0; this job can't write to pull requests
           telemetry: dashboard     # opt-in (beta): the selection's numbers, never source or names
           telemetry-public: "true" # listed on https://tia-telemetry.falkordb.com
@@ -245,9 +245,12 @@ jobs:
       # Runs the suite (found from graphrag_sdk/pyproject.toml) with this
       # Python, recording what each test executes. A push re-records only the
       # tests it affects; the nightly run re-records every test.
-      - uses: FalkorDB/auryn-test-impact@73802441b60f94bba402fc6da5930df55cd0af6a # v1.14.1
+      - uses: FalkorDB/auryn-test-impact@cada108f69cfa807b8cd21542083f0d8202b2ad9 # v1.15.0
         with:
-          auryn-version: 1.13.0
+          auryn-version: 1.15.2
+          # a push changing only CI, lockfiles or manifests (no code needing every
+          # test) re-records the tests the rest of it selects, not the whole suite
+          full-recording: code
 
   integration:
     # Named by engine only: a name with the version in it changes with every
