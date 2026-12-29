@@ -165,7 +165,7 @@ jobs:
         # A failure here runs the whole suite (`run-all` below), never fewer tests.
         continue-on-error: true
         with:
-          auryn-version: 1.15.3
+          auryn-version: 1.15.4
           comment: "false"   # on by default since v1.6.0; this job can't write to pull requests
           telemetry: dashboard     # opt-in (beta): the selection's numbers, never source or names
           telemetry-public: "true" # listed on https://tia-telemetry.falkordb.com
@@ -247,7 +247,7 @@ jobs:
       # tests it affects; the nightly run re-records every test.
       - uses: FalkorDB/auryn-test-impact@d810145b921ef270966258df8d090c57c08a2917 # v1.16.3
         with:
-          auryn-version: 1.15.3
+          auryn-version: 1.15.4
           # a push changing only CI, lockfiles or manifests (no code needing every
           # test) re-records the tests the rest of it selects, not the whole suite
           full-recording: code
