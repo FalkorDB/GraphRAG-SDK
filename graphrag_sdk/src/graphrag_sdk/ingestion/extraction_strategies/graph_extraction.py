@@ -28,6 +28,7 @@ from graphrag_sdk.core.models import (
     Ontology,
     Relation,
     TextChunks,
+    is_prose_attribute_name,
     reject_reserved_labels,
 )
 from graphrag_sdk.core.providers import LLMInterface
@@ -986,6 +987,19 @@ class GraphExtraction(ExtractionStrategy):
         merged_relations = self._aggregate_relations(all_relations)
 
         # ── Generate mentions ──
+        # The aggregated entity holds the latest value, not what each chunk said.
+        chunk_attributes: dict[tuple[str, str], list[tuple[str, Any]]] = {}
+        for ent in all_entities:
+            attributes = [
+                (name, value)
+                for name, value in ent.attributes.items()
+                if value is not None and is_prose_attribute_name(name)
+            ]
+            if attributes:
+                ent_id = compute_entity_id(ent.name, ent.type)
+                for chunk_id in ent.source_chunk_ids:
+                    chunk_attributes.setdefault((ent_id, chunk_id), []).extend(attributes)
+
         all_mentions: list[EntityMention] = []
         for ent in merged_entities:
             ent_id = compute_entity_id(ent.name, ent.type)
@@ -1000,6 +1014,11 @@ class GraphExtraction(ExtractionStrategy):
                             (o["start"], o["end"]) for o in ent_spans.get(chunk_id, [])
                         ),
                         descriptions=list(chunk_descriptions.get(chunk_id, [])),
+                        attributes=chunk_attributes.get((ent_id, chunk_id), []),
+                        attributes_recorded=(
+                            chunk_id not in failed_chunk_uids
+                            and chunk_id not in relation_failed_chunk_uids
+                        ),
                     )
                 )
 

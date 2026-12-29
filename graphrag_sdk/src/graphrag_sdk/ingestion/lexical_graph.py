@@ -15,22 +15,27 @@ from typing import Any
 from graphrag_sdk.core.context import Context
 from graphrag_sdk.core.descriptions import set_description
 from graphrag_sdk.core.models import (
+    MENTION_ATTRIBUTES_KEY,
+    MENTION_ATTRIBUTES_RECORDED_KEY,
     DocumentInfo,
     EntityMention,
     GraphData,
     GraphNode,
     GraphRelationship,
     TextChunks,
+    merge_mention_attributes,
 )
 
 
 def merge_mentions(mentions: list[EntityMention]) -> list[EntityMention]:
     """One mention per (entity, chunk). Two that land on one — two names with
     one entity id, or a remap onto a survivor — become one holding both
-    mentions' spans and descriptions, each once, in order: its MENTIONED_IN
-    edge is the only record of them."""
+    mentions' spans, descriptions and attribute values, each once, in order:
+    its MENTIONED_IN edge is the only record of them."""
     spans: dict[tuple[str, str], list[tuple[int, int]]] = {}
     said: dict[tuple[str, str], list[str]] = {}
+    attributes: dict[tuple[str, str], list[tuple[str, Any]]] = {}
+    recorded: dict[tuple[str, str], bool] = {}
     for m in mentions:
         key = (m.entity_id, m.chunk_id)
         pairs = spans.setdefault(key, [])
@@ -41,12 +46,16 @@ def merge_mentions(mentions: list[EntityMention]) -> list[EntityMention]:
         for d in m.descriptions:
             if d not in held:
                 held.append(d)
+        attributes.setdefault(key, []).extend(m.attributes)
+        recorded[key] = recorded.get(key, True) and m.attributes_recorded
     return [
         EntityMention(
             entity_id=entity_id,
             chunk_id=chunk_id,
             spans=[x for pair in pairs for x in pair],
             descriptions=said[(entity_id, chunk_id)],
+            attributes=merge_mention_attributes(attributes[(entity_id, chunk_id)]),
+            attributes_recorded=recorded[(entity_id, chunk_id)],
         )
         for (entity_id, chunk_id), pairs in spans.items()
     ]
@@ -274,6 +283,10 @@ class LexicalGraphWriter:
                 # it made " ¦ ", as a node reads a custom extractor's text
                 # that has no count), so the edge's pieces match the node's.
                 set_description(props, m.descriptions)
+            if m.attributes:
+                props[MENTION_ATTRIBUTES_KEY] = m.attributes
+            if m.attributes_recorded:
+                props[MENTION_ATTRIBUTES_RECORDED_KEY] = True
             mention_rels.append(
                 GraphRelationship(
                     start_node_id=m.entity_id,

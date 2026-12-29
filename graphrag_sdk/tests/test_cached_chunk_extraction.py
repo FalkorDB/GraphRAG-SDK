@@ -824,8 +824,10 @@ class TestGraphStoreCacheAccessors:
                         [3, 8],
                         ["Engineer", "Founder | Acme"],
                         False,
+                        [["badge_number", 1000000000001]],
+                        False,
                     ],
-                    ["c1", None, ["Person"], "NoId", "Person", None, [], [], None, True],  # skipped
+                    ["c1", None, ["Person"], "NoId", None, None, [], [], None, True, None, False],
                 ]
             )
         )
@@ -841,6 +843,10 @@ class TestGraphStoreCacheAccessors:
         assert row.descriptions == ["Engineer", "Founder \u00a6 Acme"]
         # An earlier version wrote this edge: it never recorded what the chunk said.
         assert row.recorded is False
+        # A later attribute backfill can add evidence without claiming the older
+        # edge recorded everything.
+        assert row.attributes == [("badge_number", 1000000000001)]
+        assert row.attributes_recorded is False
         assert "said_version" in mock_connection.query.call_args[0][0]
         cypher = mock_connection.query.call_args[0][0]
         assert "m.description" in cypher and "e.description" not in cypher
@@ -856,7 +862,8 @@ class TestGraphStoreCacheAccessors:
         mock_connection.query = AsyncMock(
             return_value=MagicMock(
                 result_set=[
-                    ["c1", "e1", ["__Entity__"], "X", "Widget", None, None, None, None, True]
+                    ["c1", "e1", ["__Entity__"], "X", "Widget", None, None, None, None, True,
+                     None, False]
                 ]
             )
         )
@@ -913,7 +920,10 @@ class TestGraphStoreCacheAccessors:
 
         mock_connection.query = AsyncMock(
             return_value=MagicMock(
-                result_set=[["c1", "e1", "Person", "Alice", "Person", None, "abc", "xy", "z", True]]
+                result_set=[
+                    ["c1", "e1", "Person", "Alice", "Person", None, "abc", "xy", "z", True,
+                     "not an array", False]
+                ]
             )
         )
         rows = await graph_store.get_entities_mentioned_in_chunks(["c1"])
@@ -921,6 +931,7 @@ class TestGraphStoreCacheAccessors:
         assert rows[0].label is None  # scalar labels → no concrete label
         assert rows[0].source_chunk_ids == []  # "abc" must not become ['a','b','c']
         assert rows[0].spans == []
+        assert rows[0].attributes == []
 
     async def test_relationship_scalar_provenance_skipped(self, graph_store, mock_connection):
         from unittest.mock import MagicMock

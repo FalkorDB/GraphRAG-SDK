@@ -799,9 +799,9 @@ class IngestionPipeline(LexicalGraphWriter):
         graph. The ``visited`` guard makes a malformed cyclic remap
         terminate at the cycle's entry point rather than loop forever.
 
-        A mention keeps its ``spans`` and ``descriptions``: its MENTIONED_IN
-        edge is the only record of them. Two mentions that land on one
-        (entity, chunk) become one holding both (``merge_mentions``).
+        A mention keeps its spans, descriptions and attributes: its
+        MENTIONED_IN edge is the only record of them. Two mentions that land
+        on one (entity, chunk) become one holding both (``merge_mentions``).
         """
         remapped: list[EntityMention] = []
         for m in graph_data.mentions:

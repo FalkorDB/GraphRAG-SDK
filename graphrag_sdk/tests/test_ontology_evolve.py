@@ -96,7 +96,7 @@ def graphrag_evolving(embedder, llm, evolving_ontology, mock_graph_store):
     rag._graph_store.rename_label = AsyncMock(return_value=3)
     rag._graph_store.rename_node_property = AsyncMock(return_value=2)
     rag._graph_store.rename_relation_type = AsyncMock(return_value=4)
-    rag._graph_store.drop_node_property = AsyncMock(return_value=2)
+    rag._graph_store.drop_entity_attribute = AsyncMock(return_value=2)
     rag._graph_store.delete_nodes_by_label = AsyncMock(return_value=5)
     rag._graph_store.delete_relations_by_type = AsyncMock(return_value=7)
     rag._graph_store.delete_relations_by_pattern = AsyncMock(return_value=3)
@@ -458,7 +458,9 @@ class TestDropAttribute:
     @pytest.mark.asyncio
     async def test_entity_owner_drops_data_and_ontology(self, graphrag_evolving):
         await graphrag_evolving.drop_attribute("Person", "age")
-        graphrag_evolving._graph_store.drop_node_property.assert_awaited_once_with("Person", "age")
+        graphrag_evolving._graph_store.drop_entity_attribute.assert_awaited_once_with(
+            "Person", "age"
+        )
         graphrag_evolving._ontology_store.drop_entity_property.assert_awaited_once_with(
             "Person", "age"
         )
@@ -470,7 +472,7 @@ class TestDropAttribute:
         alignment invariant to prevent silent drift."""
         with pytest.raises(NotImplementedError, match="relation owners"):
             await graphrag_evolving.drop_attribute("WORKS_AT", "since")
-        graphrag_evolving._graph_store.drop_node_property.assert_not_awaited()
+        graphrag_evolving._graph_store.drop_entity_attribute.assert_not_awaited()
         graphrag_evolving._ontology_store.drop_relation_property.assert_not_awaited()
 
 

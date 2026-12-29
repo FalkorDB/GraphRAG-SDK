@@ -39,6 +39,8 @@ from graphrag_sdk.core.exceptions import (
     LoaderError,
 )
 from graphrag_sdk.core.models import (
+    MENTION_ATTRIBUTES_KEY,
+    MENTION_ATTRIBUTES_RECORDED_KEY,
     ApplyChangesResult,
     Attribute,
     BatchEntry,
@@ -57,6 +59,7 @@ from graphrag_sdk.core.models import (
     TextChunks,
     UpdateResult,
     ensure_no_pending_marker,
+    is_prose_attribute_name,
     reject_reserved_labels,
     stable_document_id,
 )
@@ -1324,7 +1327,7 @@ class GraphRAG:
         mappings = self._table_mappings_after(
             owner_label, name, None, f"drop_attribute({owner_label!r}, {name!r})"
         )
-        nodes_touched = await self._graph_store.drop_node_property(owner_label, name)
+        nodes_touched = await self._graph_store.drop_entity_attribute(owner_label, name)
         await self._replace_table_mappings(mappings)
         await self._ontology_store.drop_entity_property(owner_label, name)
         logger.info("drop_attribute %s.%s: %d nodes touched", owner_label, name, nodes_touched)
@@ -1890,7 +1893,15 @@ class GraphRAG:
                     dropped += 1
                     continue
                 await self._graph_store.set_node_property_by_id(
-                    owner_label, ent["id"], attr_name, coerced
+                    owner_label,
+                    ent["id"],
+                    attr_name,
+                    coerced,
+                    prose_chunk_id=(
+                        ctx.chunk_id
+                        if not attribute.structured and is_prose_attribute_name(attr_name)
+                        else None
+                    ),
                 )
                 filled += 1
             return BackfillMergeStats(
@@ -1991,6 +2002,7 @@ class GraphRAG:
             "\n".join(
                 f"- {a.name} ({a.type})" + (f" — {a.description}" if a.description else "")
                 for a in entity.properties
+                if not a.structured
             )
             or "(none)"
         )
@@ -2033,11 +2045,10 @@ class GraphRAG:
                 # must not split it on the node or its edge.
                 said = description_piece(ent.get("description"))
                 props: dict[str, Any] = {"name": ent_name}
+                attributes: list[tuple[str, Any]] = []
                 for attr in entity.properties:
-                    # The SDK's own description bookkeeping is never an
-                    # attribute value (read as evidence, it would reach the
-                    # node with no edge recording it).
-                    if attr.name in (DESCRIPTION_COUNT_KEY, LEGACY_LIST_KEY):
+                    # Table columns and description bookkeeping have their own writers.
+                    if attr.structured or attr.name in (DESCRIPTION_COUNT_KEY, LEGACY_LIST_KEY):
                         continue
                     raw = (ent.get("attributes") or {}).get(attr.name)
                     if raw is None:
@@ -2045,6 +2056,8 @@ class GraphRAG:
                     ok, coerced = _coerce_attribute_value(raw, attr.type)
                     if ok:
                         props[attr.name] = coerced
+                        if is_prose_attribute_name(attr.name):
+                            attributes.append((attr.name, coerced))
                 # After the attributes: one named "description" must not
                 # replace what the edge below records the chunk said. It
                 # stands in only where the model wrote no description, and
@@ -2060,7 +2073,11 @@ class GraphRAG:
                         start_node_id=ent_id,
                         end_node_id=ctx.chunk_id,
                         type="MENTIONED_IN",
-                        properties={"description": said} if said else {},
+                        properties={
+                            MENTION_ATTRIBUTES_RECORDED_KEY: True,
+                            **({"description": said} if said else {}),
+                            **({MENTION_ATTRIBUTES_KEY: attributes} if attributes else {}),
+                        },
                     )
                 )
                 filled += 1
@@ -4492,7 +4509,9 @@ class GraphRAG:
           5. ``rebuild_entity_descriptions`` — take what the removed chunks
              said off the surviving entities' descriptions (recorded with
              the cleanup state, before the chunks went).
-          6. ``clear_cleanup_state`` — remove the recovery-state
+          6. ``rebuild_entity_attributes`` — reconcile prose attribute values
+             with the surviving mentions.
+          7. ``clear_cleanup_state`` — remove the recovery-state
              properties so future Phase-0 calls don't reprocess.
 
         Returns ``(stale_relates_deleted, orphan_entities_deleted)``.
@@ -4536,12 +4555,15 @@ class GraphRAG:
         described = await self._graph_store.rebuild_entity_descriptions(
             list(dict.fromkeys([*candidate_ids, *said])), said
         )
+        rebuilt = await self._rebuild_prose_attributes(document_id)
         await self._graph_store.clear_cleanup_state(document_id)
         if described:
             ctx.log(
                 f"post-cutover cleanup: {document_id} — took the removed chunks' "
                 f"text off {described} entity descriptions"
             )
+        if rebuilt:
+            ctx.log(f"post-cutover cleanup: {document_id} — reconciled {rebuilt} prose attributes")
         if stale_deleted or trimmed or orphans_deleted or retracted:
             ctx.log(
                 f"post-cutover cleanup: {document_id} — "
@@ -4551,6 +4573,24 @@ class GraphRAG:
                 f"retracted table columns from {retracted} entities"
             )
         return (stale_deleted, orphans_deleted)
+
+    async def _rebuild_prose_attributes(self, document_id: str) -> int:
+        names = await self._graph_store.get_cleanup_attribute_names(document_id)
+        if not names:
+            return 0
+        # Another client may have declared table columns since we loaded our
+        # ontology. Read persisted ownership before changing any values.
+        ontology = await self._ontology_store.load(strict=True)
+        protected: dict[str, set[str]] = {}
+        for entity in ontology.entities:
+            for attr in entity.properties:
+                if attr.structured:
+                    protected.setdefault(attr.name, set()).add(entity.label)
+        # An explicit stored_as name may already have been declared as prose.
+        for table in ontology.tables:
+            for label, name in self._signed_properties_of(table):
+                protected.setdefault(name, set()).add(label)
+        return await self._graph_store.rebuild_entity_attributes(document_id, names, protected)
 
     async def _resume_pending_delete(self, document_id: str, ctx: Context) -> None:
         """Finish a delete_document() that crashed after its commit

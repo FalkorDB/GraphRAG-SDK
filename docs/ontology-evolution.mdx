@@ -76,6 +76,11 @@ rag.drop_attribute(owner_label, name)
 
 Entity owners only. `add_attribute`, `drop_attribute` and `rename_attribute` on a relation owner raise `NotImplementedError`. `add_attribute` on an attribute the owner already declares raises `ValueError`; to change its type, see [Type Changes](#type-changes).
 
+`add_attribute()` and `backfill_entity()` record prose attribute values with
+their source chunks. `rename_attribute()` moves that evidence to the new name,
+and `drop_attribute()` removes it so a later declaration cannot restore an
+old value during [incremental cleanup](/incremental-updates#entity-attributes-from-prose).
+
 ### Group 4 — Opportunistic discovery (opt-in, not invariant-enforcing)
 
 Return: `BackfillResult`. Use after `add_entity` / `add_relation_pattern` if you want to populate instances from the existing corpus.

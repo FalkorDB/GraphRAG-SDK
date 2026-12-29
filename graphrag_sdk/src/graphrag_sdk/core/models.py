@@ -14,7 +14,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, model_validator
 
-from graphrag_sdk.core.tables import RelationshipMapping, TableMapping
+from graphrag_sdk.core.tables import RESERVED_PROPERTY_NAMES, RelationshipMapping, TableMapping
+from graphrag_sdk.utils.cypher import merge_key_value
 
 logger = logging.getLogger(__name__)
 
@@ -258,6 +259,8 @@ class ChunkEntityRow(DataModel):
     whether that edge records everything its chunk put on the entity's
     description: written by this version (it has ``said_version``), or a
     table row's, which puts nothing there; false for an earlier version's.
+    ``attributes`` and ``attributes_recorded`` track prose values separately:
+    an edge that records descriptions may still predate attribute evidence.
     """
 
     chunk_id: str
@@ -270,6 +273,14 @@ class ChunkEntityRow(DataModel):
     source_chunk_ids: list[str] = Field(default_factory=list)
     spans: list[int] = Field(default_factory=list)
     recorded: bool = True
+    attributes: list[tuple[str, Any]] = Field(default_factory=list)
+    attributes_recorded: bool = False
+
+
+# On MENTIONED_IN: native [property, value] pairs, and whether the edge
+# accounts for all prose attributes (even when it supplied none).
+MENTION_ATTRIBUTES_KEY = "prose_attributes"
+MENTION_ATTRIBUTES_RECORDED_KEY = "prose_attributes_recorded"
 
 
 #: On a RELATES write, never stored: the ``ChunkRelationshipRow.said``
@@ -362,6 +373,22 @@ _RESERVED_ATTRIBUTE_NAMES: frozenset[str] = frozenset(
 # user sees it, but the extraction LLM is never asked "what is this
 # person's name?" — that value is the entity's identifier from step 1.
 _SDK_MANAGED_ATTRIBUTE_NAMES: frozenset[str] = frozenset({"name"})
+
+
+def is_prose_attribute_name(name: str) -> bool:
+    """Whether an attribute name addresses a data property, not SDK metadata."""
+    return (
+        bool(name)
+        and name == name.strip()
+        and "`" not in name
+        and name not in _RESERVED_ATTRIBUTE_NAMES
+        and name not in RESERVED_PROPERTY_NAMES
+    )
+
+
+def merge_mention_attributes(*groups: Iterable[tuple[str, Any]]) -> list[tuple[str, Any]]:
+    """Keep distinct typed values in mention order, including list values."""
+    return list({merge_key_value(pair): pair for group in groups for pair in group}.values())
 
 
 class Attribute(DataModel):
@@ -947,12 +974,18 @@ class EntityMention(DataModel):
     ``description`` string joined with " | "; each item is one piece, a "|"
     inside it written as " ¦ "), so they go when the chunk goes, and
     what a deleted document said can be taken off the entity's description.
+    ``attributes`` holds the typed values from this chunk only, including
+    differing values when multiple mentions land on the same entity.
+    ``attributes_recorded`` distinguishes recorded absence from unknown
+    evidence (such as a legacy edge copied from the cache).
     """
 
     chunk_id: str
     entity_id: str
     spans: list[int] = Field(default_factory=list)
     descriptions: list[str] = Field(default_factory=list)
+    attributes: list[tuple[str, Any]] = Field(default_factory=list)
+    attributes_recorded: bool = False
 
 
 class ExtractionOutput(DataModel):

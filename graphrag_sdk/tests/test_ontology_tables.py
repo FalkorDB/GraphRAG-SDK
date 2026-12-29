@@ -635,7 +635,7 @@ class TestRenameAndDropReachTheMapping:
         )
         rag._ontology_initialized = True
         rag._graph_store.rename_node_property = AsyncMock(return_value=1)
-        rag._graph_store.drop_node_property = AsyncMock(return_value=1)
+        rag._graph_store.drop_entity_attribute = AsyncMock(return_value=1)
         rag._ontology_store.rename_property_label = AsyncMock()
         rag._ontology_store.drop_entity_property = AsyncMock()
         rag._ontology_store.replace_table_mapping = AsyncMock()
@@ -663,7 +663,7 @@ class TestRenameAndDropReachTheMapping:
             await getattr(rag, call)("Person", "hr__employee_id", *extra)
 
         rag._graph_store.rename_node_property.assert_not_awaited()
-        rag._graph_store.drop_node_property.assert_not_awaited()
+        rag._graph_store.drop_entity_attribute.assert_not_awaited()
 
     @pytest.mark.parametrize("new_name", ["entity_key", "age in years"])
     async def test_a_name_a_table_cannot_write_is_refused(self, rag, new_name):
