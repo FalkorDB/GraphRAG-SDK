@@ -212,7 +212,7 @@ class FalkorDBConnection:
             # on the server. Wait for the server's answer plus a margin. For a
             # read, a reply later than that means the server missed its own
             # deadline. FalkorDB applies no deadline to a write, so a write
-            # slower than this is still cut here and re-sent by the retry loop.
+            # slower than this may still commit after the client stops waiting.
             "socket_timeout": (
                 self.config.query_timeout_ms / 1000 + 5.0 if self.config.query_timeout_ms else None
             ),
@@ -287,9 +287,7 @@ class FalkorDBConnection:
             params: Optional query parameters.
             timeout: Optional per-query timeout (ms) forwarded to FalkorDB.
                 The client stops waiting at ``query_timeout_ms`` + 5 s whatever
-                this says; a reply later than that is a socket timeout, which
-                is retried (re-sending the query while the earlier attempt may
-                still run) and ends in ``DatabaseUnavailableError``.
+                this says. Only read-only queries retry a socket timeout.
             read_only: Run the query with ``GRAPH.RO_QUERY``, which FalkorDB
                 rejects if the query would write. Use it for any query whose
                 text came from a model or a user.
@@ -306,7 +304,9 @@ class FalkorDBConnection:
             ``QueryResult`` from the async FalkorDB driver.
 
         Raises:
-            DatabaseUnavailableError: The circuit breaker is open, or a
+            DatabaseUnavailableError: A write may have been applied before a
+                connection loss or socket timeout. Check its outcome before
+                retrying. Also raised if the circuit breaker is open or a
                 transient failure (connection loss, full query queue, ``BUSY``,
                 failover, ...) outlasted ``retry_count`` attempts.
             DatabaseError: The server rejected the query, or answered that it
@@ -334,6 +334,7 @@ class FalkorDBConnection:
             "query",
             expected_errors=expected_errors,
             read_only=read_only,
+            may_write=not read_only,
         )
 
     async def _with_retries(
@@ -343,12 +344,15 @@ class FalkorDBConnection:
         *,
         expected_errors: tuple[str, ...] = (),
         read_only: bool = False,
+        may_write: bool = False,
     ) -> Any:
         """Await ``call()``, retrying transient failures with exponential
         backoff and jitter, and feeding the circuit breaker. A non-transient
         failure raises ``DatabaseError`` at once; retries spent raise
         ``DatabaseUnavailableError``. ``action`` names the call in logs and
         errors; ``expected_errors`` is as for :meth:`query`."""
+        from redis import exceptions as rx
+
         last_exc: Exception | None = None
         for attempt in range(self.config.retry_count):
             try:
@@ -359,6 +363,20 @@ class FalkorDBConnection:
                 return result
             except Exception as exc:
                 last_exc = exc
+                if (
+                    may_write
+                    and isinstance(
+                        exc, (rx.ConnectionError, rx.TimeoutError, ConnectionError, TimeoutError)
+                    )
+                    and not isinstance(exc, rx.BusyLoadingError)
+                ):
+                    await self._breaker.record_failure()
+                    # A lost reply may also hide a topology change.
+                    self.topology_version = getattr(self, "topology_version", 0) + 1
+                    raise DatabaseUnavailableError(
+                        "FalkorDB write may have been applied. Check its outcome before "
+                        f"retrying: {exc}"
+                    ) from exc
                 # A read-only query's text came from a model or a user. When the
                 # server answers it with an error (unknown variable, bad type,
                 # a write under RO_QUERY, its own timeout), the query is wrong,
