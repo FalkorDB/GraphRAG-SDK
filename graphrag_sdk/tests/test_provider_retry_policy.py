@@ -216,3 +216,51 @@ async def test_openrouter_waits_as_long_as_the_provider_asked(
         await llm.ainvoke("hi", max_retries=2)
     assert client.completions.calls == 2
     assert sleeps == [2.0]
+
+
+class _ReturningCompletions:
+    def __init__(self, response: Any) -> None:
+        self.response = response
+        self.calls = 0
+
+    async def create(self, **kwargs: Any) -> Any:
+        self.calls += 1
+        return self.response
+
+
+class _ReturningClient:
+    def __init__(self, response: Any) -> None:
+        self.completions = _ReturningCompletions(response)
+        self.chat = types.SimpleNamespace(completions=self.completions)
+
+
+def _error_body(code: int, message: str) -> types.SimpleNamespace:
+    return types.SimpleNamespace(error={"code": code, "message": message})
+
+
+async def test_openrouter_does_not_resend_a_permanent_error_in_a_200_body(
+    monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    """An exhausted quota comes back as 200 with an error body, not a 4xx."""
+    client = _ReturningClient(_error_body(402, "Insufficient credits"))
+    llm = OpenRouterLLM(model="anthropic/claude-sonnet-5", api_key="test")
+    monkeypatch.setattr(OpenRouterLLM, "_get_async_client", lambda self: client)
+
+    with pytest.raises(RuntimeError, match="Insufficient credits"):
+        await llm.ainvoke("hi", max_retries=3)
+
+    assert client.completions.calls == 1
+    assert sleeps == []
+
+
+async def test_openrouter_resends_a_temporary_error_in_a_200_body(
+    monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    client = _ReturningClient(_error_body(502, "upstream disconnected"))
+    llm = OpenRouterLLM(model="anthropic/claude-sonnet-5", api_key="test")
+    monkeypatch.setattr(OpenRouterLLM, "_get_async_client", lambda self: client)
+
+    with pytest.raises(RuntimeError, match="upstream disconnected"):
+        await llm.ainvoke_messages([], max_retries=2)
+
+    assert client.completions.calls == 2
