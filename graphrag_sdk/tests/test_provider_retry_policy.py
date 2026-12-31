@@ -313,3 +313,30 @@ async def test_a_body_error_code_that_is_not_a_status_is_sent_again(
         await llm.ainvoke("hi", max_retries=2)
 
     assert client.completions.calls == 2
+
+
+async def test_a_wait_that_outlasts_the_budget_is_not_served_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The budget covers the whole call, not each wait on its own."""
+    clock = {"now": 0.0}
+    waited: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        waited.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(
+        "graphrag_sdk.core.providers.base.time",
+        types.SimpleNamespace(monotonic=lambda: clock["now"]),
+    )
+
+    llm = CountingLLM(ProviderError("rate limited", 429, {"retry-after": "9"}))
+    with pytest.raises(ProviderError):
+        await llm.ainvoke("hi", max_retries=3, timeout=10.0)
+
+    # The first nine-second wait fits; after it only a second of budget is
+    # left, so the second is not served and the call ends.
+    assert llm.calls == 2
+    assert waited == [9.0]

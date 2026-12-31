@@ -160,8 +160,12 @@ class LiteLLM(LLMInterface):
                 "LiteLLM is required for the LiteLLM provider. "
                 "Install with: pip install graphrag-sdk[litellm]"
             )
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 response = await self._acomplete(
                     litellm,
@@ -174,7 +178,7 @@ class LiteLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
-                delay = retry_delay(exc, float(2**attempt), timeout)
+                delay = retry_delay(exc, float(2**attempt), remaining)
                 if delay is None:
                     logger.log(
                         final_failure_log_level(exc),
@@ -246,8 +250,12 @@ class LiteLLM(LLMInterface):
                 "LiteLLM is required for the LiteLLM provider. "
                 "Install with: pip install graphrag-sdk[litellm]"
             )
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 response = await self._acomplete(
                     litellm,
@@ -260,7 +268,7 @@ class LiteLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
-                delay = retry_delay(exc, float(2**attempt), timeout)
+                delay = retry_delay(exc, float(2**attempt), remaining)
                 if delay is None:
                     logger.log(
                         final_failure_log_level(exc),

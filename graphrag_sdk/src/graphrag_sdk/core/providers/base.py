@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -151,8 +152,12 @@ class LLMInterface(ABC):
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
         validate_timeout(timeout)
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 return await wait_for_provider_call(
                     asyncio.to_thread(self.invoke, prompt, **kwargs),
@@ -163,7 +168,7 @@ class LLMInterface(ABC):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
-                delay = retry_delay(exc, (2**attempt) * (0.5 + random.random()), timeout)
+                delay = retry_delay(exc, (2**attempt) * (0.5 + random.random()), remaining)
                 if delay is None:
                     logger.log(
                         final_failure_log_level(exc),
