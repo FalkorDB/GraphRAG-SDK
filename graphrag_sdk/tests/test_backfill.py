@@ -314,7 +314,7 @@ class TestAddAttributeAtomic:
         result = await rag.add_attribute("Person", attr)
         # Data write happened.
         rag._graph_store.set_node_property_by_id.assert_awaited_once_with(
-            "Person", "alice", "role", "engineer"
+            "Person", "alice", "role", "engineer", prose_chunk_id="c1"
         )
         rag._graph_store.mark_chunk_extracted.assert_awaited_once_with(
             "c1", "add_attribute:Person:role:STRING"
@@ -415,7 +415,7 @@ class TestAddAttributeAtomic:
         result = await rag.add_attribute("Person", Attribute(name="role", type="STRING"))
         assert result.values_filled == 1
         rag._graph_store.set_node_property_by_id.assert_awaited_once_with(
-            "Person", "alice-id-7", "role", "engineer"
+            "Person", "alice-id-7", "role", "engineer", prose_chunk_id="c1"
         )
 
     @pytest.mark.asyncio
@@ -482,7 +482,7 @@ class TestBackfillEntity:
         assert rel_call[0].type == "MENTIONED_IN"
         assert rel_call[0].end_node_id == "c1"
         # What the chunk said is on its edge too, so a delete can take it off.
-        assert rel_call[0].properties == {"description": "A founder"}
+        assert rel_call[0].properties["description"] == "A founder"
         assert result.values_filled == 1
         # Same (name, type) id as the extraction path, so the backfilled node
         # merges with an extracted "Bob" instead of living in its own namespace.
@@ -541,7 +541,7 @@ class TestBackfillEntity:
         assert "description_piece_count" not in first.properties
         assert second.properties["description"] == "Founder of Acme"
         (edge,) = rag._graph_store.upsert_relationships.await_args.args[0]
-        assert edge.properties == {"description": "Founder of Acme"}
+        assert edge.properties["description"] == "Founder of Acme"
 
     @pytest.mark.asyncio
     async def test_a_backfilled_description_holding_a_pipe_stays_one_piece(self, rag):
@@ -564,7 +564,7 @@ class TestBackfillEntity:
         _, second = (c.args[0][0] for c in rag._graph_store.upsert_nodes.await_args_list)
         assert second.properties["description"] == "CEO \u00a6 Acme"
         (edge,) = rag._graph_store.upsert_relationships.await_args.args[0]
-        assert edge.properties == {"description": "CEO \u00a6 Acme"}
+        assert edge.properties["description"] == "CEO \u00a6 Acme"
 
     @pytest.mark.asyncio
     async def test_a_short_mention_edge_write_leaves_the_chunk_unmarked(self, rag):

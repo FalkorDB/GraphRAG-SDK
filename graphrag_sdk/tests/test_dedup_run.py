@@ -147,6 +147,35 @@ async def test_a_run_checks_only_what_is_new_and_leaves_no_records(graph):
     assert judge.prompts == [], "nothing pending: no work"
 
 
+async def test_coalesced_mentions_keep_both_entities_attribute_evidence(graph):
+    await graph.upsert_nodes(
+        [
+            GraphNode(id="a", label="Person", properties={"name": "Ada Example"}),
+            GraphNode(id="b", label="Person", properties={"name": "Ada R Example"}),
+            GraphNode(id="shared", label="Chunk"),
+        ]
+    )
+    await graph.upsert_relationships(
+        [
+            GraphRelationship(
+                start_node_id=entity,
+                end_node_id="shared",
+                type="MENTIONED_IN",
+                properties={
+                    "prose_attributes": [("badge_number", value)],
+                    "prose_attributes_recorded": True,
+                },
+            )
+            for entity, value in (("a", 111), ("b", 222))
+        ]
+    )
+    judge = LLMJudge(NameOracleLLM([{"Ada Example", "Ada R Example"}]))
+    assert await dedup(graph).deduplicate(judge=judge) == 1
+    (evidence,) = await graph.get_entities_mentioned_in_chunks(["shared"])
+    assert sorted(evidence.attributes) == [("badge_number", 111), ("badge_number", 222)]
+    assert evidence.attributes_recorded
+
+
 async def test_an_entity_listed_before_a_crash_is_embedded_and_checked_by_the_next_run(graph):
     """A run lists an entity before it embeds it, so a crash between the two
     leaves a record without a vector: the next run takes the stale lock over,

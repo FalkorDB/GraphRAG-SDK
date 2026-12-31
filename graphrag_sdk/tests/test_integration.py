@@ -1678,6 +1678,271 @@ class TestRemovedDocumentTextLeavesSharedRelationship:
 
 @pytest.mark.asyncio
 @pytest.mark.integration
+class TestProseAttributeCleanup:
+    """Issue #579: a surviving entity must not keep an unsupported value."""
+
+    @staticmethod
+    def _reply(badge: int | str | None) -> list[str]:
+        entity = {"name": "Ada Example", "type": "Person", "description": "A staff member"}
+        attributes = {"badge_number": badge} if badge is not None else {}
+        return [
+            json.dumps([entity]),
+            json.dumps({"entities": [{**entity, "attributes": attributes}], "relationships": []}),
+        ]
+
+    def _setup(self, factory, *badges, attribute_type="INTEGER", responses=None, **options):
+        from graphrag_sdk.core.models import Attribute, Entity, Ontology
+        from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import LLMExtractor
+        from graphrag_sdk.ingestion.extraction_strategies.graph_extraction import GraphExtraction
+        from graphrag_sdk.ingestion.resolution_strategies.exact_match import ExactMatchResolution
+
+        llm = MockLLM(
+            responses=responses or [r for badge in badges for r in self._reply(badge)],
+            strict=True,
+        )
+        props = [Attribute(name="badge_number", type=attribute_type)] if attribute_type else []
+        ontology = Ontology(entities=[Entity(label="Person", properties=props)], **options)
+        rag = factory(llm=llm, resolver=ExactMatchResolution(), ontology=ontology)
+        return rag, GraphExtraction(llm=llm, entity_extractor=LLMExtractor(llm), max_concurrency=1)
+
+    @staticmethod
+    async def _badge(rag, name="badge_number"):
+        result = await rag._graph_store.query_raw(
+            "MATCH (p:Person {name: 'Ada Example'}) RETURN properties(p)"
+        )
+        (node,) = result.result_set
+        return node[0].get(name)
+
+    @staticmethod
+    async def _ingest(rag, extractor, document_id, badge=None):
+        text = (
+            f"Ada Example wears badge {badge}."
+            if badge is not None
+            else f"Ada Example helps at desk {document_id}."
+        )
+        return await rag.ingest(text=text, document_id=document_id, extractor=extractor)
+
+    @pytest.mark.parametrize(
+        "operation,surviving,removed,replacement,expected",
+        [
+            ("delete", None, "43149", None, None),
+            ("update", None, "43149", None, None),
+            ("delete", 43149, "43149", None, 43149),
+            ("delete", 2**63 - 2, 2**63 - 1, None, 2**63 - 2),
+            ("update", 43148, "43149", 43150, 43150),
+        ],
+        ids=["delete-only", "update-omits", "same-value", "restore-exact-integer", "update-value"],
+    )
+    async def test_reconciles_the_badge(
+        self, real_falkordb_rag_factory, operation, surviving, removed, replacement, expected
+    ):
+        rag, extractor = self._setup(real_falkordb_rag_factory, surviving, removed, replacement)
+        await self._ingest(rag, extractor, "d1", surviving)
+        await self._ingest(rag, extractor, "d2", removed)
+        await rag.finalize()
+        assert await self._badge(rag) == int(removed)
+
+        retrieval = None
+        if operation == "delete" and surviving is None:
+            from graphrag_sdk.retrieval.strategies.local import LocalRetrieval
+
+            retrieval = LocalRetrieval(rag._graph_store, rag._vector_store, rag.embedder)
+            before = await rag.retrieve("Who is Ada Example?", strategy=retrieval)
+            assert any("badge_number: 43149" in item.content for item in before.items)
+
+        if operation == "delete":
+            await rag.delete_document("d2")
+        else:
+            text = (
+                f"Ada Example now wears badge {replacement}."
+                if replacement is not None
+                else "Ada Example helps at the front desk."
+            )
+            await rag.update(text=text, document_id="d2", extractor=extractor)
+        assert await self._badge(rag) == expected
+
+        if retrieval:
+            after = await rag.retrieve("Who is Ada Example?", strategy=retrieval)
+            assert any("Ada Example" in item.content for item in after.items)
+            assert all("43149" not in item.content for item in after.items)
+
+    async def test_cached_chunk_keeps_its_own_value(self, real_falkordb_rag_factory):
+        from graphrag_sdk.ingestion.chunking_strategies.fixed_size import FixedSizeChunking
+
+        first, second, replacement = self._reply(111), self._reply(222), self._reply(None)
+        rag, extractor = self._setup(
+            real_falkordb_rag_factory,
+            responses=[first[0], second[0], first[1], second[1], *replacement],
+        )
+        chunker = FixedSizeChunking(chunk_size=64, chunk_overlap=0)
+        prefix = "Ada Example wears badge 111 at the desk.".ljust(64)
+        kwargs = {"document_id": "memo", "extractor": extractor, "chunker": chunker}
+        await rag.ingest(text=prefix + "Ada Example wears badge 222 at the office.", **kwargs)
+        assert await self._badge(rag) == 222
+
+        result = await rag.update(
+            text=prefix + "Ada Example helps at the office.", cache_unchanged_chunks=True, **kwargs
+        )
+        assert result.metadata["cache_stats"] == {"cached_chunks": 1, "extracted_chunks": 1}
+        assert await self._badge(rag) == 111
+
+    @pytest.mark.parametrize("legacy_id", ["d1", "d2"])
+    async def test_legacy_evidence_is_not_assumed(self, real_falkordb_rag_factory, legacy_id):
+        rag, extractor = self._setup(real_falkordb_rag_factory, None, 43149)
+        await self._ingest(rag, extractor, "d1")
+        await self._ingest(rag, extractor, "d2", 43149)
+        await rag._graph_store.query_raw(
+            "MATCH (:Document {id: $id})-[:PART_OF]->(:Chunk)<-[m:MENTIONED_IN]-(:Person) "
+            "REMOVE m.prose_attributes, m.prose_attributes_recorded",
+            {"id": legacy_id},
+        )
+        await rag.delete_document("d2")
+        assert await self._badge(rag) == 43149
+
+    @pytest.mark.parametrize("backfilled", [None, "30"], ids=["retired-type", "backfilled"])
+    async def test_drop_and_redeclare_replaces_attribute_evidence(
+        self, real_falkordb_rag_factory, backfilled
+    ):
+        from graphrag_sdk.core.models import Attribute
+
+        backfill = json.dumps({"results": {"Ada Example": backfilled}})
+        rag, extractor = self._setup(
+            real_falkordb_rag_factory,
+            attribute_type="STRING",
+            responses=[*self._reply("obsolete"), backfill, *self._reply(40)],
+        )
+        await self._ingest(rag, extractor, "d1", "obsolete")
+        await rag.drop_attribute("Person", "badge_number")
+        await rag.add_attribute("Person", Attribute(name="badge_number", type="INTEGER"))
+        await self._ingest(rag, extractor, "d2", 40)
+        assert await self._badge(rag) == 40
+        await rag.delete_document("d2")
+        assert await self._badge(rag) == (int(backfilled) if backfilled else None)
+
+    async def test_entity_backfill_records_values_on_an_existing_mention(
+        self, real_falkordb_rag_factory
+    ):
+        _, backfill = self._reply(111)
+        rag, extractor = self._setup(
+            real_falkordb_rag_factory, responses=[*self._reply(None), backfill, *self._reply(222)]
+        )
+        await self._ingest(rag, extractor, "d1", 111)
+        await rag.backfill_entity("Person")
+        await self._ingest(rag, extractor, "d2", 222)
+        assert await self._badge(rag) == 222
+        await rag.delete_document("d2")
+        assert await self._badge(rag) == 111
+
+    @pytest.mark.parametrize(
+        "renamed,second_client",
+        [(False, False), (True, False), (True, True)],
+        ids=["signed", "table-override", "table-declared-after-client-start"],
+    )
+    async def test_prose_cleanup_leaves_table_columns(
+        self, real_falkordb_rag_factory, tmp_path, renamed, second_client
+    ):
+        from graphrag_sdk.api.main import GraphRAG
+        from graphrag_sdk.core.tables import Column, TableMapping
+
+        csv = tmp_path / "staff.csv"
+        badge = 43149 if renamed else 12
+        csv.write_text(f"person_id,name,badge_number\nP-1,Ada Example,{badge}\n")
+        table = TableMapping(
+            source=csv.name,
+            label="Person",
+            key="person_id",
+            name="name",
+            properties={"badge_number": Column("badge_number", "INTEGER")},
+            stored_as={"badge_number": "badge_number"} if renamed else {},
+        )
+        rag, extractor = self._setup(real_falkordb_rag_factory, 43149, tables=[table])
+        deletion_client = rag
+        if second_client:
+            deletion_client = GraphRAG(
+                connection=rag._conn.config,
+                embedder=rag.embedder,
+                embedding_dimension=rag.embedder.dimension,
+                llm=MockLLM(strict=True),
+            )
+        try:
+            if second_client:
+                assert not (await deletion_client.get_ontology()).tables
+            await self._ingest(rag, extractor, "memo", 43149)
+            await rag.ingest(str(csv))
+            await deletion_client.delete_document("memo")
+        finally:
+            if second_client:
+                await deletion_client.close()
+        assert await self._badge(rag, table.signed_name("badge_number")) == badge
+        assert await self._badge(rag) == (badge if renamed else None)
+
+    async def test_rename_and_retry_a_failed_cleanup(self, real_falkordb_rag_factory, monkeypatch):
+        from graphrag_sdk.core.exceptions import DatabaseError
+
+        rag, extractor = self._setup(real_falkordb_rag_factory, 111, 222)
+        await self._ingest(rag, extractor, "d1", 111)
+        await self._ingest(rag, extractor, "d2", 222)
+        store = rag._graph_store
+        query = store._conn.query
+
+        async def fail_attribute_write(cypher, *args, **kwargs):
+            if "head(collect(head(vals)))" in cypher:
+                raise DatabaseError("injected attribute cleanup failure")
+            return await query(cypher, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store._conn, "query", fail_attribute_write)
+            with pytest.raises(DatabaseError, match="injected attribute cleanup failure"):
+                await rag.delete_document("d2")
+        assert await store.has_pending_delete("d2")
+        assert await self._badge(rag) == 222
+
+        await rag.rename_attribute("Person", "badge_number", "pass_number")
+        await rag.delete_document("d2", if_missing="ignore")
+        assert await self._badge(rag, "pass_number") == 111
+        assert await self._badge(rag) is None
+
+    async def test_concurrent_deletes_do_not_restore_removed_evidence(
+        self, real_falkordb_rag_factory, monkeypatch
+    ):
+        from graphrag_sdk.api.main import GraphRAG
+
+        rag, extractor = self._setup(real_falkordb_rag_factory, None, 111, 222)
+        await self._ingest(rag, extractor, "no-badge")
+        await self._ingest(rag, extractor, "d1", 111)
+        await self._ingest(rag, extractor, "d2", 222)
+        second = GraphRAG(
+            connection=rag._conn.config,
+            embedder=rag.embedder,
+            embedding_dimension=rag.embedder.dimension,
+            llm=MockLLM(strict=True),
+        )
+        before_write, resume = asyncio.Event(), asyncio.Event()
+        query = rag._conn.query
+
+        async def pause_before_attribute_write(cypher, *args, **kwargs):
+            if "head(collect(head(vals)))" in cypher:
+                before_write.set()
+                await resume.wait()
+            return await query(cypher, *args, **kwargs)
+
+        monkeypatch.setattr(rag._conn, "query", pause_before_attribute_write)
+        deletion = asyncio.create_task(rag.delete_document("d2"))
+        try:
+            await asyncio.wait_for(before_write.wait(), timeout=30)
+            await second.delete_document("d1")
+            assert await self._badge(rag) == 222
+        finally:
+            resume.set()
+            try:
+                await deletion
+            finally:
+                await second.close()
+        assert await self._badge(rag) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
 class TestIngestOfChangedDocument:
     """``ingest()`` of changed content under an existing id replaces it (#370).
 

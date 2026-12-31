@@ -30,6 +30,8 @@ from graphrag_sdk.core.descriptions import (
 )
 from graphrag_sdk.core.exceptions import DatabaseError
 from graphrag_sdk.core.models import (
+    MENTION_ATTRIBUTES_KEY,
+    MENTION_ATTRIBUTES_RECORDED_KEY,
     RESERVED_NODE_LABELS,
     SAID_ENTRY_KEY,
     ChunkEntityRow,
@@ -37,6 +39,8 @@ from graphrag_sdk.core.models import (
     DocumentRecord,
     GraphNode,
     GraphRelationship,
+    is_prose_attribute_name,
+    merge_mention_attributes,
 )
 from graphrag_sdk.ingestion.extraction_strategies.entity_extractors import compute_entity_id
 from graphrag_sdk.storage.deduplicator import properties_to_carry
@@ -49,6 +53,7 @@ from graphrag_sdk.storage.merge_query import (
     _piece,
     _tidy,
     combined_descriptions,
+    combined_mention_attributes,
     copy_on_server,
     description_count_of,
     description_members,
@@ -89,6 +94,9 @@ class ReferenceNode(NamedTuple):
 
 
 logger = logging.getLogger(__name__)
+
+_CLEANUP_ATTRIBUTES_KEY = "cleanup_prose_attributes"
+_ATTRIBUTE_CLEANUP_PASSES = 3
 
 #: Reads of a re-keyed row's two nodes before its fold gives up: a fold writes
 #: nothing when either node changed since the read (a property, a new edge
@@ -160,16 +168,20 @@ def _mention_union(props: str, carry: str = "") -> str:
     """What a mention-edge write does after its MERGE of ``r``: mark an edge
     it creates as this version's (``SAID_VERSION_KEY``; one that existed
     keeps what it had), set the write's ``props``, then combine its spans and
-    descriptions with what the edge held, as a merge does
+    descriptions and attributes with what the edge held, as a merge does
     (``merge_query.mention_update``). ``carry`` (``", item"``) names a variable
     the caller reads afterwards."""
     return (
-        f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION} "
+        f"ON CREATE SET r.{SAID_VERSION_KEY} = {SAID_VERSION}, "
+        f"r.{MENTION_ATTRIBUTES_RECORDED_KEY} = {props}.{MENTION_ATTRIBUTES_RECORDED_KEY} "
         f"WITH r{carry}, {props} AS props, coalesce(r.spans, []) AS old_spans, "
-        f"{description_members('r')} AS old_ds "
-        f"WITH r{carry}, props, old_spans, "
+        f"{description_members('r')} AS old_ds, r.{MENTION_ATTRIBUTES_KEY} AS old_attrs, "
+        f"r.{MENTION_ATTRIBUTES_RECORDED_KEY} AS old_recorded "
+        f"WITH r{carry}, props, old_spans, old_attrs, old_recorded, "
         f"{combined_descriptions('old_ds', 'props')} AS all_ds "
-        f"SET r += props SET {mention_update('r', 'props')}"
+        f"SET r += props SET {mention_update('r', 'props')}, "
+        f"r.{MENTION_ATTRIBUTES_RECORDED_KEY} = "
+        f"CASE WHEN old_recorded THEN props.{MENTION_ATTRIBUTES_RECORDED_KEY} END"
     )
 
 
@@ -179,17 +191,26 @@ def _link_entity(links: str, carry: str = "") -> str:
     :meth:`GraphStore._links_by_entity` rows; the reply is read by
     :func:`_add_linked`.
 
-    An edge that exists is left out: it already keeps the entity, and joining
-    its texts takes an expression (:func:`_mention_union`) the C engine needs
-    most of a second to compile, here once per entity label. The reply says if
-    another entity has the same id, under another label: its edge may exist."""
+    Existing edges take the new attribute evidence now, with the entity's
+    value. Their costlier description union is left to :func:`_mention_union`.
+    The reply says if another entity has the same id, under another label:
+    its edge may need a write too."""
     keep = f", {carry}" if carry else ""
+    attrs = combined_mention_attributes(
+        f"r.{MENTION_ATTRIBUTES_KEY}", f"link.properties.{MENTION_ATTRIBUTES_KEY}"
+    )
     return (
         f" WITH n{keep} UNWIND {links} AS link "
-        "MATCH (c:Chunk {id: link.chunk}) WHERE NOT (n)-[:MENTIONED_IN]->(c) "
-        "CREATE (n)-[r:MENTIONED_IN]->(c) "
-        f"SET r += link.properties, r.{SAID_VERSION_KEY} = {SAID_VERSION} "
-        "WITH n, collect(c.id) AS linked OPTIONAL MATCH (o:__Entity__ {id: n.id}) "
+        "MATCH (c:Chunk {id: link.chunk}) "
+        "OPTIONAL MATCH (n)-[prev:MENTIONED_IN]->(c) "
+        "WITH n, c, link, prev IS NULL AS fresh "
+        "MERGE (n)-[r:MENTIONED_IN]->(c) "
+        f"ON CREATE SET r += link.properties, r.{SAID_VERSION_KEY} = {SAID_VERSION} "
+        f"ON MATCH SET r.{MENTION_ATTRIBUTES_KEY} = {attrs}, "
+        f"r.{MENTION_ATTRIBUTES_RECORDED_KEY} = CASE WHEN link.properties."
+        f"{MENTION_ATTRIBUTES_RECORDED_KEY} THEN r.{MENTION_ATTRIBUTES_RECORDED_KEY} END "
+        f"WITH n, collect(CASE WHEN fresh THEN c.id END) AS linked "
+        "OPTIONAL MATCH (o:__Entity__ {id: n.id}) "
         "RETURN n.id, linked, sum(CASE WHEN o IS NULL OR o = n THEN 0 ELSE 1 END)"
     )
 
@@ -623,7 +644,7 @@ class GraphStore:
         links: dict[str, dict[str, dict[str, Any]]] = {}
         for mention in mentions:
             eid, cid = self._mention_key(mention)
-            props = self._clean_properties(mention.properties)
+            props = self._clean_mention_properties(mention.properties)
             rows = links.setdefault(eid, {})
             if cid in rows:
                 props, _ = self._fold_properties(
@@ -1478,6 +1499,69 @@ class GraphStore:
                         out.setdefault(eid, set()).add(piece)
         return out
 
+    async def get_cleanup_attribute_names(self, document_id: str) -> list[str]:
+        """Read the property names with recorded evidence to reconcile."""
+        rows = (
+            await self._conn.query(
+                "MATCH (d:Document {id: $id}) "
+                f"UNWIND d.{_CLEANUP_ATTRIBUTES_KEY} AS item RETURN DISTINCT item[1]",
+                {"id": document_id},
+                read_only=True,
+            )
+        ).result_set or []
+        names: list[str] = []
+        for (name,) in rows:
+            if not isinstance(name, str) or not is_prose_attribute_name(name):
+                raise DatabaseError(f"Invalid prose attribute evidence key on {document_id!r}")
+            names.append(name)
+        return names
+
+    async def rebuild_entity_attributes(
+        self, document_id: str, names: list[str], protected: dict[str, set[str]]
+    ) -> int:
+        """Retract unsupported prose attributes after cutover, without an LLM.
+
+        Each write reads the removed values, the current property and the
+        remaining mention evidence in that same statement. A concurrent delete
+        cannot invalidate a replacement between reading it and setting it.
+        Legacy mentions with unknown evidence conservatively prevent retraction.
+        """
+        written = 0
+        # A concurrent attribute rename can change which keys are left to
+        # process. Check again before allowing the caller to clear cleanup state.
+        for _ in range(_ATTRIBUTE_CLEANUP_PASSES):
+            for name in names:
+                prop = f"e.`{sanitize_cypher_label(name)}`"
+                result = await self._conn.query(
+                    "MATCH (d:Document {id: $id}) "
+                    "CALL { WITH d "
+                    f"UNWIND [a IN d.{_CLEANUP_ATTRIBUTES_KEY} WHERE a[1] = $name] AS a "
+                    "WITH a[0] AS eid, collect(a[2]) AS removed "
+                    "MATCH (e:__Entity__ {id: eid}) "
+                    f"WHERE {prop} IN removed AND none(l IN labels(e) WHERE l IN $protected) "
+                    "OPTIONAL MATCH (e)-[m:MENTIONED_IN]->(c:Chunk) "
+                    f"WITH e, c, [a IN coalesce(m.{MENTION_ATTRIBUTES_KEY}, []) "
+                    "WHERE a[0] = $name | a[1]] AS vals, "
+                    f"m IS NOT NULL AND NOT coalesce(m.{MENTION_ATTRIBUTES_RECORDED_KEY}, false) "
+                    "AND c.record_key IS NULL AS unknown "
+                    "ORDER BY c.id "
+                    f"WITH e, count(CASE WHEN {prop} IN vals OR unknown THEN 1 END) AS kept, "
+                    "head(collect(head(vals))) AS replacement "
+                    f"WHERE kept = 0 SET {prop} = replacement RETURN count(e) AS changed }} "
+                    f"SET d.{_CLEANUP_ATTRIBUTES_KEY} = "
+                    f"[a IN d.{_CLEANUP_ATTRIBUTES_KEY} WHERE a[1] <> $name] RETURN changed",
+                    {"id": document_id, "name": name, "protected": sorted(protected.get(name, ()))},
+                )
+                if result.result_set:
+                    written += result.result_set[0][0]
+            names = await self.get_cleanup_attribute_names(document_id)
+            if not names:
+                return written
+        raise DatabaseError(
+            f"Prose attribute cleanup for {document_id!r} did not finish; "
+            "cleanup state retained for recovery"
+        )
+
     async def rebuild_entity_descriptions(self, ids: list[str], said: dict[str, set[str]]) -> int:
         """After a delete or an update cut some chunks away: take what those
         chunks said (``said``, from :meth:`capture_cleanup_said`) off the
@@ -1718,7 +1802,11 @@ class GraphStore:
             # Each RELATES key's input writes as written, for _said_records.
             writes: dict[tuple[str, str, Any], list[dict[str, Any]]] = {}
             for rel, sid, eid in cleaned_group:
-                props = self._clean_properties(rel.properties)
+                props = (
+                    self._clean_mention_properties(rel.properties)
+                    if rel_type == "MENTIONED_IN"
+                    else self._clean_properties(rel.properties)
+                )
                 props.pop(SAID_ENTRY_KEY, None)
                 # Read before cleaning, which drops an empty list; its text
                 # cleaned as the stored text is, for cleanup to match it.
@@ -2539,7 +2627,9 @@ class GraphStore:
         # 1-2. Delete live chunks + Document node. Same Cypher as
         # delete_document_chunks_and_node — share the helper so the
         # delete pattern lives in one place.
-        chunks_removed = await self.delete_document_chunks_and_node(real_id)
+        chunks_removed = await self.delete_document_chunks_and_node(
+            real_id, cleanup_document_id=pending_id
+        )
 
         # 3. Promote pending → canonical id and remove the commit marker.
         # ``REMOVE p.ready_to_commit`` is the idiomatic way to drop a
@@ -2565,7 +2655,9 @@ class GraphStore:
         )
         return chunks_removed
 
-    async def delete_document_chunks_and_node(self, document_id: str) -> int:
+    async def delete_document_chunks_and_node(
+        self, document_id: str, *, cleanup_document_id: str | None = None
+    ) -> int:
         """Delete all chunks for a document and the Document node itself.
 
         Used by ``rollforward_cutover`` — the live document is replaced
@@ -2576,20 +2668,34 @@ class GraphStore:
         alive (carrying recovery state) during orphan cleanup, then be
         removed once cleanup completes.
         """
-        chunks_removed = await self.delete_document_chunks(document_id)
+        chunks_removed = await self.delete_document_chunks(
+            document_id, cleanup_document_id=cleanup_document_id
+        )
         await self.delete_document_node(document_id)
         return chunks_removed
 
-    async def delete_document_chunks(self, document_id: str) -> int:
+    async def delete_document_chunks(
+        self, document_id: str, *, cleanup_document_id: str | None = None
+    ) -> int:
         """Delete all chunks linked to a Document via ``PART_OF``.
 
         Leaves the Document node intact. Idempotent — re-running on a
         document whose chunks are already gone is a no-op that returns 0.
+        Snapshot typed evidence on the cleanup Document (the pending one for
+        an update) in the same statement that removes the mention edges.
         """
         r = await self._conn.query(
-            "MATCH (:Document {id: $id})-[:PART_OF]->(c:Chunk) "
+            "MATCH (d:Document {id: $id}), (s:Document {id: $state_id}) "
+            "CALL { WITH d "
+            "MATCH (d)-[:PART_OF]->(:Chunk)<-[m:MENTIONED_IN]-(e:__Entity__) "
+            f"UNWIND m.{MENTION_ATTRIBUTES_KEY} AS a "
+            "RETURN collect(DISTINCT [e.id, a[0], a[1]]) AS removed } "
+            "FOREACH (_ IN CASE WHEN size(removed) > 0 THEN [1] ELSE [] END | "
+            f"SET s.{_CLEANUP_ATTRIBUTES_KEY} = "
+            f"coalesce(s.{_CLEANUP_ATTRIBUTES_KEY}, []) + removed) "
+            "WITH d MATCH (d)-[:PART_OF]->(c:Chunk) "
             "DETACH DELETE c RETURN count(c) AS n",
-            {"id": document_id},
+            {"id": document_id, "state_id": cleanup_document_id or document_id},
         )
         return r.result_set[0][0] if r.result_set else 0
 
@@ -2670,7 +2776,9 @@ class GraphStore:
                 # would put other documents' text on this chunk's new edge.
                 "RETURN cid, e.id, labels(e), e.name, e.type, "
                 f"m.description, e.source_chunk_ids, m.spans, {_held('m')}, "
-                f"m.{SAID_VERSION_KEY} IS NOT NULL OR c.record_key IS NOT NULL",
+                f"m.{SAID_VERSION_KEY} IS NOT NULL OR c.record_key IS NOT NULL, "
+                f"m.{MENTION_ATTRIBUTES_KEY}, "
+                f"m.{MENTION_ATTRIBUTES_RECORDED_KEY} OR c.record_key IS NOT NULL",
                 {"cids": batch},
             )
             for row in result.result_set or []:
@@ -2685,6 +2793,8 @@ class GraphStore:
                     spans,
                     descriptions,
                     recorded,
+                    attributes,
+                    attributes_recorded,
                 ) = row
                 if not cid or not eid:
                     continue
@@ -2706,6 +2816,8 @@ class GraphStore:
                         description=description if isinstance(description, str) else None,
                         descriptions=self._members(description, descriptions),
                         recorded=bool(recorded),
+                        attributes=self._mention_attribute_pairs(attributes),
+                        attributes_recorded=bool(attributes_recorded),
                         source_chunk_ids=[s for s in source_chunk_ids if isinstance(s, str)],
                         spans=[int(x) for x in spans if isinstance(x, int)]
                         if isinstance(spans, list)
@@ -2868,7 +2980,7 @@ class GraphStore:
         await self._conn.query(
             "MATCH (d:Document {id: $id}) "
             "REMOVE d.cleanup_candidates, d.cleanup_old_chunk_ids, "
-            "d.cleanup_said_ids, d.cleanup_said",
+            f"d.cleanup_said_ids, d.cleanup_said, d.{_CLEANUP_ATTRIBUTES_KEY}",
             {"id": document_id},
         )
 
@@ -3303,24 +3415,42 @@ class GraphStore:
         return r.result_set[0][0] if r.result_set else 0
 
     async def rename_node_property(self, label: str, old: str, new: str) -> int:
-        """Rename property ``old`` to ``new`` on every node carrying ``label``.
-
-        Property keys cannot be parameterised in Cypher, so the names are
-        sanitised through the same routine used for labels (which allows
-        only ``[A-Za-z_][A-Za-z0-9_]*``) before being interpolated.
-
-        Returns the number of nodes whose property was renamed.
-        """
-        safe_label = sanitize_cypher_label(label)
-        safe_old = sanitize_cypher_label(old)
-        safe_new = sanitize_cypher_label(new)
-        if safe_old == safe_new:
+        """Rename a declared attribute on nodes and in their prose evidence."""
+        if sanitize_cypher_label(old) == sanitize_cypher_label(new):
             return 0
+        return await self._evolve_entity_attribute(label, old, new)
+
+    async def drop_entity_attribute(self, label: str, name: str) -> int:
+        """A schema drop retires the attribute's live and pending prose evidence."""
+        return await self._evolve_entity_attribute(label, name, None)
+
+    async def _evolve_entity_attribute(self, label: str, old: str, new: str | None) -> int:
+        """Rename or drop a property and its evidence in one data-graph write."""
+        safe_label = sanitize_cypher_label(label)
+        old_prop = f"n.`{sanitize_cypher_label(old)}`"
+        move = f"SET n.`{sanitize_cypher_label(new)}` = {old_prop} " if new else ""
+        attrs = f"m.{MENTION_ATTRIBUTES_KEY}"
+        pending = f"d.{_CLEANUP_ATTRIBUTES_KEY}"
+        new_evidence = new if new and is_prose_attribute_name(new) else None
+        kept = (
+            f"[a IN {attrs} WHERE a[0] <> $old]"
+            if new_evidence is None
+            else f"[a IN {attrs} | CASE WHEN a[0] = $old THEN [$new, a[1]] ELSE a END]"
+        )
         r = await self._conn.query(
-            f"MATCH (n:`{safe_label}`) WHERE n.`{safe_old}` IS NOT NULL "
-            f"SET n.`{safe_new}` = n.`{safe_old}` "
-            f"REMOVE n.`{safe_old}` "
-            f"RETURN count(n) AS n",
+            f"CALL {{ MATCH (n:`{safe_label}`) WHERE {old_prop} IS NOT NULL "
+            f"{move}REMOVE {old_prop} RETURN count(n) AS touched }} "
+            f"CALL {{ MATCH (:`{safe_label}`)-[m:MENTIONED_IN]->(:Chunk) "
+            f"WHERE any(a IN {attrs} WHERE a[0] = $old) "
+            f"SET {attrs} = {kept} RETURN count(m) AS mentions }} "
+            f"CALL {{ MATCH (d:Document) WHERE {pending} IS NOT NULL "
+            f"UNWIND {pending} AS a OPTIONAL MATCH (e:`{safe_label}` {{id: a[0]}}) "
+            "WITH d, a, e IS NOT NULL AND a[1] = $old AS affected "
+            "WITH d, collect(DISTINCT CASE WHEN NOT affected THEN a "
+            "WHEN $new IS NOT NULL THEN [a[0], $new, a[2]] END) AS kept "
+            f"SET {pending} = kept RETURN count(d) AS documents }} "
+            "RETURN touched",
+            {"old": old, "new": new_evidence},
         )
         return r.result_set[0][0] if r.result_set else 0
 
@@ -3799,14 +3929,31 @@ class GraphStore:
         node_id: str,
         prop: str,
         value: Any,
+        *,
+        prose_chunk_id: str | None = None,
     ) -> None:
         """SET a single property on a node identified by ``label`` + ``id``.
 
         Used by backfill merge fns. ``value=None`` removes the property.
+        A prose value is written together with its evidence, only if the
+        mention still exists. Do not mark a legacy mention fully recorded.
         """
         safe_label = sanitize_cypher_label(label)
         safe_prop = sanitize_cypher_label(prop)
-        if value is None:
+        if prose_chunk_id is not None:
+            attrs = f"m.{MENTION_ATTRIBUTES_KEY}"
+            await self._conn.query(
+                f"MATCH (n:`{safe_label}` {{id: $id}})-[m:MENTIONED_IN]->(:Chunk {{id: $chunk}}) "
+                f"SET n.`{safe_prop}` = $value, {attrs} = "
+                f"{combined_mention_attributes(attrs, '$evidence')}",
+                {
+                    "id": node_id,
+                    "chunk": prose_chunk_id,
+                    "value": value,
+                    "evidence": [[prop, value]],
+                },
+            )
+        elif value is None:
             await self._conn.query(
                 f"MATCH (n:`{safe_label}` {{id: $id}}) REMOVE n.`{safe_prop}`",
                 {"id": node_id},
@@ -3828,6 +3975,34 @@ class GraphStore:
     def _clean_identifier(cls, value: Any) -> str:
         """Normalise IDs used in Cypher params."""
         return cls._sanitize_string(str(value))
+
+    @staticmethod
+    def _mention_attribute_pairs(value: Any) -> list[tuple[str, Any]]:
+        return (
+            [
+                (pair[0], pair[1])
+                for pair in value
+                if isinstance(pair, list | tuple)
+                and len(pair) == 2
+                and isinstance(pair[0], str)
+                and is_prose_attribute_name(pair[0])
+            ]
+            if isinstance(value, list)
+            else []
+        )
+
+    @classmethod
+    def _clean_mention_properties(cls, props: dict[str, Any]) -> dict[str, Any]:
+        cleaned = cls._clean_properties(props)
+        cleaned.pop(MENTION_ATTRIBUTES_KEY, None)
+        pairs = []
+        for name, value in cls._mention_attribute_pairs(props.get(MENTION_ATTRIBUTES_KEY)):
+            # Use the same sanitized value as on the entity, including LIST filtering.
+            if val := cls._clean_properties({name: value}):
+                pairs.append([name, val[name]])
+        if pairs:
+            cleaned[MENTION_ATTRIBUTES_KEY] = pairs
+        return cleaned
 
     @staticmethod
     def _fold_properties(
@@ -3891,6 +4066,16 @@ class GraphStore:
                             pairs.append(pair)
             if pairs:
                 merged["spans"] = [x for pair in pairs for x in pair]
+            merged_attributes = merge_mention_attributes(
+                acc.get(MENTION_ATTRIBUTES_KEY, []), props.get(MENTION_ATTRIBUTES_KEY, [])
+            )
+            if merged_attributes:
+                merged[MENTION_ATTRIBUTES_KEY] = [list(pair) for pair in merged_attributes]
+            if not (
+                acc.get(MENTION_ATTRIBUTES_RECORDED_KEY)
+                and props.get(MENTION_ATTRIBUTES_RECORDED_KEY)
+            ):
+                merged.pop(MENTION_ATTRIBUTES_RECORDED_KEY, None)
         old = acc.get("source_chunk_ids")
         contrib = props.get("source_chunk_ids")
         if union_provenance and isinstance(old, list):

@@ -289,13 +289,16 @@ class CachedChunkExtraction(ExtractionStrategy):
             said = row.descriptions or description_pieces({"description": row.description})
             for new_uid in new_uids:
                 # The unchanged chunk keeps what its old mention edge held:
-                # the same text, so the same spans and the same descriptions.
+                # its spans, descriptions and typed values, never the node's
+                # current value, which another source may have supplied.
                 mentions.append(
                     EntityMention(
                         chunk_id=new_uid,
                         entity_id=row.entity_id,
                         spans=list(row.spans),
                         descriptions=list(said),
+                        attributes=row.attributes,
+                        attributes_recorded=row.attributes_recorded,
                     )
                 )
             srcs = ent_sources.setdefault(row.entity_id, [])
