@@ -234,6 +234,52 @@ class TestTheDataHasTheLastWord:
         assert set(mapping.typed_properties) == {"legacy_id"}
         assert "'col_id' is where the key column is stored" in _feedback(llm)
 
+    @pytest.mark.parametrize("named", [False, True])
+    async def test_columns_the_sdk_stores_under_one_name_are_all_kept(self, named):
+        """No letter of these headers can be in a property name, so all three are
+        stored as ``col_unnamed``. The model named each column as it was told
+        to, and has nothing to correct."""
+        rows = "社員番号,氏名,年齢,部署\nE-1,田中,41,営業\nE-2,鈴木,35,開発\n"
+        columns = ["年齢", "部署"]
+        answer = {
+            "label": "Person",
+            "name": "氏名",
+            "key": "社員番号",
+            "properties": [
+                {"column": c, "property": c} if named else {"column": c} for c in columns
+            ],
+        }
+        mapping, _ = await _propose(_llm(answer), text=rows)
+
+        assert (mapping.label, mapping.name, mapping.key) == ("Person", "氏名", "社員番号")
+        assert {p: c.name for p, c in mapping.typed_properties.items()} == {
+            "col_unnamed_2": "年齢",
+            "col_unnamed_3": "部署",
+        }
+
+    async def test_headers_that_reduce_to_one_name_are_both_kept(self):
+        rows = "id,full_name,HQ Country,HQ-Country\n1,Alice,FR,DE\n2,Bob,IT,ES\n"
+        answer = {
+            "label": "Person",
+            "name": "full_name",
+            "key": "id",
+            "properties": [{"column": "HQ Country"}, {"column": "HQ-Country"}],
+        }
+        mapping, _ = await _propose(_llm(answer), text=rows)
+
+        assert {p: c.name for p, c in mapping.typed_properties.items()} == {
+            "col_hq_country": "HQ Country",
+            "col_hq_country_2": "HQ-Country",
+        }
+
+    async def test_one_name_the_model_gives_two_columns_is_sent_back(self):
+        wrong = dict(GOOD, properties=[{"column": "age"}, {"column": "joined", "property": "age"}])
+        llm = _llm(wrong, GOOD)
+        mapping, _ = await _propose(llm)
+
+        assert set(mapping.typed_properties) == {"age", "joined_on"}
+        assert "two columns are stored as property 'age'" in _feedback(llm)
+
     async def test_a_forgotten_column_named_like_the_key_slot_is_kept_beside_it(self):
         """The model left ``col_id`` out; the fallback must not store it where
         the key ``id`` lives either."""
