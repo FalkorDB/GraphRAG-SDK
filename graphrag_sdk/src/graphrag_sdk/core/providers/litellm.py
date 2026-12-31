@@ -174,7 +174,7 @@ class LiteLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
-                delay = retry_delay(exc, float(2**attempt))
+                delay = retry_delay(exc, float(2**attempt), timeout)
                 if delay is None:
                     logger.log(
                         final_failure_log_level(exc),
@@ -260,7 +260,7 @@ class LiteLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
-                delay = retry_delay(exc, float(2**attempt))
+                delay = retry_delay(exc, float(2**attempt), timeout)
                 if delay is None:
                     logger.log(
                         final_failure_log_level(exc),

@@ -264,3 +264,52 @@ async def test_openrouter_resends_a_temporary_error_in_a_200_body(
         await llm.ainvoke_messages([], max_retries=2)
 
     assert client.completions.calls == 2
+
+
+async def test_a_200_that_could_not_be_read_is_sent_again(sleeps: list[float]) -> None:
+    """LiteLLM reports an unreadable reply as an error carrying status 200."""
+    llm = CountingLLM(ProviderError("the reply could not be read", 200))
+    with pytest.raises(ProviderError):
+        await llm.ainvoke("hi", max_retries=3)
+    assert llm.calls == 3
+
+
+async def test_a_provider_error_code_is_sent_again(sleeps: list[float]) -> None:
+    """An upstream's own code is not an HTTP status, so it decides nothing."""
+    llm = CountingLLM(ProviderError("upstream said 1302", 1302))
+    with pytest.raises(ProviderError):
+        await llm.ainvoke("hi", max_retries=3)
+    assert llm.calls == 3
+
+
+async def test_a_wait_past_the_callers_deadline_is_not_served(sleeps: list[float]) -> None:
+    """A latency budget is not worth sleeping through for a retry."""
+    llm = CountingLLM(ProviderError("rate limited", 429, {"retry-after": "30"}))
+    with pytest.raises(ProviderError):
+        await llm.ainvoke("hi", max_retries=3, timeout=2.0)
+    assert llm.calls == 1
+    assert sleeps == []
+
+
+async def test_a_wait_inside_the_callers_deadline_is_served(sleeps: list[float]) -> None:
+    llm = CountingLLM(ProviderError("rate limited", 429, {"retry-after": "1"}))
+    with pytest.raises(ProviderError):
+        await llm.ainvoke("hi", max_retries=2, timeout=2.0)
+    assert llm.calls == 2
+    # The jittered backoff for the first attempt is at most 1.5s, and the
+    # provider's own second is the floor.
+    assert len(sleeps) == 1
+    assert 1.0 <= sleeps[0] <= 1.5
+
+
+async def test_a_body_error_code_that_is_not_a_status_is_sent_again(
+    monkeypatch: pytest.MonkeyPatch, sleeps: list[float]
+) -> None:
+    client = _ReturningClient(_error_body(1302, "upstream said 1302"))
+    llm = OpenRouterLLM(model="anthropic/claude-sonnet-5", api_key="test")
+    monkeypatch.setattr(OpenRouterLLM, "_get_async_client", lambda self: client)
+
+    with pytest.raises(RuntimeError, match="1302"):
+        await llm.ainvoke("hi", max_retries=2)
+
+    assert client.completions.calls == 2

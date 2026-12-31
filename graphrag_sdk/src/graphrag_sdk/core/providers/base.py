@@ -146,7 +146,7 @@ class LLMInterface(ABC):
         however often it is sent and is raised at once, as is a reply the
         provider marked ``x-should-retry: false``. An error that carries no
         status is still retried. When the reply says how long to wait, that
-        sets the delay.
+        sets the delay, unless the wait is longer than *timeout*.
         """
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
@@ -163,7 +163,7 @@ class LLMInterface(ABC):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
-                delay = retry_delay(exc, (2**attempt) * (0.5 + random.random()))
+                delay = retry_delay(exc, (2**attempt) * (0.5 + random.random()), timeout)
                 if delay is None:
                     logger.log(
                         final_failure_log_level(exc),
