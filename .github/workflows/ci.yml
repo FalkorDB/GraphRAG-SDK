@@ -161,7 +161,7 @@ jobs:
         with:
           fetch-depth: 2   # the merge commit and the base branch's tip, to diff
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@24e9cfa020d9beaa1cd5cfd58fe32b4608812240 # v1.17.0
+        uses: FalkorDB/auryn-test-impact@ae87c3c411655c6887e959f4822abe93289dd9b8 # v1.18.1
         # A failure here runs the whole suite (`run-all` below), never fewer tests.
         continue-on-error: true
         with:
@@ -244,7 +244,7 @@ jobs:
       # Runs the suite (found from graphrag_sdk/pyproject.toml) with this
       # Python, recording what each test executes. A push re-records only the
       # tests it affects; the nightly run re-records every test.
-      - uses: FalkorDB/auryn-test-impact@24e9cfa020d9beaa1cd5cfd58fe32b4608812240 # v1.17.0
+      - uses: FalkorDB/auryn-test-impact@ae87c3c411655c6887e959f4822abe93289dd9b8 # v1.18.1
         with:
           # a push changing only CI, lockfiles or manifests (no code needing every
           # test) re-records the tests the rest of it selects, not the whole suite
@@ -376,7 +376,7 @@ jobs:
       actions: read     # list this run's jobs
       id-token: write   # telemetry: an OIDC token proves the repository and run
     steps:
-      - uses: FalkorDB/auryn-test-impact/report@24e9cfa020d9beaa1cd5cfd58fe32b4608812240 # v1.17.0
+      - uses: FalkorDB/auryn-test-impact/report@ae87c3c411655c6887e959f4822abe93289dd9b8 # v1.18.1
         continue-on-error: true
         with:
           telemetry: dashboard
