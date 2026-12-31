@@ -213,6 +213,29 @@ def _reply_header(exc: BaseException, name: str) -> str | None:
     return None
 
 
+#: A provider asking for a longer wait than this is asking us to give up:
+#: sitting in the retry loop that long only stalls the caller.
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def retry_delay(exc: BaseException, fallback: float) -> float | None:
+    """How long to wait before the next attempt, or ``None`` when there is none.
+
+    ``None`` when another attempt cannot help: a failure the classifier calls
+    permanent, one the provider's reply marks as final, or a ``Retry-After``
+    past ``MAX_RETRY_AFTER_SECONDS``, which would only park the caller. A
+    provider's own wait wins over *fallback* when it is longer.
+    """
+    if not is_transient_llm_error(exc) or provider_refuses_retry(exc):
+        return None
+    asked = retry_after_seconds(exc)
+    if asked is None:
+        return fallback
+    if asked > MAX_RETRY_AFTER_SECONDS:
+        return None
+    return max(fallback, asked)
+
+
 def retry_after_seconds(exc: BaseException) -> float | None:
     """How long the provider asked to wait before a retry, or ``None``.
 

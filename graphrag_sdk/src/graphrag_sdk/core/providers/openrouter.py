@@ -17,6 +17,7 @@ from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
     binary_split_retry_sync,
     final_failure_log_level,
+    retry_delay,
     summarize_exception,
     vectors_in_input_order,
 )
@@ -193,9 +194,16 @@ class OpenRouterLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, float(2**attempt))
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "OpenRouter call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
                     logger.warning(
                         "OpenRouter call failed (attempt %d/%d), retrying in %ds: %s",
                         attempt + 1,
@@ -248,9 +256,16 @@ class OpenRouterLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, float(2**attempt))
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "OpenRouter call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
                     logger.warning(
                         "OpenRouter call failed (attempt %d/%d), retrying in %ds: %s",
                         attempt + 1,

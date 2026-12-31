@@ -15,7 +15,11 @@ from pydantic import BaseModel
 
 from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import ChatMessage, LLMResponse
-from graphrag_sdk.core.providers._retry import final_failure_log_level, summarize_exception
+from graphrag_sdk.core.providers._retry import (
+    final_failure_log_level,
+    retry_delay,
+    summarize_exception,
+)
 from graphrag_sdk.core.providers._timeout import validate_timeout, wait_for_provider_call
 
 logger = logging.getLogger(__name__)
@@ -137,8 +141,11 @@ class LLMInterface(ABC):
     ) -> LLMResponse:
         """Async variant with retry + jittered exponential backoff.
 
-        Retries on any exception up to ``max_retries`` times with
-        jittered delays between attempts.
+        Only a temporary failure is sent again: a 5xx, a timeout, a dropped
+        connection or a rate limit, and not one the provider's reply marks as
+        final. A 400, 401, 403 or 404 fails the same way however often it is
+        sent, so it is raised at once. When the reply says how long to wait,
+        that sets the delay.
         """
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
@@ -155,9 +162,16 @@ class LLMInterface(ABC):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, (2**attempt) * (0.5 + random.random()))
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "LLM call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = (2**attempt) * (0.5 + random.random())
                     logger.warning(
                         "LLM call failed (attempt %d/%d), retrying in %.1fs: %s",
                         attempt + 1,
