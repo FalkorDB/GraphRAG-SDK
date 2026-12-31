@@ -218,15 +218,32 @@ def _reply_header(exc: BaseException, name: str) -> str | None:
 MAX_RETRY_AFTER_SECONDS = 60.0
 
 
+def is_permanent_llm_error(exc: BaseException) -> bool:
+    """True when the status the provider sent says a retry cannot help.
+
+    Only a status the error carries counts, on it or on what it wraps. An
+    error without one, such as a custom provider's own exception or a bare
+    ``TimeoutError`` raised before any deadline, is left to the retry loop:
+    nothing in it says the next attempt fails too.
+    """
+    if _wraps_missing_dependency(exc):
+        return True
+    for link in _wrapped_chain(exc):
+        status = _status_code(link)
+        if status is not None:
+            return not (500 <= status < 600 or status in _TRANSIENT_STATUSES)
+    return False
+
+
 def retry_delay(exc: BaseException, fallback: float) -> float | None:
     """How long to wait before the next attempt, or ``None`` when there is none.
 
-    ``None`` when another attempt cannot help: a failure the classifier calls
-    permanent, one the provider's reply marks as final, or a ``Retry-After``
+    ``None`` when another attempt cannot help: a status that says so, a reply
+    the provider marked with ``x-should-retry: false``, or a ``Retry-After``
     past ``MAX_RETRY_AFTER_SECONDS``, which would only park the caller. A
     provider's own wait wins over *fallback* when it is longer.
     """
-    if not is_transient_llm_error(exc) or provider_refuses_retry(exc):
+    if is_permanent_llm_error(exc) or provider_refuses_retry(exc):
         return None
     asked = retry_after_seconds(exc)
     if asked is None:

@@ -88,12 +88,32 @@ async def test_a_rate_limit_is_sent_again(sleeps: list[float]) -> None:
     assert llm.calls == 2
 
 
-async def test_a_status_less_error_is_not_sent_again(sleeps: list[float]) -> None:
-    """Nothing says the failure was temporary, so the caller sees it at once."""
+async def test_a_status_less_error_is_still_sent_again(sleeps: list[float]) -> None:
+    """Nothing in it says the next attempt fails too, so it keeps the old behaviour."""
     llm = CountingLLM(RuntimeError("something went wrong"))
     with pytest.raises(RuntimeError):
         await llm.ainvoke("hi", max_retries=3)
-    assert llm.calls == 1
+    assert llm.calls == 3
+
+
+async def test_a_provider_side_timeout_is_sent_again(sleeps: list[float]) -> None:
+    """A provider can time out on its own when no deadline was set."""
+    llm = CountingLLM(TimeoutError("the provider gave up waiting"))
+    with pytest.raises(TimeoutError):
+        await llm.ainvoke("hi", max_retries=3)
+    assert llm.calls == 3
+
+
+async def test_a_body_with_no_choices_is_sent_again(sleeps: list[float]) -> None:
+    """OpenRouter reports a failed upstream as HTTP 200 with an error body.
+
+    The OpenAI client does not raise for it, so reading ``choices[0]`` is what
+    fails, with no status to classify.
+    """
+    llm = CountingLLM(IndexError("list index out of range"))
+    with pytest.raises(IndexError):
+        await llm.ainvoke("hi", max_retries=3)
+    assert llm.calls == 3
 
 
 async def test_a_reply_that_refuses_a_retry_is_sent_once(sleeps: list[float]) -> None:

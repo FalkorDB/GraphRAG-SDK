@@ -141,11 +141,12 @@ class LLMInterface(ABC):
     ) -> LLMResponse:
         """Async variant with retry + jittered exponential backoff.
 
-        Only a temporary failure is sent again: a 5xx, a timeout, a dropped
-        connection or a rate limit, and not one the provider's reply marks as
-        final. A 400, 401, 403 or 404 fails the same way however often it is
-        sent, so it is raised at once. When the reply says how long to wait,
-        that sets the delay.
+        A status the provider sent decides it: a 5xx, 408, 409 or 429 is
+        sent again, while a 400, 401, 403, 404 or 422 fails the same way
+        however often it is sent and is raised at once, as is a reply the
+        provider marked ``x-should-retry: false``. An error that carries no
+        status is still retried. When the reply says how long to wait, that
+        sets the delay.
         """
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")

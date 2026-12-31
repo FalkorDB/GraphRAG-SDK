@@ -182,9 +182,7 @@ class TestLLMInterface:
             def invoke(self, prompt: str, **kwargs: Any) -> LLMResponse:
                 attempts["n"] += 1
                 if attempts["n"] == 1:
-                    error = RuntimeError(f"upstream 500\n{secret_body}")
-                    error.status_code = 503  # type: ignore[attr-defined]
-                    raise error
+                    raise RuntimeError(f"upstream 500\n{secret_body}")
                 return LLMResponse(content="ok")
 
         import logging
@@ -213,9 +211,7 @@ class TestLLMInterface:
                 super().__init__(model_name="fail")
 
             def invoke(self, prompt: str, **kwargs: Any) -> LLMResponse:
-                error = RuntimeError(f"upstream 500\n{secret_body}")
-                error.status_code = 503  # type: ignore[attr-defined]
-                raise error
+                raise RuntimeError(f"upstream 500\n{secret_body}")
 
         import logging
 
@@ -685,11 +681,9 @@ class TestLiteLLM:
     @pytest.mark.asyncio
     async def test_ainvoke_retries_on_failure(self):
         mock_litellm = MagicMock()
-        rate_limited = RuntimeError("rate limit")
-        rate_limited.status_code = 429  # type: ignore[attr-defined]
         mock_litellm.acompletion = AsyncMock(
             side_effect=[
-                rate_limited,
+                RuntimeError("rate limit"),
                 _mock_litellm_completion_response("recovered"),
             ]
         )
