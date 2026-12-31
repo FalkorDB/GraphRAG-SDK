@@ -594,15 +594,34 @@ class GraphStore:
 
         The chunks must already be written.
 
+        A subclass that overrides :meth:`upsert_nodes` or
+        :meth:`upsert_relationships`, and not this method in the same class or
+        one below it, is still called: the entities go to :meth:`upsert_nodes`
+        and every mention is returned. Another client's cleanup can then delete
+        an entity before its edges are written; override this method too to
+        write them together.
+
         Returns:
             The mentions left for :meth:`upsert_relationships`: those whose
             edge existed, whose chunk does not, whose entity is not among
             ``nodes``, or whose entity id another entity has too.
         """
+        if self._must_write_apart("upsert_nodes_with_mentions", "upsert_nodes"):
+            await self.upsert_nodes(nodes)
+            return list(mentions)
         links = self._links_by_entity(mentions)
         written: set[tuple[str, str]] = set()
         await self._upsert_nodes(nodes, links, written)
         return self._not_written(mentions, written)
+
+    def _must_write_apart(self, together: str, entity_write: str) -> bool:
+        """Whether the combined write ``together`` would skip a subclass's
+        override of ``entity_write`` or of ``upsert_relationships``: in the
+        class order, one of those comes before any ``together``."""
+        names = (together, entity_write, "upsert_relationships")
+        # GraphStore defines all three, so the search ends there at the latest.
+        first = next(c for c in type(self).__mro__ if any(n in vars(c) for n in names))
+        return together not in vars(first)
 
     def _mention_key(self, mention: GraphRelationship) -> tuple[str, str]:
         return (
@@ -619,7 +638,9 @@ class GraphStore:
         self, mentions: list[GraphRelationship]
     ) -> dict[str, list[dict[str, Any]]]:
         """``mentions`` as the ``links`` rows of an entity write, by entity, one
-        per chunk (folded as :meth:`upsert_relationships` folds them)."""
+        per chunk (folded as :meth:`upsert_relationships` folds them), each
+        with at most ``MAX_DESCRIPTION_MEMBERS`` descriptions, as that leaves
+        on a new edge."""
         links: dict[str, dict[str, dict[str, Any]]] = {}
         for mention in mentions:
             eid, cid = self._mention_key(mention)
@@ -634,6 +655,11 @@ class GraphStore:
                     union_spans=True,
                 )
             rows[cid] = {"chunk": cid, "properties": props}
+        for rows in links.values():
+            for row in rows.values():
+                pieces = description_pieces(row["properties"])
+                if len(pieces) > MAX_DESCRIPTION_MEMBERS:
+                    set_description(row["properties"], pieces[:MAX_DESCRIPTION_MEMBERS])
         return {eid: list(rows.values()) for eid, rows in links.items()}
 
     def _batches(self, rows: list[Any], size: Callable[[Any], int]) -> Iterator[list[Any]]:
@@ -1217,7 +1243,17 @@ class GraphStore:
     ) -> list[GraphRelationship]:
         """:meth:`upsert_reference_nodes`, each reference in one query with its new
         ``MENTIONED_IN`` edges, as :meth:`upsert_nodes_with_mentions` does.
-        Returns the mentions left, likewise."""
+        Returns the mentions left, likewise.
+
+        A subclass that overrides :meth:`upsert_reference_nodes` or
+        :meth:`upsert_relationships`, and not this method in the same class or
+        one below it, is still called: the references go to
+        :meth:`upsert_reference_nodes` and every mention is returned. Another
+        client's cleanup can then delete a referenced entity before its edges
+        are written; override this method too to write them together."""
+        if self._must_write_apart("upsert_reference_nodes_with_mentions", "upsert_reference_nodes"):
+            await self.upsert_reference_nodes(references)
+            return list(mentions)
         written: set[tuple[str, str]] = set()
         await self._upsert_reference_nodes(references, self._links_by_entity(mentions), written)
         return self._not_written(mentions, written)
