@@ -17,6 +17,7 @@ from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
     binary_split_retry_sync,
     final_failure_log_level,
+    retry_delay,
     summarize_exception,
     vectors_in_input_order,
 )
@@ -163,6 +164,7 @@ class OpenRouterLLM(LLMInterface):
         client = self._get_client()
         messages = [{"role": "user", "content": prompt}]
         response = self._create(client, lambda: self._build_create_kwargs(messages, kwargs))
+        raise_for_response_error(response)
         content = response.choices[0].message.content or ""
         return LLMResponse(content=content)
 
@@ -179,8 +181,12 @@ class OpenRouterLLM(LLMInterface):
         validate_timeout(timeout)
         client = self._get_async_client()
         prompt_messages = [{"role": "user", "content": prompt}]
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 response = await self._acreate(
                     client,
@@ -188,14 +194,22 @@ class OpenRouterLLM(LLMInterface):
                     timeout=timeout,
                     operation=f"OpenRouter call to {self.model_name}",
                 )
+                raise_for_response_error(response)
                 content = response.choices[0].message.content or ""
                 return LLMResponse(content=content)
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, float(2**attempt), remaining)
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "OpenRouter call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
                     logger.warning(
                         "OpenRouter call failed (attempt %d/%d), retrying in %ds: %s",
                         attempt + 1,
@@ -234,8 +248,12 @@ class OpenRouterLLM(LLMInterface):
         validate_timeout(timeout)
         client = self._get_async_client()
         message_dicts = [m.to_dict() for m in messages]
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 response = await self._acreate(
                     client,
@@ -243,14 +261,22 @@ class OpenRouterLLM(LLMInterface):
                     timeout=timeout,
                     operation=f"OpenRouter messages call to {self.model_name}",
                 )
+                raise_for_response_error(response)
                 content = response.choices[0].message.content or ""
                 return LLMResponse(content=content)
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, float(2**attempt), remaining)
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "OpenRouter call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
                     logger.warning(
                         "OpenRouter call failed (attempt %d/%d), retrying in %ds: %s",
                         attempt + 1,
@@ -274,6 +300,56 @@ class OpenRouterLLM(LLMInterface):
                 exc_info=(type(last_exc), last_exc, last_exc.__traceback__),
             )
         raise last_exc  # type: ignore[misc]
+
+
+def response_error(response: Any) -> Any:
+    """The ``error`` object OpenRouter puts in an HTTP 200 body, if any.
+
+    A failed upstream, an exhausted quota or a rejected request can come back
+    as a 200 with ``{"error": {"code": 402, "message": ...}}`` and no choices.
+    The OpenAI client does not raise for it.
+    """
+    error = getattr(response, "error", None)
+    if error is None:
+        extra = getattr(response, "model_extra", None) or {}
+        if isinstance(extra, dict):
+            error = extra.get("error")
+    if isinstance(error, dict):
+        return error or None
+    # A body without one carries nothing to read: a test double's attribute is
+    # not an error object unless it holds a code or a message.
+    if isinstance(getattr(error, "code", None), (int, str)) or isinstance(
+        getattr(error, "message", None), str
+    ):
+        return error
+    return None
+
+
+def _field(error: Any, name: str) -> Any:
+    if isinstance(error, dict):
+        return error.get(name)
+    return getattr(error, name, None)
+
+
+def raise_for_response_error(response: Any) -> None:
+    """Raise the error a 200 body carries, with its code as a status.
+
+    Reading the content of a body with no choices would fail with an
+    ``IndexError`` that says nothing about why, and the retry policy could not
+    tell a permanent code from a temporary one. The code travels as
+    ``status_code``, which the policy already reads.
+    """
+    error = response_error(response)
+    if error is None:
+        return
+    message = _field(error, "message") or "no message"
+    code = _field(error, "code")
+    if isinstance(code, str) and code.isdigit():
+        code = int(code)
+    exc = RuntimeError(f"OpenRouter returned an error: {message}")
+    if isinstance(code, int) and not isinstance(code, bool):
+        exc.status_code = code  # type: ignore[attr-defined]
+    raise exc
 
 
 class OpenRouterEmbedder(Embedder):

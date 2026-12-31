@@ -213,6 +213,51 @@ def _reply_header(exc: BaseException, name: str) -> str | None:
     return None
 
 
+#: A provider asking for a longer wait than this is asking us to give up:
+#: sitting in the retry loop that long only stalls the caller.
+MAX_RETRY_AFTER_SECONDS = 60.0
+
+
+def is_permanent_llm_error(exc: BaseException) -> bool:
+    """True when the status the provider sent says a retry cannot help.
+
+    Only a client error is permanent: a 4xx the provider will answer the same
+    way again. A 5xx, a rate limit, and anything that is not a 4xx at all, such
+    as a 200 whose body could not be read or a provider's own error code, is
+    left to the retry loop. An error with no status, such as a custom
+    provider's own exception or a bare ``TimeoutError`` raised before any
+    deadline, is left to it as well.
+    """
+    if _wraps_missing_dependency(exc):
+        return True
+    for link in _wrapped_chain(exc):
+        status = _status_code(link)
+        if status is not None:
+            return 400 <= status < 500 and status not in _TRANSIENT_STATUSES
+    return False
+
+
+def retry_delay(exc: BaseException, fallback: float, timeout: float | None = None) -> float | None:
+    """How long to wait before the next attempt, or ``None`` when there is none.
+
+    ``None`` when another attempt cannot help: a status that says so, a reply
+    the provider marked with ``x-should-retry: false``, or a wait past what the
+    caller has left. *timeout* is the caller's own deadline, so a wait longer
+    than it is not worth starting: a call made under a latency budget would
+    otherwise sleep through it. A provider's ``Retry-After`` wins over
+    *fallback* when it is longer, up to ``MAX_RETRY_AFTER_SECONDS``.
+    """
+    if is_permanent_llm_error(exc) or provider_refuses_retry(exc):
+        return None
+    asked = retry_after_seconds(exc)
+    if asked is not None and asked > MAX_RETRY_AFTER_SECONDS:
+        return None
+    wait = fallback if asked is None else max(fallback, asked)
+    if timeout is not None and wait > timeout:
+        return None
+    return wait
+
+
 def retry_after_seconds(exc: BaseException) -> float | None:
     """How long the provider asked to wait before a retry, or ``None``.
 

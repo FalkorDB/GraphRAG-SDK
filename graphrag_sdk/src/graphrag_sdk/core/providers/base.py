@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -15,7 +16,11 @@ from pydantic import BaseModel
 
 from graphrag_sdk.core.exceptions import EmbeddingTimeoutError, LLMTimeoutError
 from graphrag_sdk.core.models import ChatMessage, LLMResponse
-from graphrag_sdk.core.providers._retry import final_failure_log_level, summarize_exception
+from graphrag_sdk.core.providers._retry import (
+    final_failure_log_level,
+    retry_delay,
+    summarize_exception,
+)
 from graphrag_sdk.core.providers._timeout import validate_timeout, wait_for_provider_call
 
 logger = logging.getLogger(__name__)
@@ -137,14 +142,22 @@ class LLMInterface(ABC):
     ) -> LLMResponse:
         """Async variant with retry + jittered exponential backoff.
 
-        Retries on any exception up to ``max_retries`` times with
-        jittered delays between attempts.
+        A status the provider sent decides it: a 5xx, 408, 409 or 429 is
+        sent again, while a 400, 401, 403, 404 or 422 fails the same way
+        however often it is sent and is raised at once, as is a reply the
+        provider marked ``x-should-retry: false``. An error that carries no
+        status is still retried. When the reply says how long to wait, that
+        sets the delay, unless the wait is longer than *timeout*.
         """
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1")
         validate_timeout(timeout)
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 return await wait_for_provider_call(
                     asyncio.to_thread(self.invoke, prompt, **kwargs),
@@ -155,9 +168,16 @@ class LLMInterface(ABC):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, (2**attempt) * (0.5 + random.random()), remaining)
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "LLM call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = (2**attempt) * (0.5 + random.random())
                     logger.warning(
                         "LLM call failed (attempt %d/%d), retrying in %.1fs: %s",
                         attempt + 1,

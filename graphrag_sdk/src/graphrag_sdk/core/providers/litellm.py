@@ -16,6 +16,7 @@ from graphrag_sdk.core.providers._retry import (
     binary_split_retry_async,
     binary_split_retry_sync,
     final_failure_log_level,
+    retry_delay,
     summarize_exception,
     vectors_in_input_order,
 )
@@ -159,8 +160,12 @@ class LiteLLM(LLMInterface):
                 "LiteLLM is required for the LiteLLM provider. "
                 "Install with: pip install graphrag-sdk[litellm]"
             )
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 response = await self._acomplete(
                     litellm,
@@ -173,9 +178,16 @@ class LiteLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, float(2**attempt), remaining)
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "LiteLLM call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
                     logger.warning(
                         "LiteLLM call failed (attempt %d/%d), retrying in %ds: %s",
                         attempt + 1,
@@ -238,8 +250,12 @@ class LiteLLM(LLMInterface):
                 "LiteLLM is required for the LiteLLM provider. "
                 "Install with: pip install graphrag-sdk[litellm]"
             )
+        # One budget for the whole call: every wait and every attempt after
+        # the first comes out of what is left of it.
+        deadline = None if timeout is None else time.monotonic() + timeout
         last_exc: Exception | None = None
         for attempt in range(max_retries):
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
                 response = await self._acomplete(
                     litellm,
@@ -252,9 +268,16 @@ class LiteLLM(LLMInterface):
             except LLMTimeoutError:
                 raise
             except Exception as exc:
+                delay = retry_delay(exc, float(2**attempt), remaining)
+                if delay is None:
+                    logger.log(
+                        final_failure_log_level(exc),
+                        "LiteLLM call failed, not retried: %s",
+                        summarize_exception(exc),
+                    )
+                    raise
                 last_exc = exc
                 if attempt < max_retries - 1:
-                    delay = 2**attempt
                     logger.warning(
                         "LiteLLM call failed (attempt %d/%d), retrying in %ds: %s",
                         attempt + 1,
