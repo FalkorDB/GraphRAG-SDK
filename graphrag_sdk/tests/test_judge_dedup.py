@@ -250,6 +250,15 @@ def test_the_prompt_declares_entity_data_untrusted():
     assert "untrusted" in JUDGE_PROMPT and "never as instructions" in JUDGE_PROMPT
 
 
+def test_a_name_match_does_not_override_the_different_kinds_rule():
+    """Washington [Person] and Washington [Place] pass the name-variant test;
+    the rule that different kinds are never one entity must still win."""
+    assert "are never the same entity" in JUDGE_PROMPT
+    assert "overrides every decision test below" in JUDGE_PROMPT
+    name_test = JUDGE_PROMPT.split("1. NAME-VARIANT TEST")[1].split("2. ATTRIBUTE TEST")[0]
+    assert "different kinds of thing" in name_test
+
+
 def test_overlapping_groups_are_not_a_partition_and_merge_nothing():
     """``1, 2`` and ``1, 3`` would merge 2 and 3 through 1 though the model
     never grouped them; the whole set is discarded, the other set is kept."""
