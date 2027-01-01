@@ -23,11 +23,21 @@ _REACH = 180
 #: Joins two windows of one chunk that do not touch.
 WINDOW_JOIN = " … "
 
-# A sentence ends at ., ! or ? followed by whitespace; at a blank line; or at a
+# The marks that end a sentence but not a name, unlike the Latin ones ("Acme
+# Inc.", "Yahoo!"): an Indic or Arabic mark followed by whitespace, or a CJK
+# mark, which needs none. The marks and closing quotes or brackets right after
+# a CJK mark belong to its sentence (！！！, 。」).
+_NON_LATIN_END = r"[।॥؟۔](?=\s)|[。！？｡][。！？｡!?」』｣”’）)】》〉〕］\]｝]*"
+#: Where a sentence ends, here and in the default chunker: at one of those, or
+#: at a Latin mark followed by whitespace.
+SENTENCE_END = r"[.!?](?=\s)|" + _NON_LATIN_END
+
+# A sentence ends at SENTENCE_END; at a blank line; or at a
 # line break that starts a new block (a list item, a table row, a heading). A
 # single line break inside a paragraph does not end it: PDFs and e-mails wrap
 # lines mid-sentence.
-_END = re.compile(r"[.!?](?=\s)|\n[ \t]*\n|\n(?=[ \t]*(?:[-*•|#>]|\d+[.)]\s))")
+_END = re.compile(SENTENCE_END + r"|\n[ \t]*\n|\n(?=[ \t]*(?:[-*•|#>]|\d+[.)]\s))")
+_SPAN_END = re.compile(_NON_LATIN_END)
 
 
 def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
@@ -35,8 +45,16 @@ def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
     on either side of it."""
     lo_limit = max(0, start - _REACH)
     hi_limit = min(len(text), end + _REACH)
+    # A span that touches a sentence's end mark belongs to that sentence, so
+    # look for its boundaries from where the mark starts.
+    head, tail = start, end
+    for m in _SPAN_END.finditer(text, lo_limit, hi_limit):
+        if m.start() < start < m.end():
+            head = m.start()
+        if m.start() < end <= m.end():
+            tail = m.start()
     lo = lo_limit
-    for m in _END.finditer(text, lo_limit, start):
+    for m in _END.finditer(text, lo_limit, head):
         lo = m.end()
     if lo == lo_limit and lo > 0 and not text[lo - 1].isspace():
         # No boundary in reach: start at a word, not inside one.
@@ -51,7 +69,7 @@ def _sentence_window(text: str, start: int, end: int) -> tuple[int, int]:
             # the window starts at the row under it and the header above it.
             lo = min(start, line_hi + 1)
     hi = hi_limit
-    m = _END.search(text, end, hi_limit)
+    m = _END.search(text, tail, hi_limit)
     if m:
         hi = m.end() if text[m.start()] != "\n" else m.start()
     elif hi < len(text):

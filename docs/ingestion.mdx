@@ -114,7 +114,7 @@ To re-chunk or re-extract text that has not changed — after changing the ontol
 **What it does:** Splits the document text into smaller pieces called chunks. Each chunk is small enough for the LLM to process, but large enough to contain meaningful context.
 
 **How:** The default is `SentenceTokenCapChunking(max_tokens=384, overlap_sentences=2)`:
-- Text is split at sentence endings (`.`, `!` or `?` followed by whitespace), so a chunk never ends mid-sentence and never splits an entity name
+- Text is split at sentence endings (`.`, `!`, `?`, `।`, `॥`, `؟` or `۔` followed by whitespace, or `。`, `！`, `？` or `｡` with or without whitespace); repeated marks and closing quotes or brackets after a CJK ending stay with its sentence
 - Sentences are packed greedily into a chunk while its token count, measured with tiktoken's `cl100k_base` encoding, stays within `max_tokens`
 - Consecutive chunks share `overlap_sentences` sentences, so a fact that spans a boundary appears whole in at least one chunk
 - A single sentence longer than the cap becomes a chunk of its own

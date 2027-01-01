@@ -1,5 +1,7 @@
 """Evidence cut from a chunk around spans (ingestion/evidence.py)."""
 
+import pytest
+
 from graphrag_sdk.ingestion.evidence import (
     evidence_text,
     find_spans,
@@ -256,3 +258,52 @@ def test_a_span_given_twice_is_kept_once():
 
 def test_a_zero_cap_gives_nothing():
     assert evidence_text("Alice runs Acme.", [(0, 5)], max_chars=0) == ""
+
+
+def test_evidence_stops_at_unspaced_sentence_boundaries():
+    text = "今天下雨。明天晴天！后天呢？"
+    assert evidence_text(text, find_spans(text, "明天晴天")) == "明天晴天！"
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "sentence"),
+    [
+        ("今天天气太好了！！！明天去公园散步。", "天气", "今天天气太好了！！！"),
+        ("今天天气太好了！！！明天去公园散步。", "公园", "明天去公园散步。"),
+        ("他说：「今天下雨。」然后走了。", "今天", "他说：「今天下雨。」"),
+        ("他说：「今天下雨。」然后走了。", "然后", "然后走了。"),
+    ],
+)
+def test_evidence_keeps_a_cjk_sentence_closing_punctuation(text, name, sentence):
+    assert evidence_text(text, find_spans(text, name)) == sentence
+
+
+@pytest.mark.parametrize(
+    ("text", "span", "sentence"),
+    [
+        # On the closing quote, on the mark, on both.
+        ("他说：「今天下雨。」然后走了。", "」", "他说：「今天下雨。」"),
+        ("他说：「今天下雨。」然后走了。", "。", "他说：「今天下雨。」"),
+        ("他说：「今天下雨。」然后走了。", "。」", "他说：「今天下雨。」"),
+        # Ending on the mark, or on the quote after it.
+        ("他说：「今天下雨。」然后走了。", "今天下雨。", "他说：「今天下雨。」"),
+        ("他说：「今天下雨。」然后走了。", "「今天下雨。」", "他说：「今天下雨。」"),
+        ("今天下雨。明天晴天！后天呢？", "今天下雨。", "今天下雨。"),
+        ("今天下雨。明天晴天！后天呢？", "明天晴天！", "明天晴天！"),
+        ("太好了！！！明天去公园。", "太好了！", "太好了！！！"),
+        ("आज बारिश है। कल धूप होगी।", "बारिश है।", "आज बारिश है।"),
+        ("هل تمطر؟ نعم تمطر۔", "تمطر؟", "هل تمطر؟"),
+        # Across a boundary: both sentences.
+        ("今天下雨。明天晴天！后天呢？", "下雨。明天", "今天下雨。明天晴天！"),
+        ("他说：「今天下雨。」然后走了。好。", "」然后", "他说：「今天下雨。」然后走了。"),
+    ],
+)
+def test_a_span_touching_the_end_mark_keeps_its_own_sentence(text, span, sentence):
+    start = text.index(span)
+    assert evidence_text(text, [(start, start + len(span))]) == sentence
+
+
+def test_a_name_ending_in_a_latin_mark_does_not_end_its_sentence():
+    text = "She joined Acme Inc. in 2020. She left Yahoo! in 2019."
+    assert evidence_text(text, find_spans(text, "Acme Inc.")) == "She joined Acme Inc. in 2020."
+    assert evidence_text(text, find_spans(text, "Yahoo!")) == "She left Yahoo! in 2019."
